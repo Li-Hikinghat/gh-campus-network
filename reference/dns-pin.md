@@ -1,0 +1,160 @@
+# DNS 钉住：适用范围、坑与验证
+
+> 本文是 2026-12 在一台 ImmortalWrt 21.02上的实测总结。
+> 目标不是"翻墙"，而是**在目标站点有多个边缘 IP、且封锁只发生在部分 IP 上时，让域名解析落到能通的那个 IP**。
+> 配套脚本：`scripts/dns-pin.sh`，示例配置：`scripts/dns-pin.conf.example`。
+
+## 1. 先判定封锁层级（不判定就动手，大概率白做）
+
+用**同一个 IP、只换 SNI**做控制变量。`curl --connect-to` 可以在保持 SNI/Host 不变的前提下改目的地：
+
+```sh
+IP=203.0.113.10
+for sni in target.example.com cdn.example.net; do
+  curl -sS -o /dev/null --connect-timeout 5 --max-time 8 \
+    --connect-to "$sni:443:$IP:443" "https://$sni/" \
+    && echo "$sni OK" || echo "$sni 失败"
+done
+```
+
+（不用 `openssl s_client`：busybox 固件上常常没有 `timeout`，会卡住；curl 自带超时，且顺带验了证书是否属于该域名。）
+
+| 现象 | 结论 | 本方法 |
+|---|---|---|
+| 同 SNI、换 IP 结果不同 | **IP 级封锁** | ✅ 有效 |
+| 同 IP、换 SNI 结果不同 | **域名级（SNI）封锁** | ❌ 无效，只能代理 |
+| 所有 IP、所有 SNI 都不通 | 整域封锁/路由不可达 | ❌ 无效 |
+
+实测经验：CDN 主站常是 IP 级（一批边缘节点里有的黑洞、有的正常），站点前端/API 常是 SNI 级（TCP 能连、TLS 被 RST）。同一个站点不同子域可能分属两类——先测再配。
+
+## 2. 原理与边界
+
+- 只改 **A 记录**：客户端仍然直连目标，TLS 证书仍是目标站签发的，不装 CA、不解密流量。
+- 只在**解析层**生效：设备必须真的用这台路由器当 DNS。客户端自带 DoH、或本机有第二个解析器/加速器时，可能被绕过（见 §5）。
+- 不改善带宽：它只解决"连不上/连到死 IP"，不解决"跨境链路慢"。
+
+## 3. 部署（四步）
+
+```sh
+# 1) 脚本与配置
+cp dns-pin.sh /usr/libexec/dns-pin.sh && chmod 755 /usr/libexec/dns-pin.sh
+cp dns-pin.conf.example /etc/dns-pin.conf      # 按 §1 的结果填候选
+touch /etc/dns-pin.hosts
+
+# 2) 让 dnsmasq 读这个 hosts 文件
+uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/dns-pin.hosts'
+uci commit dhcp
+/etc/init.d/dnsmasq reload     # 生成新配置；文件内容的后续变更由脚本 HUP 处理
+
+# 3) 定时自愈（2 分钟一次；被封锁的域名会自动退避 30 分钟）
+echo '*/2 * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root
+/etc/init.d/cron restart
+
+# 4) 干跑 + 实跑
+DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh
+/usr/libexec/dns-pin.sh
+cat /etc/dns-pin.state /etc/dns-pin.hosts
+```
+
+验收：`nslookup <host> 127.0.0.1` 只返回钉住的那个 IP；客户端 `nslookup <host>` 同样；停掉目标 IP（见 §6）后能在十几秒内自动切走。
+
+## 4. 七个坑（都踩过）
+
+### 4.1 `ubus call dnsmasq reload` 可能不存在
+
+某些固件返回 `Command failed: Method not found`。脚本里如果写成
+`ubus call dnsmasq reload || /etc/init.d/dnsmasq reload`，第一条必失败，第二条在**配置未变化**时也不会重启进程。
+
+### 4.2 `/etc/init.d/dnsmasq reload` 不重读 addn-hosts
+
+实测：往 addn-hosts 里加一条新记录后 `reload`，查询不到；`restart` 才能查到。
+只有 `kill -HUP $(pidof dnsmasq)` 会重读 hosts 文件。
+
+### 4.3 新加入的域名可能被旧缓存压住
+
+即使 HUP，若该域名在加入钉住之前已经被解析过（dnsmasq 缓存里有 CNAME/A 链），新加的 hosts 记录可能不生效。
+脚本的处理：HUP 后逐条校验，**校验失败就 restart 一次兜底**。这是必须的，否则会出现"配置文件对、客户端拿到的还是旧值"。
+
+### 4.4 只测 TCP 会被透明代理骗过
+
+开了 UA3F（TPROXY 透明代理）时，本机所有 TCP 都由它终结再重发，`curl -w '%{time_connect}'` 量到的是**到路由器的距离（1–2 ms）**，不是到目标的 RTT。
+所以探针必须发**完整 HTTPS 请求**（`--resolve` + 真 URL），不能只看 connect 是否成功。
+
+### 4.5 TTL=0 是好事，也是代价
+
+hosts 记录经 dnsmasq 返回时 TTL=0：变更立即生效（客户端不缓存），代价是每次连接都查一次 DNS。
+本地解析实测中位 1.5 ms，可以忽略；但如果上游解析很慢，TTL=0 会放大延迟。
+
+### 4.6 busybox 的几个坑
+
+- `pgrep -x` 不可靠（可能直接不识别），判断进程用 `pidof`。
+- `sleep 0.3` 不支持小数，只能整秒。
+- `date +%s%N` 不返回纳秒，计时用 `time` 或外部工具。
+- `diff <(...)` 不支持进程替换，先解包到 /tmp 再比。
+
+### 4.7 并发与抖动
+
+cron 与手动执行可能撞车：用 `mkdir` 锁。切换要"当前 IP 可用就不动"，否则每次探测都重建 hosts，DNS 抖动。
+
+## 5. 客户端侧的两个隐形坑
+
+### 5.1 第二个解析器会绕过钉住
+
+Windows 上如果存在第二个 DNS（例如热点/ICS 虚拟网卡残留 `192.168.137.2`），解析可能走它，路由器钉住完全看不到效果。
+判别：向一个**不存在的 IP** 发 DNS 查询，如果还能收到应答，说明链路上有拦截/改写（路由器的 `REDIRECT --to-ports 53` 也会造成这个现象，要结合源地址判断）。
+
+### 5.2 加速器的 DNS 优选会盖掉钉住
+
+游戏加速器（网易 UU、外星仔等）常带"DNS 优选"：驱动层拦截特定域名，返回它自己的 IP 列表。
+表现：路由器本地查是 A，客户端查是另一批 B。此时本方法对那批域名无效，两者互斥——要么关加速器，要么让它接管。
+
+### 5.3 IPv6 DNS 造成 2 秒白等
+
+路由器通过 RA/DHCPv6 把 ULA（如 `fdba:xxxx::1`）作为 DNS 下发，但客户端到该地址不通时，Windows 每次解析先等 IPv6 超时（2 s）再回落 IPv4。
+判别：客户端 `ping -6 <ULA>` 不通，但路由器 `ping6 <客户端 ULA>` 通。
+修复（只停 DNS 通告，保留地址自动配置）：
+
+```sh
+uci set dhcp.lan.ra_dns='0'
+uci set dhcp.lan.dhcpv6='disabled'
+uci commit dhcp && /etc/init.d/odhcpd restart
+```
+
+已经缓存的旧 DNS 条目要等客户端重启/重连 Wi-Fi 才消失；期间用 `Resolve-DnsName` 测，耗时应已回到毫秒级。
+
+## 6. 故障注入测试（验证自愈）
+
+```sh
+# 把当前钉住改成不可达地址，HUP 生效后再跑脚本
+sed -i 's#^[0-9.]* \(.*\)#192.0.2.1 \1#' /etc/dns-pin.hosts
+kill -HUP "$(pidof dnsmasq)"
+nslookup <host> 127.0.0.1          # 应返回 192.0.2.1
+time /usr/libexec/dns-pin.sh       # 应切回可用 IP
+nslookup <host> 127.0.0.1          # 应恢复
+```
+
+探测超时 3 s 时，自愈约 7 s；超时 8 s 时约 18 s。
+
+## 7. 回滚
+
+```sh
+uci del_list dhcp.@dnsmasq[0].addnhosts='/etc/dns-pin.hosts'
+uci commit dhcp
+sed -i '/dns-pin\.sh/d' /etc/crontabs/root
+/etc/init.d/cron restart
+rm -f /etc/dns-pin.hosts /etc/dns-pin.state /usr/libexec/dns-pin.sh
+kill -HUP "$(pidof dnsmasq)"
+```
+
+改动前先 `sysupgrade -b /root/backup-$(date +%Y%m%d).tar.gz`，并把备份取回本机；恢复用 `sysupgrade -r`。
+
+## 8. 适用清单（实测结论，脱敏）
+
+| 目标类型 | 封锁层级 | 换 IP 有效 | 备注 |
+|---|---|---|---|
+| CDN 主站（多边缘、部分 IP 黑洞） | IP 级 | ✅ | 典型场景；不同解析器给出的边缘不同 |
+| 站点 API/前端（TLS 被 RST） | SNI 级 | ❌ | 只能代理 |
+| 静态资源 CDN | 通常正常 | — | 无需处理 |
+| 被 DNS 污染的域名 | 污染 + 可能 SNI | ⚠️ | 需先拿到真实 IP；仍可能被 RST |
+
+> 判断依据始终是 §1 的控制变量实验，不要凭"时通时不通"猜。

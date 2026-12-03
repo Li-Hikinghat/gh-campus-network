@@ -1,0 +1,22 @@
+# dns-pin.conf — 每行一个域名：host|探测URL|候选IP
+#
+# 候选 IP 怎么来（三步）：
+#   1) 先看本机/校园 DNS 给什么：   nslookup <host>
+#   2) 再看不同解析器视角（常给出不同边缘节点）：
+#      curl -s -H 'accept: application/dns-json' \
+#        'https://doh.pub/dns-query?name=<host>&type=A'
+#   3) 逐个验活——必须带 SNI 发完整 HTTPS，不能只测 TCP：
+#      curl -s -o /dev/null -w '%{http_code}\n' \
+#        --resolve <host>:443:<ip> https://<host>/
+#   保留返回 200/30x 的，按延迟从低到高排列。
+#
+# 放进来的前提：该域名是 IP 级封锁（同一 SNI 换 IP 结果不同）。
+# 按 SNI 重置的域名（换 IP 仍被断）放进来没有意义，见 reference/dns-pin.md。
+#
+# 探测 URL 选便宜、稳定的端点（204 / 小 JSON），别用首页。
+
+# 例：主站是 IP 级封锁，不同边缘 IP 有的通有的不通
+github.com|https://github.com/|203.0.113.10 203.0.113.11 203.0.113.12
+
+# 例：接口域名，探测一个轻量接口
+# api.example.com|https://api.example.com/health|198.51.100.10 198.51.100.11

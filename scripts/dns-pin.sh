@@ -155,9 +155,16 @@ while IFS='|' read -r host url cands; do
 			log "pinned $host -> $found"
 		fi
 	else
-		echo "[FAIL] $host: no candidate reachable (keep ${cur:-none})"
-		log "ALL-FAIL $host (keep ${cur:-none}), back off 30m"
-		echo $(( $(date +%s) + 1800 )) > "$skipfile"
+		echo "[FAIL] $host: no candidate reachable"
+		if [ "$DRY" = 1 ]; then
+			echo "[DRY] unpin $host (all candidates failed)"
+		else
+			# 继续指着一个死 IP 比回落到上游更糟：解除该域名的钉住
+			state_del "$host"
+			dirty=1
+			log "ALL-FAIL $host: unpinned, fallback to upstream; back off 10m"
+		fi
+		echo $(( $(date +%s) + 600 )) > "$skipfile"
 	fi
 done < "$CONF"
 

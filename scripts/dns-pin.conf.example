@@ -16,7 +16,8 @@
 # 探测 URL 选便宜、稳定的端点（204 / 小 JSON），别用首页。
 
 # 例：主站是 IP 级封锁，不同边缘 IP 有的通有的不通
-github.com|https://github.com/|203.0.113.10 203.0.113.11 203.0.113.12
+# 探测端点用轻量文件（首页大、依赖子资源，容易把"慢"误判成"不可达"）
+github.com|https://github.com/manifest.json|203.0.113.10 203.0.113.11 203.0.113.12
 
 # 例：接口域名，探测一个轻量接口
 # api.example.com|https://api.example.com/health|198.51.100.10 198.51.100.11

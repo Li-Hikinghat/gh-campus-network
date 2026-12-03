@@ -12,7 +12,7 @@
 #   uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/dns-pin.hosts'
 #   uci commit dhcp
 #   /etc/init.d/dnsmasq reload      # 生成新配置（文件内容的后续变更由本脚本 HUP 处理）
-#   echo '*/2 * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root
+#   echo '* * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root   # 脚本自己按 2–3 分钟抖动节流
 #   /etc/init.d/cron restart
 #
 # 手动跑一次看结果：DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh
@@ -107,8 +107,31 @@ rebuild_hosts() {
 	fi
 }
 
+# 锁：崩溃可能留下残留目录，超过 10 分钟视为失效并清掉
+if [ -d "$LOCK" ]; then
+	age=$(( $(date +%s) - $(stat -c %Y "$LOCK" 2>/dev/null || echo 0) ))
+	[ "$age" -gt 600 ] && rmdir "$LOCK" 2>/dev/null
+fi
 mkdir "$LOCK" 2>/dev/null || exit 0
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+
+# 夜间静默：00:00–07:59 不探测。此间失效就保持失效，08:00 后第一轮再修。
+h="$(date +%H)"
+case "$h" in
+	00|01|02|03|04|05|06|07) exit 0 ;;
+esac
+
+# 抖动：跑完一轮后 120–180 秒内不再运行。
+# cron 每分钟唤醒，靠这里判断是否到点，避免固定节拍被识别。
+SCHED=/tmp/dns-pin-sched
+mkdir -p "$SCHED" 2>/dev/null
+now="$(date +%s)"
+if [ -f "$SCHED/next" ] && [ "$now" -lt "$(cat "$SCHED/next" 2>/dev/null || echo 0)" ]; then
+	exit 0
+fi
+# 2 或 3 分钟随机（cron 每分钟唤醒，实际间隔 120–180 秒）
+mins="$(awk -v s="$now" 'BEGIN { srand(s); printf "%d", 2 + int(rand() * 2) }')"
+echo $((now + mins * 60)) > "$SCHED/next"
 
 [ -f "$CONF" ] || { log "missing $CONF"; exit 1; }
 [ -f "$STATE" ] || : > "$STATE"

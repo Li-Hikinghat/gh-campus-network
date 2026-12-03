@@ -401,7 +401,7 @@ touch /etc/dns-pin.hosts
 uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/dns-pin.hosts'
 uci commit dhcp
 /etc/init.d/dnsmasq reload                            # 生成新配置
-echo '*/2 * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root
+echo '* * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root   # 每分钟唤醒，脚本内部按 2–3 分钟抖动节流
 /etc/init.d/cron restart
 DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh                  # 干跑
 /usr/libexec/dns-pin.sh                                # 实跑
@@ -413,6 +413,8 @@ DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh                  # 干跑
 2. `/etc/init.d/dnsmasq reload` 在配置未变时**不重读** `addn-hosts`；只有 `kill -HUP $(pidof dnsmasq)` 有效。
 3. 新加入的域名可能被 dnsmasq 旧缓存压住，HUP 也改不动 → 校验失败必须 `restart` 兜底，否则会出现"配置文件对、客户端拿到旧值"。
 4. 开了 UA3F 时本机所有 TCP 都被它终结，`%{time_connect}` 只有 1–2 ms（到路由器的距离），**不能用它判断目标可达**；探针必须带 `--resolve` 发完整 HTTPS。
+
+**节拍**：cron 每分钟唤醒，脚本内部随机 2–3 分钟跑一轮（固定节拍比流量本身更容易被识别）；**00:00–07:59 静默**，夜间失效不修，08:00 第一轮再管；锁超过 10 分钟视为残留自动清理。
 
 **客户端侧还有三个隐形坑**（第二个解析器绕过钉住、加速器的 DNS 优选覆盖、IPv6 DNS 白等 2 秒），
 以及故障注入测试和回滚命令，见 `reference/dns-pin.md`。

@@ -55,6 +55,7 @@ opkg update 2>&1 | tail -3      # 或 apk update
 - UA3F 装不上 / 一启动就崩 / 反复重启
 - 5G WiFi 能搜到但手机连不上超时
 - 无线校园网速度低到无法使用
+- 某个站点/服务时通时不通，换一个 IP 就能通（疑似 IP 级封锁，见第 11 步）
 
 ## 环境假设（先核实，不要假设）
 
@@ -371,6 +372,51 @@ LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量
 
 **扩展**：采集器顶部的 `DEV`（看哪块盘的 I/O 与健康度，默认 `mmcblk0`）和 `SHARE_DIR`（要显示容量的挂载点）改一下即可套用到 U 盘/机械盘；eMMC 的 `life_time`/`pre_eol_info` 只在 `/sys/block/<dev>/device/` 存在时才显示。
 
+## 第 11 步（可选）：DNS 钉住——把域名指到"当前能通的那个 IP"
+
+某些站点在校园网里时通时不通，不一定是整站被封，而是**解析结果里有多个边缘 IP，只有一部分被黑洞**。
+这时把 DNS 的 A 记录改写到可用的那个 IP 即可，客户端不用装任何东西。**先判定封锁层级，再动手**：
+
+```sh
+# 同一个 IP，只换 SNI（curl 的 --connect-to 可以在保持 SNI/Host 不变的前提下改目的地）
+IP=203.0.113.10
+for sni in target.example.com cdn.example.net; do
+  curl -sS -o /dev/null --connect-timeout 5 --max-time 8 \
+    --connect-to "$sni:443:$IP:443" "https://$sni/" \
+    && echo "$sni OK" || echo "$sni 失败"
+done
+```
+
+| 现象 | 结论 | 本方法 |
+|---|---|---|
+| 同 SNI、换 IP 结果不同 | **IP 级封锁** | ✅ 有效 |
+| 同 IP、换 SNI 被 RST | **域名级（SNI）封锁** | ❌ 无效，只能代理 |
+
+部署（脚本 `scripts/dns-pin.sh`，示例配置 `scripts/dns-pin.conf.example`）：
+
+```sh
+cp scripts/dns-pin.sh /usr/libexec/dns-pin.sh && chmod 755 /usr/libexec/dns-pin.sh
+cp scripts/dns-pin.conf.example /etc/dns-pin.conf     # 按上面的测试结果填候选
+touch /etc/dns-pin.hosts
+uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/dns-pin.hosts'
+uci commit dhcp
+/etc/init.d/dnsmasq reload                            # 生成新配置
+echo '*/2 * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root
+/etc/init.d/cron restart
+DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh                  # 干跑
+/usr/libexec/dns-pin.sh                                # 实跑
+```
+
+**四个必须知道的坑**：
+
+1. `ubus call dnsmasq reload` 在某些固件不存在（`Method not found`），别把它当主路径。
+2. `/etc/init.d/dnsmasq reload` 在配置未变时**不重读** `addn-hosts`；只有 `kill -HUP $(pidof dnsmasq)` 有效。
+3. 新加入的域名可能被 dnsmasq 旧缓存压住，HUP 也改不动 → 校验失败必须 `restart` 兜底，否则会出现"配置文件对、客户端拿到旧值"。
+4. 开了 UA3F 时本机所有 TCP 都被它终结，`%{time_connect}` 只有 1–2 ms（到路由器的距离），**不能用它判断目标可达**；探针必须带 `--resolve` 发完整 HTTPS。
+
+**客户端侧还有三个隐形坑**（第二个解析器绕过钉住、加速器的 DNS 优选覆盖、IPv6 DNS 白等 2 秒），
+以及故障注入测试和回滚命令，见 `reference/dns-pin.md`。
+
 ## 验收清单
 
 - [ ] `generate_204` = 204
@@ -387,6 +433,9 @@ LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量
 - [ ] 若做了 AP 模式：`l3_device=br-campus`、成员含 `eth0.2 ra0`、桥后 macvlan 能拿到校园 IP、`netguard` 已启用
 - [ ] 若装了监控：`/cgi-bin/monitor` 返回 200 且 JSON 里 `up` 在变化，`monitor-daemon` 的 CPU 时间不疯涨（没空转）
 - [ ] 若装了监控：**方向核对过**——播放视频时"无线 5G 下行"和"WAN 下行"应同时上涨，而不是只有"上行"涨
+- [ ] 若做了 DNS 钉住：`nslookup <host> 127.0.0.1` 只返回钉住的那个 IP，客户端查同一域名结果一致
+- [ ] 若做了 DNS 钉住：注入不可达 IP 后能在 20 秒内自愈；所有候选都不可用时**不清空解析**（保留最后可用值）
+- [ ] 若做了 DNS 钉住：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
 - [ ] 断电重启后以上全部自动恢复
 
 ## 回滚

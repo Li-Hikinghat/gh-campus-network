@@ -125,12 +125,13 @@ uci commit dhcp && /etc/init.d/odhcpd restart
 ## 6. 故障注入测试（验证自愈）
 
 ```sh
-# 把当前钉住改成不可达地址，HUP 生效后再跑脚本
-sed -i 's#^[0-9.]* \(.*\)#192.0.2.1 \1#' /etc/dns-pin.hosts
+# 把某个域名的钉住改成不可达地址（只改这一行），HUP 生效后再跑脚本
+HOST=target.example.com
+sed -i "s#^[0-9.]* $HOST\$#192.0.2.1 $HOST#" /etc/dns-pin.hosts
 kill -HUP "$(pidof dnsmasq)"
-nslookup <host> 127.0.0.1          # 应返回 192.0.2.1
-time /usr/libexec/dns-pin.sh       # 应切回可用 IP
-nslookup <host> 127.0.0.1          # 应恢复
+nslookup "$HOST" 127.0.0.1          # 应返回 192.0.2.1
+time /usr/libexec/dns-pin.sh        # 应切回可用 IP
+nslookup "$HOST" 127.0.0.1          # 应恢复
 ```
 
 探测超时 3 s 时，自愈约 7 s；超时 8 s 时约 18 s。

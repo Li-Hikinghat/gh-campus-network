@@ -1,0 +1,52 @@
+#!/bin/sh
+# fw3 include：把「内网设备 → 门户登录页」挡在透明代理之前。
+#
+# 为什么只靠 filter FORWARD 的 REJECT（firewall.block_portal_lan）不够：
+# UA3F 的 TPROXY 在 mangle PREROUTING 把**全部** LAN TCP 转去 :1080
+# （实测：-A UA3F -p tcp -j TPROXY --on-port 1080），包根本走不到
+# FORWARD，那条 REJECT 一次都不会命中。
+#
+# 这里不 DROP，而是给门户流量 RETURN：跳过 UA3F、让包继续走正常转发路径，
+# 于是 FORWARD 里的 REJECT 生效 —— 客户端立刻被拒绝，而不是干等到超时。
+#
+# 必须限定 -i <LAN 桥>（实测教训）：UA3F 自己的上游连接带 fwmark 0x1c9，
+# 会被 ip rule 送回 lo，再以「目的 1.1.1.1:8888」的形式经过 PREROUTING(in=lo)。
+# 不加来源限制时，这条 RETURN 会把 UA3F 访问门户的连接一起放过，结果
+# 路由器自己反而打不开门户（认证脚本 POST 超时）。只匹配从 LAN 桥进来的包，
+# 既挡住内网设备，又完全不动路由器的 OUTPUT 路径。
+#
+# 开关跟随 firewall.block_portal_lan.enabled（关掉时顺手删掉这条规则）。
+# AC 地址/端口跟随 campus-drcom。面向 fw3/iptables；fw4 下没有 iptables，
+# 记一条日志后退出（那边的屏蔽由 UCI 规则负责）。
+
+if ! command -v iptables >/dev/null 2>&1; then
+    logger -t portal-block "iptables not found (fw4?); portal bypass skipped"
+    exit 0
+fi
+
+ACIP=$(uci -q get campus-drcom.main.acip)
+ACIP=${ACIP:-1.1.1.1}
+PORTAL=$(uci -q get campus-drcom.main.portal)
+PORTAL=${PORTAL:-http://1.1.1.1:8888}
+
+# 端口从门户地址里取，取不到按 Dr.COM BOSS 的默认 8888
+PPORT=$(echo "$PORTAL" | sed -n 's|^[a-zA-Z][a-zA-Z0-9+.-]*://[^/:]*:\([0-9][0-9]*\).*|\1|p')
+PPORT=${PPORT:-8888}
+
+# LAN 侧设备名（桥接后是 br-lan；netifd 改名也能跟上）
+LANDEV=$(ubus call network.interface.lan status 2>/dev/null \
+    | sed -n 's/.*"l3_device": "\([^"]*\)".*/\1/p' | head -1)
+LANDEV=${LANDEV:-br-lan}
+
+EN=$(uci -q get firewall.block_portal_lan.enabled)
+EN=${EN:-1}
+
+# 关掉屏蔽时把旁路一并撤掉，避免留下一条「跳过 UA3F」的规则
+if [ "$EN" != "1" ]; then
+    iptables -t mangle -D PREROUTING -i "$LANDEV" -d "$ACIP" -p tcp --dport "$PPORT" -j RETURN 2>/dev/null
+    exit 0
+fi
+
+# 必须排在 UA3F 的 `-A PREROUTING -p tcp -j UA3F` 之前，所以插到第 1 位
+iptables -t mangle -C PREROUTING -i "$LANDEV" -d "$ACIP" -p tcp --dport "$PPORT" -j RETURN 2>/dev/null || \
+    iptables -t mangle -I PREROUTING 1 -i "$LANDEV" -d "$ACIP" -p tcp --dport "$PPORT" -j RETURN

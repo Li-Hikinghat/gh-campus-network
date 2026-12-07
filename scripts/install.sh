@@ -3,11 +3,14 @@
 #
 # 用法:
 #   sh install.sh <账号> <密码> [--switch] [--iface eth0.2] [--acname hhxy]
-#                 [--vlan 3017] [--portal http://1.1.1.1:8888]
+#                 [--acip 1.1.1.1] [--vlan 3017] [--portal http://1.1.1.1:8888]
 #
 #   --switch   安装并验证通过后，把校园口切成默认出口（会同时启用看门狗）
+#   --acip     AC（网关）地址；不给就取 --portal 里的 IP，再退回 1.1.1.1
 #
 # 不带 --switch 时只建接口（metric 10）、装服务、不改变现有上网路径。
+# 会额外写一条防火墙规则：LAN → AC:门户端口 一律 REJECT，防止内网设备打开
+# 门户页、用别的账号"抢认证"（关掉见文末，只影响内网设备，不影响认证脚本）。
 
 set -u
 
@@ -16,11 +19,13 @@ PASSWD=""
 SWITCH=0
 IFACE=eth0.2
 ACNAME=hhxy
+ACIP=1.1.1.1
+ACIP_SET=0
 VLAN=3017
 PORTAL=http://1.1.1.1:8888
 
 usage() {
-    sed -n '2,12p' "$0"
+    sed -n '2,13p' "$0"
     exit 1
 }
 
@@ -29,6 +34,7 @@ while [ $# -gt 0 ]; do
         --switch) SWITCH=1; shift ;;
         --iface)  IFACE=$2; shift 2 ;;
         --acname) ACNAME=$2; shift 2 ;;
+        --acip)   ACIP=$2; ACIP_SET=1; shift 2 ;;
         --vlan)   VLAN=$2; shift 2 ;;
         --portal) PORTAL=$2; shift 2 ;;
         -h|--help) usage ;;
@@ -40,6 +46,15 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$USERID" ] && [ -n "$PASSWD" ] || usage
+
+# 门户地址是唯一来源：--acip 显式给了就听它的，否则用 --portal 里的 IP。
+# （campus-drcom 与防火墙规则必须指向同一个 AC，否则要么认证失败、要么规则拦空）
+if [ "$ACIP_SET" = "0" ]; then
+    PIP=$(echo "$PORTAL" | sed -n 's|^[a-zA-Z][a-zA-Z0-9+.-]*://\([0-9][0-9.]*\).*|\1|p')
+    [ -n "$PIP" ] && ACIP=$PIP
+fi
+PPORT=$(echo "$PORTAL" | sed -n 's|^[a-zA-Z][a-zA-Z0-9+.-]*://[^/:]*:\([0-9][0-9]*\).*|\1|p')
+PPORT=${PPORT:-8888}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 TS=$(date +%s)
@@ -63,8 +78,9 @@ cp "$HERE/campus-drcom.sh"   /usr/libexec/campus-drcom.sh
 cp "$HERE/campus-guard.sh"   /usr/libexec/campus-guard.sh
 cp "$HERE/campus-drcom.init" /etc/init.d/campus-drcom
 cp "$HERE/campus-guard.init" /etc/init.d/campus-guard
+cp "$HERE/portal-block.dsh"  /etc/portal-block.dsh
 chmod 755 /usr/libexec/campus-drcom.sh /usr/libexec/campus-guard.sh \
-          /etc/init.d/campus-drcom /etc/init.d/campus-guard
+          /etc/init.d/campus-drcom /etc/init.d/campus-guard /etc/portal-block.dsh
 
 say "写入凭据（0600，明文）"
 touch /etc/config/campus-drcom
@@ -73,13 +89,13 @@ uci -q set campus-drcom.main=settings
 uci -q set campus-drcom.main.enabled='1'
 uci -q set campus-drcom.main.iface="$IFACE"
 uci -q set campus-drcom.main.portal="$PORTAL"
-uci -q set campus-drcom.main.acip='1.1.1.1'
+uci -q set campus-drcom.main.acip="$ACIP"
 uci -q set campus-drcom.main.acname="$ACNAME"
 uci -q set campus-drcom.main.vlan="$VLAN"
 uci -q set campus-drcom.main.user="$USERID"
 uci -q set campus-drcom.main.password="$PASSWD"
 uci -q commit campus-drcom
-echo "  user=$USERID  acname=$ACNAME  vlan=$VLAN"
+echo "  user=$USERID  acip=$ACIP  acname=$ACNAME  vlan=$VLAN"
 
 say "建 campus 接口（先 metric 10，不抢默认路由）"
 uci -q set network.campus=interface
@@ -98,9 +114,45 @@ else
     echo "  已在 wan 区"
 fi
 
+say "屏蔽内网设备访问门户登录页"
+# 为什么要拦：内网设备（NAT 后面）能打开 1.1.1.1:8888 的登录页，就可能在上面
+# 用别的账号再认证一次；门户按 IP+MAC 绑定，而它只看得见路由器的 IP/MAC，
+# 这一下会把会话从路由器身上抢走（或被门户判成 503/风控）。
+# 只拦「转发到 AC 的门户端口」：认证脚本走 OUTPUT、1.1.1.1 的 53/443 都不动。
+uci -q set firewall.block_portal_lan=rule
+uci -q set firewall.block_portal_lan.name='block-portal-from-lan'
+uci -q set firewall.block_portal_lan.src='lan'
+uci -q set firewall.block_portal_lan.dest='wan'
+uci -q set firewall.block_portal_lan.proto='tcp'
+uci -q set firewall.block_portal_lan.dest_ip="$ACIP"
+uci -q set firewall.block_portal_lan.dest_port="$PPORT"
+uci -q set firewall.block_portal_lan.target='REJECT'
+uci -q set firewall.block_portal_lan.enabled='1'
+# UA3F 在 mangle PREROUTING 就把全部 TCP 转去 :1080，FORWARD 根本看不到门户流量，
+# 所以再挂一个 include：把门户流量 RETURN 回正常路径，让上面的 REJECT 命中。
+uci -q set firewall.portal_block=include
+uci -q set firewall.portal_block.type='script'
+uci -q set firewall.portal_block.path='/etc/portal-block.dsh'
+uci -q set firewall.portal_block.reload='1'
+uci -q commit firewall
+echo "  LAN -> $ACIP:$PPORT  REJECT（含 UA3F 前置旁路）"
+echo "  想让内网设备自己认证（或要看门户）就关掉："
+echo "    uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload"
+
 say "应用网络"
 nohup /etc/init.d/network reload >/tmp/install_net.log 2>&1 &
 sleep 12
+
+say "应用防火墙（含上面的门户屏蔽规则）"
+/etc/init.d/firewall reload
+if iptables -S 2>/dev/null | grep -q -- "--dport $PPORT"; then
+    echo "  规则已生效（iptables 里能看到 --dport $PPORT）"
+else
+    echo "  未能在 iptables 里确认（非 fw3/iptables 后端）；请核对 nft list ruleset | grep $PPORT"
+fi
+if iptables -t mangle -S PREROUTING 2>/dev/null | grep -q -- "--dport $PPORT"; then
+    echo "  门户旁路已在 PREROUTING（排在 UA3F 之前）"
+fi
 
 say "启动认证保活"
 /etc/init.d/campus-drcom enable >/dev/null 2>&1
@@ -153,3 +205,4 @@ fi
 say "完成"
 echo "  日志: logread | grep -E 'campus-drcom|campus-guard'"
 echo "  回滚: uci set network.campus.metric='10'; uci commit network; /etc/init.d/network reload"
+echo "  门户屏蔽: uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload"

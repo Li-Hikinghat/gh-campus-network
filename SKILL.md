@@ -1,6 +1,6 @@
 ---
 name: guanghang-campus-network
-description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园网做自动认证、双出口回退与防共享检测（Dr.COM webauth + UA3F）。当用户提到广航校园网、Dr.COM 认证、UA3F 崩溃、或路由器认证后断网时使用。
+description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园网做自动认证、双出口回退与防共享检测（Dr.COM webauth + UA3F）。当用户提到广航校园网、Dr.COM 认证、UA3F 崩溃、路由器认证后断网，或内网设备能打开 1.1.1.1:8888 门户页/被人抢认证时使用。
 ---
 
 # 广航校园网自动认证（OpenWrt）
@@ -52,6 +52,7 @@ opkg update 2>&1 | tail -3      # 或 apk update
 
 - 用户是广航（广州航海学院）学生，想让路由器/软路由自动登录校园网
 - 认证成功后路由器断网、或校园网被"多设备检测"限制
+- 内网设备（手机/电脑）能打开 `1.1.1.1:8888` 门户页，担心被别人的账号"抢认证"（第 3 步末）
 - UA3F 装不上 / 一启动就崩 / 反复重启
 - 5G WiFi 能搜到但手机连不上超时
 - 无线校园网速度低到无法使用
@@ -131,6 +132,32 @@ uci commit campus-drcom
 ```
 
 该时段只探测（约每 5 分钟一次）、不登录；07:00 后第一轮自动恢复认证。留空即关闭。
+
+**顺手堵住"内网设备抢认证"**（推荐）：内网设备只要能打开 `1.1.1.1:8888` 的登录页，就能在上面用别的账号再登录一次。门户按 **IP+MAC** 绑定，而网关只看得见路由器的 IP/MAC——这一下等于把会话从路由器身上抢走（或被门户判成 503/风控）。两条配合才拦得住：filter 里一条 REJECT + 一个 include 让门户流量在 UA3F 之前旁路；认证脚本走的 OUTPUT 和 `1.1.1.1` 的 53/443（Cloudflare DNS/DoH）都不动：
+
+```sh
+uci set firewall.block_portal_lan=rule
+uci set firewall.block_portal_lan.name='block-portal-from-lan'
+uci set firewall.block_portal_lan.src='lan'
+uci set firewall.block_portal_lan.dest='wan'
+uci set firewall.block_portal_lan.proto='tcp'
+uci set firewall.block_portal_lan.dest_ip='1.1.1.1'
+uci set firewall.block_portal_lan.dest_port='8888'
+uci set firewall.block_portal_lan.target='REJECT'
+uci set firewall.block_portal_lan.enabled='1'
+
+# ★ 必须：UA3F 在 mangle PREROUTING 把全部 TCP 转去 :1080，包到不了 FORWARD
+cp scripts/portal-block.dsh /etc/portal-block.dsh && chmod 755 /etc/portal-block.dsh
+uci set firewall.portal_block=include
+uci set firewall.portal_block.type='script'
+uci set firewall.portal_block.path='/etc/portal-block.dsh'
+uci set firewall.portal_block.reload='1'
+uci commit firewall && /etc/init.d/firewall reload
+```
+
+验证（三条一起看才算对）：路由器上 `curl -s -o /dev/null -w '%{http_code}\n' http://1.1.1.1:8888/webauth.do` 仍有 200/302；内网设备打开 `http://1.1.1.1:8888/` **立即**失败（不是转圈到超时）；`iptables -t mangle -S PREROUTING | head -3` 第一条是 `-d 1.1.1.1 ... --dport 8888 -j RETURN`。
+关掉：`uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload`（会把 mangle 旁路一起撤掉）。彻底撤销：删 `firewall.block_portal_lan` 与 `firewall.portal_block` 两段、`rm /etc/portal-block.dsh`、删掉 `mangle PREROUTING` 里那条 8888 RETURN，再重载防火墙。
+注意三点：只影响经路由器 NAT 的流量，第 9 步的透明 AP（二层桥）客户端不受影响；AC 地址/端口换了要同步 `dest_ip`/`dest_port`（`campus-drcom.main.acip` 一起改）；没有 UA3F 的机器上 include 仍然无害（RETURN 之后照常 REJECT）。
 
 ## 第 4 步：双出口 + 看门狗（顺序强制）
 
@@ -426,6 +453,7 @@ DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh                  # 干跑
 - [ ] `https://www.baidu.com` 200
 - [ ] `pgrep -f campus-drcom`、`campus-guard`、`ua3f` 都在
 - [ ] `iptables -S FORWARD | grep 3544` 有 DROP
+- [ ] 内网设备打开 `http://1.1.1.1:8888/` 立即失败，而路由器上 `curl` 同一地址仍有响应；`iptables -t mangle -S PREROUTING | head -3` 第一条是门户 RETURN（门户屏蔽规则生效）
 - [ ] 抓包：单一源 IP、TTL 全 64、SYN 无 TS
 - [ ] `zone_wan_input` 结尾是 `src_REJECT`，`0.0.0.0` 上无管理端口暴露（第 8 步）
 - [ ] `network.campus.hostname='*'`，`ip maddr show dev <WAN>` 不含 `224.0.0.251`

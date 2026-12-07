@@ -11,6 +11,7 @@ DEV=${DEV:-mmcblk0}
 PHYS_IF=${PHYS_IF:-eth0}
 R24_IF=${R24_IF:-ra0}
 R5_IF=${R5_IF:-rax0}
+PIN_STATUS=${PIN_STATUS:-/tmp/dns-pin.status}
 NAP="sleep 1"
 
 s_rx=0
@@ -52,10 +53,13 @@ while :; do
         fi
     fi
 
+    pinf=""
+    [ -s "$PIN_STATUS" ] && pinf="$PIN_STATUS"
+
     out=$(awk -v st="$state" \
               -v srxa="$s_rx" -v stxa="$s_tx" -v disk="$disk" -v share="$share" -v emmc="$emmc" \
               -v wan="$WAN_IF" -v lan="$LAN_IF" -v phys="$PHYS_IF" \
-              -v r24="$R24_IF" -v r5="$R5_IF" -v dev="$DEV" '
+              -v r24="$R24_IF" -v r5="$R5_IF" -v dev="$DEV" -v pinf="$pinf" '
     function rate(cur, prev, dt) {
         if (prev == "" || cur < prev) return 0
         return (cur - prev) / dt
@@ -118,6 +122,17 @@ while :; do
         getline la < "/proc/loadavg"
         split(la, lav, " ")
 
+        # DNS 钉住状态：dns-pin.sh 写的每行一个 JSON 对象，这里只做拼接，不再解析
+        plist = ""
+        if (pinf != "") {
+            while ((getline pl < pinf) > 0) {
+                sub(/[[:space:]]+$/, "", pl)
+                if (pl == "") continue
+                plist = (plist == "") ? pl : plist "," pl
+            }
+            close(pinf)
+        }
+
         dtotal = total - p_total
         didle  = idle - p_idle
         usage = (dtotal > 0) ? 100 * (dtotal - didle) / dtotal : 0
@@ -144,7 +159,7 @@ while :; do
         printf "\"wifi\":{\"r24\":{\"rx\":%.0f,\"tx\":%.0f},\"r5\":{\"rx\":%.0f,\"tx\":%.0f}},", a_rx, a_tx, b_rx, b_tx
         printf "\"conn\":{\"n\":%.0f,\"max\":%.0f},", conn, cmax
         printf "\"dio\":{\"r\":%.0f,\"w\":%.0f,\"r_total\":%.0f,\"w_total\":%.0f},", dio_r, dio_w, drd, dwr
-        printf "\"emmc\":%s}\n", emmc
+        printf "\"emmc\":%s,\"pin\":[%s]}\n", emmc, plist
 
         printf "%.0f %.0f %.3f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", \
             total, idle, nowf, wr, wt, lr, lt, drd, dwr, pr, pt, ar, at, br, bt > "/dev/stderr"

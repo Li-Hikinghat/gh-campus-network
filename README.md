@@ -414,6 +414,23 @@ WAN 上下行（含"物理口合计"）、LAN（对客户端方向）、无线 5
 如果挂了 eMMC/U 盘，还会多一张卡：**硬盘读写速率、累计读写、已用/剩余容量、eMMC 健康度（磨损档位与寿命状态）**。
 底部有**刷新间隔滑块**（1.0–3.0 秒，步进 0.1），选择存在 localStorage；曲线固定保留最近 3 分钟。
 
+#### DNS 钉住卡（装了 `dns-pin.sh` 才有）
+
+用 DNS 钉住（见 `reference/dns-pin.md`）时，面板会多一张卡：每个域名一行，**用字体颜色 + 文字**说清这一轮的状态。数字来自脚本每轮的实测，不是估算：
+
+| 显示 | 颜色 | 含义 |
+|---|---|---|
+| `5/5 可达IP` | 绿 | 配置的候选全通，当前钉住的 IP 可用 |
+| `2/5 可达IP` | 黄 | 只有部分候选能通；`0/N` 表示配置的候选全废、靠 DoH 兜底钉上了一个 |
+| `解绑*直连` | 红 | 全部候选都不通，已解除钉住、回落上游解析 |
+
+数据链路很短：`dns-pin.sh` 每轮写 `/tmp/dns-pin.status`（每行一个 JSON）→ 采集器原样拼进 `/tmp/monitor.json` 的 `pin` 字段 → 页面渲染，**不额外发起探测**。没有这个文件（没装钉住）时卡片自动隐藏。
+
+两点容易误判：
+
+- 卡片右上角是**数据新鲜度**。00:00–07:59 脚本静默，超过 20 分钟的数据会标「已过时」并把行调暗——不是面板坏了。
+- `x/y` 的 `y` 只数**配置行里的候选**（不含 DoH 补出来的）。为了让数字真实，脚本每轮把候选全探一遍：5 个候选 ≈ 5 次轻量请求 / 2–3 分钟，全不通时最坏 `5 × 6 s` 一轮。候选别列太多。
+
 #### 为什么某些流量"看不到"（重要）
 
 这套面板读的是 `/proc/net/dev` 的接口计数器，**接口方向/选型搞错就会看起来偏低**，实测踩过三个坑：
@@ -463,6 +480,7 @@ sh monitor/install.sh
 - 采集器开头的 `SHARE_DIR`（默认 `/mnt/disk`）指向要显示容量的挂载点，`DEV`（默认 `mmcblk0`）指向要看 I/O 与健康度的块设备；
 - 想看别的传感器的温度，把 `/sys/class/thermal/thermal_zone0/temp` 换成对应 zone；
 - eMMC 的 `life_time` / `pre_eol_info` 来自 `/sys/block/<dev>/device/`，U 盘和机械盘没有这两个文件，卡片会自动只显示容量与速率。
+- DNS 钉住卡的数据来自 `dns-pin.sh`，面板侧没有可调项；要改显示口径就改脚本里的 `status_add`。
 
 #### 回滚
 
@@ -869,6 +887,8 @@ gh-campus-network/
 │   ├── netguard.init              # 开机 3 分钟无网 → 自动回退 network.good
 │   ├── firewall.dsh               # 封 Teredo
 │   ├── portal-block.dsh           # 门户流量在 UA3F 之前 RETURN，交给 FORWARD 的 REJECT
+│   ├── dns-pin.sh                 # 把域名钉到"当前可用"的边缘 IP，并上报 x/y 可达性
+│   ├── dns-pin.conf.example       # 候选 IP 配置样例（host|探测URL|候选IP）
 │   └── install.sh                 # 一键安装（默认不切换出口）
 ├── reference/
 │   └── portal-protocol.md         # 门户协议与抓包证据
@@ -916,6 +936,7 @@ python3 tools/privacy-audit.py .
 - 2026-10-22 事件处置：新增 **§5.4 撤销 eMudhra / emSign 信任**。实测本机 `curl https://dv-g3b-emudhra.…` 返回 "successfully connected — that's bad!"，说明 2023 年的信任库仍锚定 `emSign ECC Root CA - G3`；已用 `tools/distrust-ca.sh` 删除 4 张 emSign 根证书（140→136），6 个测试域名全部验证失败，正常站点不受影响；经 AAA 交叉签名的链路仍可连，已记录为已知限制。
 - 2026-10-23 新增 **§3.8 状态监控面板** 与 `monitor/` 目录：纯 shell 采集 + uhttpd CGI + 单文件页面，不装任何包；覆盖 CPU/温度/负载、内存、存储、连接数、WAN/LAN 速率、累计流量，以及 eMMC 的读写速率、容量、健康度。记录了四个坑：busybox 无亚秒 sleep（写成 0.5s 会空转打满 CPU）、`awk getline` 不拆字段、`systime()` 整秒粒度算速率会错、CGI 执行位与离线依赖。
 - 2026-10-23 新增 **§3.7 透明 AP 模式**：2.4G 桥接校园口、客户端各自认证，与 NAT/UA3F 并存互不影响。含多 MAC 前置验证（macvlan 实测拿到校园地址）、落地步骤、桥后客户端的 DHCP 验证，以及三个坑：守进程早于接口导致 120s 退避、apbridge 用 procd 会 crash loop、缺回退导致一次改错全断网（新增 `netguard` 自动回退）。
+- 2026-12-07 新增 **面板的 DNS 钉住卡**（issue #6）：`dns-pin.sh` 每轮把候选**全部**探一遍，写 `/tmp/dns-pin.status`（每行一个 JSON），采集器原样拼进 `monitor.json` 的 `pin` 字段，页面按 `x/y 可达IP`（绿/黄）与 `解绑*直连`（红）显示，超过 20 分钟标「已过时」。代价写进了文档：探测次数从每轮 1 次变成候选数，全不通时最坏 `候选数 × 6 s`；手工干跑的 `[DRY] status` 行便于核对，不影响面板数据。
 
 ---
 

@@ -17,11 +17,16 @@
 #
 # 手动跑一次看结果：DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh
 #
+# 面板联动：每跑完一轮写 /tmp/dns-pin.status（每行一个 JSON 对象，
+#           monitor-daemon 原样拼成 "pin":[...]）。没有这个文件时面板不显示该卡。
+#           字段：h=域名 ok=可达候选数 tot=候选总数 st=pinned|unpinned ts=写入时刻
+#
 # 影响面：只改列出的域名的 A 记录；不碰路由、防火墙、NAT。
 
 CONF="/etc/dns-pin.conf"
 HOSTS="/etc/dns-pin.hosts"
 STATE="/etc/dns-pin.state"
+STATUS="/tmp/dns-pin.status"
 LOG="/tmp/dns-pin.log"
 LOCK="/tmp/dns-pin.lock"
 SKIPDIR="/tmp/dns-pin-skip"
@@ -39,6 +44,16 @@ probe() {
 	# 必须发完整 HTTPS 请求：只测 TCP 会被透明代理/中间盒骗过
 	curl -sS -o /dev/null --connect-timeout 3 --max-time 6 \
 		--resolve "$1:443:$3" "$2" >/dev/null 2>&1
+}
+
+status_add() {
+	# 面板状态行。域名只允许 [A-Za-z0-9._-]（见主循环的校验），写进 JSON 不用转义
+	if [ "$DRY" = 1 ]; then
+		echo "[DRY] status $1 $2/$3 $4"
+		return
+	fi
+	printf '{"h":"%s","ok":%s,"tot":%s,"st":"%s","ts":%s}\n' \
+		"$1" "$2" "$3" "$4" "$(date +%s)" >> "$STATUS.tmp"
 }
 
 discover() {
@@ -135,48 +150,107 @@ echo $((now + mins * 60)) > "$SCHED/next"
 
 [ -f "$CONF" ] || { log "missing $CONF"; exit 1; }
 [ -f "$STATE" ] || : > "$STATE"
-rm -f "$STATE.tmp" "$HOSTS.tmp"
+rm -f "$STATE.tmp" "$HOSTS.tmp" "$STATUS.tmp"
+: > "$STATUS.tmp"
 mkdir -p "$SKIPDIR" 2>/dev/null
 
 dirty=0
 
 while IFS='|' read -r host url cands; do
 	case "$host" in ''|\#*) continue ;; esac
+	# 域名要原样写进面板的 JSON，出现别的字符直接跳过（配置写错时给日志，不污染页面）
+	case "$host" in
+		*[!A-Za-z0-9._-]*) log "skip invalid host: $host"; continue ;;
+	esac
 
-	# 全部候选都失败的域名退避 30 分钟，避免持续探测被封的目标
+	# 候选总数按配置行算；DoH 补出来的 IP 只做兜底，不计入面板的 x/y
+	tot=0
+	for ip in $cands; do tot=$((tot + 1)); done
+
+	# 缺探测 URL 或没有候选的行走不通，硬跑只会在面板上显示 0/0，直接跳过并记日志
+	if [ -z "$url" ] || [ "$tot" = 0 ]; then
+		log "skip bad conf line for $host (need probe url and candidates)"
+		continue
+	fi
+
+	# 全部候选都失败的域名退避 10 分钟，避免持续探测被封的目标。
+	# 退避期不探测，面板就保持「解绑*直连」——这正是退避的语义
 	skipfile="$SKIPDIR/$host"
 	if [ -f "$skipfile" ] && [ "$(date +%s)" -lt "$(cat "$skipfile" 2>/dev/null || echo 0)" ]; then
+		status_add "$host" 0 "$tot" unpinned
 		continue
 	fi
 
 	cur="$(state_get "$host")"
+	cur_seen=0
+	cur_ok=0
+	ok=0
+	good=""
+
+	# 全量探测：面板要显示 x/y，每个候选都必须试一次。
+	# 这里失败不重试（5 个死 IP 逐个重试能把一轮拖到 1 分钟），
+	# 真正决定是否切走的那次探测在下面单独确认。
+	for ip in $cands; do
+		[ -z "$ip" ] && continue
+		[ "$ip" = "$cur" ] && cur_seen=1
+		if probe "$host" "$url" "$ip"; then
+			ok=$((ok + 1))
+			good="$good $ip"
+			[ "$ip" = "$cur" ] && cur_ok=1
+		fi
+	done
+
+	# 钉住的 IP 可能来自 DoH（不在候选里）：单独探，失败再确认一次
+	if [ -n "$cur" ] && [ "$cur_seen" = 0 ]; then
+		{ probe "$host" "$url" "$cur" || probe "$host" "$url" "$cur"; } && cur_ok=1
+	fi
+	# 候选里的当前 IP 首探失败时再确认一次，避免单次抖动就切走
+	if [ -n "$cur" ] && [ "$cur_seen" = 1 ] && [ "$cur_ok" = 0 ] \
+		&& probe "$host" "$url" "$cur"; then
+		cur_ok=1
+		ok=$((ok + 1))
+	fi
 
 	# 当前 IP 可用：保持不动，避免抖动
-	if [ -n "$cur" ] && { probe "$host" "$url" "$cur" || probe "$host" "$url" "$cur"; }; then
+	if [ -n "$cur" ] && [ "$cur_ok" = 1 ]; then
 		rm -f "$skipfile"
+		status_add "$host" "$ok" "$tot" pinned
 		continue
 	fi
 
 	[ -n "$cur" ] && log "$host: current $cur unreachable, discovering"
 
+	# 切走前对探通过的候选再确认一次，只有两次都通才换
 	found=""
-	for ip in $cands $(discover "$host"); do
+	for ip in $good; do
 		[ "$ip" = "$cur" ] && continue
-		if probe "$host" "$url" "$ip" || probe "$host" "$url" "$ip"; then
+		if probe "$host" "$url" "$ip"; then
 			found="$ip"
 			break
 		fi
 	done
+	if [ -z "$found" ]; then
+		# 候选全废时才问 DoH：它给的是另一批边缘节点，日常不该为它多发请求
+		for ip in $(discover "$host"); do
+			[ "$ip" = "$cur" ] && continue
+			case " $good " in *" $ip "*) continue ;; esac
+			if probe "$host" "$url" "$ip"; then
+				found="$ip"
+				break
+			fi
+		done
+	fi
 
 	if [ -n "$found" ]; then
 		rm -f "$skipfile"
 		if [ "$DRY" = 1 ]; then
-			echo "[DRY] $host -> $found"
+			echo "[DRY] $host -> $found ($ok/$tot 可达)"
 		else
 			state_set "$host" "$found"
 			dirty=1
-			log "pinned $host -> $found"
+			log "pinned $host -> $found ($ok/$tot reachable)"
 		fi
+		status_add "$host" "$ok" "$tot" pinned
 	else
 		echo "[FAIL] $host: no candidate reachable"
 		if [ "$DRY" = 1 ]; then
@@ -188,8 +262,12 @@ while IFS='|' read -r host url cands; do
 			log "ALL-FAIL $host: unpinned, fallback to upstream; back off 10m"
 		fi
 		echo $(( $(date +%s) + 600 )) > "$skipfile"
+		status_add "$host" 0 "$tot" unpinned
 	fi
 done < "$CONF"
+
+# 只有完整跑完一轮才替换：脚本被中断（信号、OOM）时面板继续显示上一轮，而不是半截数据
+[ "$DRY" = 1 ] || mv "$STATUS.tmp" "$STATUS"
 
 # 清理配置里已删除的域名，避免残留钉住
 if [ -s "$STATE" ]; then

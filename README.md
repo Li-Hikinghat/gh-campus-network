@@ -102,6 +102,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: connect.rom.miui.com' \
 - 校园 DHCP 给的是 `10.x.x.x/19`，网关 `10.x.x.1`，DNS `223.5.5.5 / 114.114.114.114`
 - 认证按 **IP+MAC** 绑定；换 IP（重新 DHCP）需要重新认证
 - 会话会过期/被踢，所以需要常驻保活
+- **内网设备仍能打开门户页**（`http://1.1.1.1:8888/`）：它提交的登录请求里 `wlanuserip/mac` 是**路由器的**（网关只看得见路由器），等于把会话从路由器身上抢走 → 用 3.9 节的一条规则挡掉
 
 ---
 
@@ -125,6 +126,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: connect.rom.miui.com' \
 - **主出口**：校园口 `campus`（metric 0）
 - **备用出口**：手机热点 `wan`（metric 20），校园线连续 3 次探测失败时自动接管
 - **反检测三件套**：UA 改写、TTL=64、出站无 TCP 时间戳（详见第 5 节）
+- **门户屏蔽**：LAN → `1.1.1.1:8888` 一律 REJECT，内网设备打不开登录页（3.9 节）
 
 ---
 
@@ -470,6 +472,78 @@ rm -f /usr/sbin/monitor-daemon /etc/init.d/monitor /www/cgi-bin/monitor
 rm -rf /www/monitor
 ```
 
+### 3.9 把内网设备挡在门户登录页外（防"抢认证"）
+
+**问题**：门户按 **IP+MAC** 绑定会话，而网关只看得到路由器的 campus IP 和 MAC。内网设备只要能打开 `http://1.1.1.1:8888/` 的登录页，就能在上面提交一次登录——这一下的 `wlanuserip/mac` 仍然是**路由器的**，等于把"这个 IP+MAC 归谁"改写掉：轻则路由器会话被顶掉、要重登，重则门户 503 / 触发风控。未认证时更明显：网关对任意 HTTP 返回 302，宿舍里谁打开浏览器都会弹出门户页。
+
+**做法**：一条 UCI 规则，只拦「LAN 区 → wan 区 / 目的 AC 的门户端口」：
+
+```sh
+uci set firewall.block_portal_lan=rule
+uci set firewall.block_portal_lan.name='block-portal-from-lan'
+uci set firewall.block_portal_lan.src='lan'
+uci set firewall.block_portal_lan.dest='wan'
+uci set firewall.block_portal_lan.proto='tcp'
+uci set firewall.block_portal_lan.dest_ip='1.1.1.1'
+uci set firewall.block_portal_lan.dest_port='8888'
+uci set firewall.block_portal_lan.target='REJECT'
+uci set firewall.block_portal_lan.enabled='1'
+uci commit firewall && /etc/init.d/firewall reload
+```
+
+`scripts/install.sh` 会自动写这条规则，目的 IP/端口取自 `--portal`（可用 `--acip` 单独覆盖），不需要再手工敲。
+
+**但它单独拦不住（实测）**：UA3F 的 TPROXY 在 `mangle PREROUTING` 就把**全部** LAN TCP 转去 `:1080`（`-A UA3F -p tcp -j TPROXY --on-port 1080`），包根本没走到 `FORWARD`，上面那条 REJECT 一次都不会命中。所以还要挂一个 include：把门户流量 **RETURN** 回正常路径（不是 DROP——RETURN 让包继续走 `FORWARD`，客户端立刻被拒绝，而不是干等超时），认证脚本走 `OUTPUT`，完全不受影响。
+
+```sh
+cp scripts/portal-block.dsh /etc/portal-block.dsh && chmod 755 /etc/portal-block.dsh
+uci set firewall.portal_block=include
+uci set firewall.portal_block.type='script'
+uci set firewall.portal_block.path='/etc/portal-block.dsh'
+uci set firewall.portal_block.reload='1'
+uci commit firewall && /etc/init.d/firewall reload
+```
+
+**这条规则必须带 `-i <LAN 桥>`（实测踩的坑）**：UA3F 自己的上游连接带 `fwmark 0x1c9`，会被 `ip rule` 送回 `lo`，再以「目的 `1.1.1.1:8888`」的形式经过 `PREROUTING(in=lo)`。不加来源限制时，RETURN 会把 UA3F 访问门户的连接一起放过，结果是**路由器自己反而打不开门户**、认证 POST 超时。只匹配从 LAN 桥进来的包，既挡住内网设备，又完全不动路由器的 `OUTPUT` 路径。
+
+**为什么只封 8888，不封整个 `1.1.1.1`**：`1.1.1.1` 同时是 Cloudflare 的 DNS/DoH，封整段会连带弄坏内网设备的解析；而门户只在这个 AC 的 8888 上（实测跳转的 `Location` 一直是 `:8888`，见 `reference/portal-protocol.md`）。
+
+**验证（两条必须一起看）**：
+
+```sh
+# 1) 路由器自己仍能打开门户 —— 证明没误伤 OUTPUT，认证保活照常
+curl -s -o /dev/null -w '%{http_code}\n' http://1.1.1.1:8888/webauth.do   # 200/302，不能是 000
+# 2) 在电脑/手机上打开 http://1.1.1.1:8888/ → 立刻"无法访问此网站"，不是转圈到超时
+curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://1.1.1.1:8888/        # 期望 000
+# 3) 规则确实在（fw3 用前者，fw4 用后者）
+iptables -S | grep 8888
+iptables -t mangle -S PREROUTING | head -3      # 第一条应是 -d 1.1.1.1 ... --dport 8888 -j RETURN
+nft list ruleset | grep -A3 8888
+```
+
+**临时放行 / 回滚**：
+
+```sh
+# 关掉（规则留着，随时能再打开；mangle 旁路会被 include 一起撤掉）
+uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload
+# 彻底删掉：两个 uci 段 + include 文件 + mangle 残留
+uci delete firewall.block_portal_lan; uci delete firewall.portal_block; uci commit firewall
+rm -f /etc/portal-block.dsh
+while iptables -t mangle -C PREROUTING -i br-lan -d 1.1.1.1/32 -p tcp -m tcp --dport 8888 -j RETURN 2>/dev/null; do
+    iptables -t mangle -D PREROUTING -i br-lan -d 1.1.1.1/32 -p tcp -m tcp --dport 8888 -j RETURN
+done
+/etc/init.d/firewall reload
+```
+
+**限制（别忽略）**：
+
+- 只影响**经路由器 NAT** 的流量。3.7 节的透明 AP（2.4G 二层桥到 `br-campus`）不受影响——那些客户端本来就该各自认证。
+- **`portal-block.dsh` 是必需品，不是可选优化**：UA3F 全量 TPROXY 的情况下只有它会生效；它必须排在 UA3F 的 `PREROUTING` 跳转之前，所以脚本固定插在第 1 位。UA3F 停掉时它仍然留着（无害），REJECT 继续生效。
+- AC 换地址/端口时要同步改 `dest_ip`/`dest_port`（连同 `campus-drcom.main.acip`），否则规则会拦空、等于没装。
+- 旁路脚本面向 **fw3/iptables**。24.10+（fw4/nftables）上 UCI 规则照样生效，但 `portal-block.dsh` 没有 iptables 会记一条日志后退出——UA3F 若也在跑，需要把它翻译成 nft 规则（未实测，先别在没验证的机器上套）。
+- 屏蔽之后内网设备**再也看不到门户页**（包括查套餐、看在线时长、自己下线）：要看就从路由器上 `curl`，或临时按上面的命令关掉规则。
+- 会话过期到保活重登之间的几十秒里，内网浏览器会看到"打不开"而不是登录页——这是预期行为，`campus-drcom` 下一轮会自己恢复。
+
 ---
 
 ## 4. 踩坑清单
@@ -777,6 +851,7 @@ gh-campus-network/
 │   ├── apbridge.init              # 开机把 ra0 挪进 br-campus（一次性任务）
 │   ├── netguard.init              # 开机 3 分钟无网 → 自动回退 network.good
 │   ├── firewall.dsh               # 封 Teredo
+│   ├── portal-block.dsh           # 门户流量在 UA3F 之前 RETURN，交给 FORWARD 的 REJECT
 │   └── install.sh                 # 一键安装（默认不切换出口）
 ├── reference/
 │   └── portal-protocol.md         # 门户协议与抓包证据

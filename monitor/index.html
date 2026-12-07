@@ -32,6 +32,14 @@
   .dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--red)}
   .dot.ok{background:var(--green)}
   .ok-color{color:var(--green)} .warn-color{color:var(--orange)}
+  .pin-row span,.pin-row b{font-weight:500}
+  .pin-row span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pin-row b{flex:none;margin-left:10px}
+  .pin-row.good span,.pin-row.good b{color:var(--green)}
+  .pin-row.warn span,.pin-row.warn b{color:var(--orange)}
+  .pin-row.bad span,.pin-row.bad b{color:var(--red)}
+  .pin-list.stale{opacity:.45}
+  .pin-age{float:right;font-weight:400;color:var(--dim);letter-spacing:0}
   .ctrl{margin-top:14px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
   .ctrl label{font-size:12px;color:var(--dim);white-space:nowrap}
   .ctrl output{font-variant-numeric:tabular-nums;color:var(--fg);font-weight:600;min-width:64px;display:inline-block}
@@ -136,6 +144,11 @@
     <div class="stat"><span>硬盘累计写</span><b id="dio_wt">—</b></div>
     <div class="stat"><span>本面板统计</span><b id="t_sess">—</b></div>
   </div>
+
+  <div class="card" id="pin_card" style="display:none">
+    <h2>DNS 钉住<span class="pin-age" id="pin_age"></span></h2>
+    <div class="pin-list" id="pin_list"></div>
+  </div>
 </div>
 
 <div class="card" style="margin-top:14px">
@@ -204,6 +217,48 @@ function draw(id, series) {
     ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
     ctx.fillStyle = color + '14'; ctx.fill();
   });
+}
+
+// ---- DNS 钉住状态（dns-pin.sh 每轮写 /tmp/dns-pin.status，采集器拼成 d.pin）----
+// 语义：pinned = 正在钉的 IP 可用，x/y 是"配置的候选里几个能通"；
+//       unpinned = 全部候选都失败，该域名已解绑、回落上游解析（直连）。
+const pinCard = document.getElementById('pin_card');
+const pinList = document.getElementById('pin_list');
+const pinAge  = document.getElementById('pin_age');
+const PIN_STALE = 1200;                         // 夜间静默 + 3 分钟抖动，超过 20 分钟必是旧数据
+
+function ageText(sec) {
+  if (sec < 90) return '刚刚更新';
+  if (sec < 3600) return Math.round(sec / 60) + ' 分钟前';
+  return (sec / 3600).toFixed(1) + ' 小时前';
+}
+
+function renderPin(list, now) {
+  if (!list.length) { pinCard.style.display = 'none'; return; }
+  pinCard.style.display = '';
+  let newest = 0;
+  const frag = document.createDocumentFragment();
+  for (const p of list) {
+    const pinned = p.st === 'pinned';
+    const ok = +p.ok || 0, tot = +p.tot || 0;
+    const row = document.createElement('div');
+    row.className = 'stat pin-row ' +
+      (!pinned ? 'bad' : (tot > 0 && ok >= tot ? 'good' : 'warn'));
+    const h = document.createElement('span');
+    h.textContent = p.h;
+    h.title = p.h;                              // 窄卡片里长域名会省略，悬停看全名
+    const v = document.createElement('b');
+    v.textContent = pinned ? ok + '/' + tot + ' 可达IP' : '解绑*直连';
+    row.appendChild(h); row.appendChild(v);
+    frag.appendChild(row);
+    if ((+p.ts || 0) > newest) newest = +p.ts || 0;
+  }
+  while (pinList.firstChild) pinList.removeChild(pinList.firstChild);
+  pinList.appendChild(frag);
+  const age = newest ? Math.max(0, now - newest) : 0;
+  const stale = age > PIN_STALE;
+  pinList.className = 'pin-list' + (stale ? ' stale' : '');
+  pinAge.textContent = ageText(age) + (stale ? ' · 已过时' : '');
 }
 
 let busy = false;
@@ -284,6 +339,8 @@ async function tick() {
     document.getElementById('t_rx').textContent = fmtB(wan.rx_total);
     document.getElementById('t_tx').textContent = fmtB(wan.tx_total);
     document.getElementById('t_sess').textContent = '↓' + fmtB(d.net.s_rx) + '  ↑' + fmtB(d.net.s_tx);
+
+    renderPin(d.pin || [], d.t || 0);
 
     H.cpu.push(cpu); H.mem.push(d.mem.pct); H.conn.push(d.conn.n);
     H.wanRx.push(wan.rx); H.wanTx.push(wan.tx);

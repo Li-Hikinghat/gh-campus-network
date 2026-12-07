@@ -6,65 +6,158 @@
 <title>路由器状态</title>
 <style>
   :root{
-    --bg:#12151a; --card:#1b2028; --line:#2a313c; --fg:#e6edf3; --dim:#8b98a9;
+    --bg:#0b0e13; --card:#151b23; --card-hi:#1b222c; --track:#0a0d12;
+    --line:#242c37; --hair:rgba(255,255,255,.06);
+    --fg:#e8eef6; --dim:#8b98a9;
     --blue:#4aa3ff; --green:#3ddc84; --orange:#ffb020; --red:#ff5d5d; --purple:#b58cff;
+    --radius:14px;
+    --shadow:0 1px 0 rgba(255,255,255,.03) inset, 0 12px 28px -16px rgba(0,0,0,.8);
   }
   *{box-sizing:border-box}
-  body{margin:0;padding:18px;background:var(--bg);color:var(--fg);
-       font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
-  header{display:flex;align-items:baseline;gap:14px;margin-bottom:16px;flex-wrap:wrap}
-  h1{font-size:18px;margin:0;font-weight:600}
-  .meta{color:var(--dim);font-size:12px}
-  .grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
-  .card h2{font-size:12px;color:var(--dim);margin:0 0 8px;font-weight:500;letter-spacing:.04em}
-  .big{font-size:30px;font-weight:600;line-height:1.1;font-variant-numeric:tabular-nums}
-  .unit{font-size:14px;color:var(--dim);margin-left:2px;font-weight:400}
-  .row{display:flex;justify-content:space-between;gap:10px;margin-top:6px;font-size:12px;color:var(--dim)}
-  .row b{color:var(--fg);font-weight:500;font-variant-numeric:tabular-nums}
-  canvas{width:100%;height:44px;display:block;margin-top:10px}
-  .bar{height:6px;background:#0d1015;border-radius:3px;overflow:hidden;margin-top:8px}
-  .bar>i{display:block;height:100%;width:0;background:var(--blue);transition:width .3s}
-  .bar.mem>i{background:var(--purple)} .bar.disk>i{background:var(--orange)} .bar.conn>i{background:var(--green)}
-  .stat{display:flex;justify-content:space-between;padding:4px 0;border-top:1px dashed var(--line);font-size:12px}
-  .stat:first-of-type{border-top:0}
-  .stat span{color:var(--dim)} .stat b{font-weight:500;font-variant-numeric:tabular-nums}
-  .dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--red)}
-  .dot.ok{background:var(--green)}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;min-height:100vh;color:var(--fg);
+       background:
+         radial-gradient(1100px 520px at 8% -8%, rgba(74,163,255,.10), transparent 62%),
+         radial-gradient(900px 480px at 100% 0%, rgba(181,140,255,.08), transparent 58%),
+         var(--bg);
+       font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+       -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+  ::selection{background:rgba(74,163,255,.28)}
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-thumb{background:#232a35;border-radius:999px;border:2px solid var(--bg)}
+  .wrap{max-width:1480px;margin:0 auto;padding:0 20px 28px}
+
+  /* ---------- 顶栏 ---------- */
+  header{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;
+         margin:0 -20px 20px;padding:14px 20px;
+         background:rgba(11,14,19,.74);
+         -webkit-backdrop-filter:blur(14px) saturate(150%);backdrop-filter:blur(14px) saturate(150%);
+         border-bottom:1px solid var(--hair)}
+  h1{display:flex;align-items:center;gap:10px;font-size:17px;margin:0 10px 0 0;font-weight:650;letter-spacing:.01em}
+  h1::before{content:"";width:18px;height:18px;border-radius:6px;flex:none;
+             background:linear-gradient(135deg,var(--blue),var(--purple));
+             box-shadow:0 0 0 1px rgba(255,255,255,.08) inset, 0 0 14px rgba(74,163,255,.35)}
+  .meta{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:999px;
+        background:rgba(255,255,255,.035);border:1px solid var(--hair);
+        color:var(--dim);font-size:12px;line-height:1.4;white-space:nowrap}
+  .meta b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+  .meta:empty{display:none}
+  .meta.status{padding-left:9px}
+  #clock{font-variant-numeric:tabular-nums}
+
+  /* ---------- 卡片 ---------- */
+  .grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+  .card{position:relative;overflow:hidden;display:flex;flex-direction:column;
+        background:linear-gradient(180deg,var(--card-hi),var(--card));
+        border:1px solid var(--hair);border-radius:var(--radius);
+        padding:16px 18px 18px;box-shadow:var(--shadow);
+        transition:border-color .2s ease}
+  .card::before{content:"";position:absolute;left:0;right:0;top:0;height:2px;
+                background:linear-gradient(90deg,var(--accent,var(--blue)),transparent 82%);opacity:.9}
+  .card:hover{border-color:rgba(255,255,255,.13)}
+  .card.panel{margin-top:16px}
+  .grow{flex:1 1 12px;min-height:12px}
+  .grid .card:nth-child(1){--accent:var(--blue)}
+  .grid .card:nth-child(2){--accent:var(--purple)}
+  .grid .card:nth-child(3){--accent:var(--orange)}
+  .grid .card:nth-child(4){--accent:var(--orange)}
+  .grid .card:nth-child(5){--accent:var(--green)}
+  .grid .card:nth-child(6){--accent:var(--blue)}
+  .grid .card:nth-child(7){--accent:var(--green)}
+  .grid .card:nth-child(8){--accent:var(--purple)}
+  .grid .card:nth-child(9){--accent:var(--dim)}
+  .card h2{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dim);
+           margin:0 0 12px;font-weight:600;letter-spacing:.06em}
+  .card h2::before{content:"";width:6px;height:6px;border-radius:2px;flex:none;
+                   background:var(--accent,var(--blue));box-shadow:0 0 10px var(--accent,var(--blue))}
+
+  /* ---------- 数值 ---------- */
+  .big{display:flex;align-items:baseline;font-size:34px;font-weight:650;line-height:1.05;
+       letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .unit{font-size:13px;color:var(--dim);margin-left:4px;font-weight:500;letter-spacing:0}
+  .bar{height:8px;background:var(--track);border-radius:999px;overflow:hidden;margin-top:12px;
+       box-shadow:0 0 0 1px var(--hair) inset}
+  .bar>i{display:block;height:100%;width:0;border-radius:inherit;background-color:var(--blue);
+         background-image:linear-gradient(90deg,rgba(255,255,255,0),rgba(255,255,255,.28));
+         transition:width .35s cubic-bezier(.4,0,.2,1)}
+  .bar.mem>i{background-color:var(--purple)} .bar.disk>i{background-color:var(--orange)} .bar.conn>i{background-color:var(--green)}
+  .row{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-top:10px;
+       font-size:12.5px;color:var(--dim)}
+  .row b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+  .rows{display:grid;gap:6px}
+  .rows .row{margin-top:0}
+  .rows .row.sep{margin-top:4px;padding-top:10px;border-top:1px solid var(--hair)}
+  .stats{margin-top:12px}
+  .stat{display:flex;justify-content:space-between;align-items:baseline;gap:12px;
+        padding:8px 0;border-top:1px solid var(--hair);font-size:12.5px}
+  .stats .stat:first-child{border-top:0;padding-top:2px}
+  .stat span{color:var(--dim)}
+  .stat b{font-weight:600;font-variant-numeric:tabular-nums}
+  canvas{display:block;width:100%;height:56px;margin-top:12px;border-radius:8px;
+         background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0))}
+  .legend{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:10px;font-size:11px;color:var(--dim)}
+  .lg{display:inline-flex;align-items:center;gap:6px}
+  .lg::before{content:"";width:12px;height:2px;border-radius:2px;background:var(--c)}
+  .lg1{--c:#4aa3ff} .lg2{--c:#ffb020} .lg3{--c:#3ddc84} .lg4{--c:#b58cff}
+
+  /* ---------- 状态 ---------- */
+  .dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none;background:var(--red);
+       box-shadow:0 0 0 3px rgba(255,93,93,.16)}
+  .dot.ok{background:var(--green);box-shadow:0 0 0 3px rgba(61,220,132,.16);animation:pulse 2s ease-in-out infinite}
+  @keyframes pulse{50%{box-shadow:0 0 0 7px rgba(61,220,132,0)}}
   .ok-color{color:var(--green)} .warn-color{color:var(--orange)}
-  .ctrl{margin-top:14px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-  .ctrl label{font-size:12px;color:var(--dim);white-space:nowrap}
-  .ctrl output{font-variant-numeric:tabular-nums;color:var(--fg);font-weight:600;min-width:64px;display:inline-block}
+
+  /* ---------- 刷新间隔 ---------- */
+  .ctrl{margin-top:2px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .ctrl label{font-size:12px;color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}
+  .ctrl output{font-variant-numeric:tabular-nums;color:var(--fg);font-weight:650;font-size:13px;
+               min-width:72px;text-align:center;padding:5px 12px;border-radius:999px;
+               background:rgba(74,163,255,.12);border:1px solid rgba(74,163,255,.28)}
   input[type=range]{
-    -webkit-appearance:none;appearance:none;flex:1;min-width:220px;height:6px;border-radius:3px;
-    background:linear-gradient(to right,var(--blue) 0%,var(--blue) var(--fill,60%),#0d1015 var(--fill,60%),#0d1015 100%);
-    outline:none;cursor:pointer;
+    -webkit-appearance:none;appearance:none;flex:1;min-width:220px;height:8px;border-radius:999px;
+    background:linear-gradient(to right,var(--blue) 0%,var(--blue) var(--fill,60%),var(--track) var(--fill,60%),var(--track) 100%);
+    outline:none;cursor:pointer;box-shadow:0 0 0 1px var(--hair) inset;
   }
   input[type=range]::-webkit-slider-thumb{
-    -webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#fff;
-    border:2px solid var(--blue);box-shadow:0 0 6px rgba(74,163,255,.6);
+    -webkit-appearance:none;width:18px;height:18px;border-radius:50%;background:#fff;
+    border:3px solid var(--blue);box-shadow:0 0 0 4px rgba(74,163,255,.16),0 2px 6px rgba(0,0,0,.5);
+    transition:transform .15s ease,box-shadow .15s ease;
   }
+  input[type=range]::-webkit-slider-thumb:hover{transform:scale(1.08);box-shadow:0 0 0 6px rgba(74,163,255,.22),0 2px 6px rgba(0,0,0,.5)}
   input[type=range]::-moz-range-thumb{
-    width:16px;height:16px;border-radius:50%;background:#fff;border:2px solid var(--blue);
+    width:14px;height:14px;border-radius:50%;background:#fff;border:3px solid var(--blue);
+    box-shadow:0 0 0 4px rgba(74,163,255,.16);
   }
-  .ticks{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);margin-top:4px}
+  input[type=range]:focus-visible{box-shadow:0 0 0 3px rgba(74,163,255,.35)}
+  .ticks{display:flex;justify-content:space-between;gap:6px 16px;flex-wrap:wrap;
+         font-size:11px;color:var(--dim);margin-top:12px}
+
+  @media (max-width:640px){
+    .wrap{padding:0 14px 22px}
+    header{margin:0 -14px 16px;padding:12px 14px}
+    .grid{grid-template-columns:1fr;gap:12px}
+    .big{font-size:28px}
+  }
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
+<div class="wrap">
 <header>
   <h1>路由器状态</h1>
-  <span class="meta"><span id="dot" class="dot"></span><span id="state">连接中…</span></span>
+  <span class="meta status"><span id="dot" class="dot"></span><span id="state">连接中…</span></span>
   <span class="meta">运行 <b id="uptime">—</b></span>
   <span class="meta">刷新 <b id="ivhead">2.0</b> 秒</span>
   <span class="meta" id="clock"></span>
 </header>
 
-<div class="grid">
+<main class="grid">
   <div class="card">
     <h2>CPU</h2>
     <div class="big"><span id="cpu">—</span><span class="unit">%</span></div>
-    <div class="bar"><i id="cpu_bar" style="background:var(--blue)"></i></div>
+    <div class="bar"><i id="cpu_bar"></i></div>
     <div class="row"><span>温度 <b id="temp">—</b></span><span>负载 <b id="load">—</b></span></div>
+    <div class="grow"></div>
     <canvas id="c_cpu"></canvas>
   </div>
 
@@ -73,6 +166,7 @@
     <div class="big"><span id="mem_pct">—</span><span class="unit">%</span></div>
     <div class="bar mem"><i id="mem_bar"></i></div>
     <div class="row"><span>已用 <b id="mem_used">—</b></span><span>可用 <b id="mem_avail">—</b></span></div>
+    <div class="grow"></div>
     <canvas id="c_mem"></canvas>
   </div>
 
@@ -80,8 +174,11 @@
     <h2>系统存储</h2>
     <div class="big"><span id="disk_pct">—</span><span class="unit">% 根分区</span></div>
     <div class="bar disk"><i id="disk_bar"></i></div>
-    <div class="stat"><span>根分区</span><b id="disk_root">—</b></div>
-    <div class="stat"><span>/tmp</span><b id="disk_tmp">—</b></div>
+    <div class="grow"></div>
+    <div class="stats">
+      <div class="stat"><span>根分区</span><b id="disk_root">—</b></div>
+      <div class="stat"><span>/tmp</span><b id="disk_tmp">—</b></div>
+    </div>
   </div>
 
   <div class="card">
@@ -89,11 +186,15 @@
     <div class="big"><span id="dio_total">—</span><span class="unit">/s</span></div>
     <div class="row"><span>读 <b id="dio_r">—</b>/s</span><span>写 <b id="dio_w">—</b>/s</span></div>
     <div class="bar disk"><i id="share_bar"></i></div>
-    <div class="stat"><span>已用 / 总容量</span><b id="share_used">—</b></div>
-    <div class="stat"><span>剩余可用</span><b id="share_avail">—</b></div>
-    <div class="stat"><span>健康度（磨损）</span><b id="emmc_life">—</b></div>
-    <div class="stat"><span>寿命状态</span><b id="emmc_eol">—</b></div>
+    <div class="stats">
+      <div class="stat"><span>已用 / 总容量</span><b id="share_used">—</b></div>
+      <div class="stat"><span>剩余可用</span><b id="share_avail">—</b></div>
+      <div class="stat"><span>健康度（磨损）</span><b id="emmc_life">—</b></div>
+      <div class="stat"><span>寿命状态</span><b id="emmc_eol">—</b></div>
+    </div>
+    <div class="grow"></div>
     <canvas id="c_dio"></canvas>
+    <div class="legend"><span class="lg lg1">读</span><span class="lg lg2">写</span></div>
   </div>
 
   <div class="card">
@@ -101,6 +202,7 @@
     <div class="big"><span id="conn">—</span><span class="unit" id="conn_max"></span></div>
     <div class="bar conn"><i id="conn_bar"></i></div>
     <div class="row"><span>占用率 <b id="conn_pct">—</b></span></div>
+    <div class="grow"></div>
     <canvas id="c_conn"></canvas>
   </div>
 
@@ -109,36 +211,49 @@
     <div class="big"><span id="wan_rx">—</span><span class="unit">/s ↓</span></div>
     <div class="row"><span>上传 <b id="wan_tx">—</b>/s</span></div>
     <div class="row"><span>物理口合计 <b id="phys">—</b></span></div>
+    <div class="grow"></div>
     <canvas id="c_wan"></canvas>
+    <div class="legend"><span class="lg lg1">下行</span><span class="lg lg2">上行</span></div>
   </div>
 
   <div class="card">
     <h2>LAN 实时速率（对客户端方向）</h2>
     <div class="big"><span id="lan_tx">—</span><span class="unit">/s ↓ 到客户端</span></div>
     <div class="row"><span>来自客户端 <b id="lan_rx">—</b>/s ↑</span></div>
+    <div class="grow"></div>
     <canvas id="c_lan"></canvas>
+    <div class="legend"><span class="lg lg1">来自客户端</span><span class="lg lg2">到客户端</span></div>
   </div>
 
   <div class="card">
     <h2>无线（5G / 2.4G）</h2>
-    <div class="row" style="margin-top:0"><span>5G 下行（到客户端） <b id="w5_down">—</b>/s</span></div>
-    <div class="row" style="margin-top:2px"><span>5G 上行（来自客户端） <b id="w5_up">—</b>/s</span></div>
-    <div class="row" style="margin-top:6px"><span>2.4G 下行 <b id="w24_down">—</b>/s</span></div>
-    <div class="row" style="margin-top:2px"><span>2.4G 上行 <b id="w24_up">—</b>/s</span></div>
+    <div class="rows">
+      <div class="row"><span>5G 下行（到客户端） <b id="w5_down">—</b>/s</span></div>
+      <div class="row"><span>5G 上行（来自客户端） <b id="w5_up">—</b>/s</span></div>
+      <div class="row sep"><span>2.4G 下行 <b id="w24_down">—</b>/s</span></div>
+      <div class="row"><span>2.4G 上行 <b id="w24_up">—</b>/s</span></div>
+    </div>
+    <div class="grow"></div>
     <canvas id="c_wifi"></canvas>
+    <div class="legend">
+      <span class="lg lg1">5G 下行</span><span class="lg lg2">5G 上行</span>
+      <span class="lg lg3">2.4G 下行</span><span class="lg lg4">2.4G 上行</span>
+    </div>
   </div>
 
   <div class="card">
     <h2>累计流量（自开机）</h2>
-    <div class="stat"><span>WAN 下行</span><b id="t_rx">—</b></div>
-    <div class="stat"><span>WAN 上行</span><b id="t_tx">—</b></div>
-    <div class="stat"><span>硬盘累计读</span><b id="dio_rt">—</b></div>
-    <div class="stat"><span>硬盘累计写</span><b id="dio_wt">—</b></div>
-    <div class="stat"><span>本面板统计</span><b id="t_sess">—</b></div>
+    <div class="stats">
+      <div class="stat"><span>WAN 下行</span><b id="t_rx">—</b></div>
+      <div class="stat"><span>WAN 上行</span><b id="t_tx">—</b></div>
+      <div class="stat"><span>硬盘累计读</span><b id="dio_rt">—</b></div>
+      <div class="stat"><span>硬盘累计写</span><b id="dio_wt">—</b></div>
+      <div class="stat"><span>本面板统计</span><b id="t_sess">—</b></div>
+    </div>
   </div>
-</div>
+</main>
 
-<div class="card" style="margin-top:14px">
+<div class="card panel">
   <h2>刷新间隔</h2>
   <div class="ctrl">
     <label for="iv">1.0 秒</label>
@@ -147,6 +262,7 @@
     <output id="iv_label">2.0 秒</output>
   </div>
   <div class="ticks"><span>本机最快 1.0 秒（固件无亚秒 sleep），越慢越省电</span><span>曲线保留最近 3 分钟</span></div>
+</div>
 </div>
 
 <script>

@@ -18,6 +18,53 @@ description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园�
 
 > 这条纪律有出处：2026-12 在实机上为了验证"UA3F 重启后规则顺序是否保持"，当着用户的面执行了 `ua3f restart`，用户直接断网并切到手机流量。见 `README.md` 4.7。
 
+## 提交纪律（每次 commit 前必做）
+
+**这个仓库是公开的（`github.com/Li-Hikinghat/gh-campus-network`），提交即公开，而且 git 历史不可撤回。** 一次疏忽，真实参数就永久留在 `git log` 里；事后改工作区**没用**，只能重写全部历史 + `force push`，GitHub 上旧对象还可能被缓存。
+
+提交前逐条过：
+
+| 类别 | 占位写法 | 真实值绝不能进 |
+|---|---|---|
+| 楼栋 VLAN | `<楼栋VLAN>` | 四位数字，每栋不同 |
+| 校园网 IP | `10.x.x.x`、`10.x.x.1`、`<探测IP>` | DHCP 段、网关、解析到的探测地址 |
+| 设备/芯片 | `<soc>.dbdc.b0.dat`、`MTK Filogic 系列` | 具体型号、整机型号 |
+| 挂载点 | `/mnt/disk` | 含房间号/姓名的共享盘名 |
+| 账号密码 | `<账号>`、`<密码>` | 手机号即账号，绝不写入 |
+| 客户端 IP / MAC | `10.x.x.x`、`aa:bb:cc:dd:ee:ff` | 本人或同网段同学的 |
+| 本机路径 | — | `C:/Users/<name>`、`D:/file/...` |
+| 令牌/私钥/身份证 | — | 任何形式 |
+
+**注意：真实值本身也不能写进文档**，哪怕是以"举例说这里曾经是 xxx"的形式——那样等于又泄一次。要拦具体值，用一个**只在本地存在**的黑名单：
+
+```sh
+# 一次性：把真实值写进本地黑名单（已被 .gitignore 忽略，永不提交）
+cat > .privacy-terms <<'EOF'
+<把真实挂载名、VLAN、网关、芯片型号、整机型号一行一个粘进来>
+EOF
+
+# 提交前跑这两条，必须全过
+python3 tools/privacy-audit.py     # 期望 CLEAN
+sh tools/privacy-check.sh          # 期望 OK（同时扫暂存区和全部历史）
+```
+
+装成钩子，让它自动挡：
+
+```sh
+cat > .git/hooks/pre-commit <<'EOF'
+#!/bin/sh
+python3 tools/privacy-audit.py || { echo "!! 有敏感信息，提交已阻止"; exit 1; }
+sh tools/privacy-check.sh || { echo "!! 命中本地黑名单，提交已阻止"; exit 1; }
+EOF
+chmod +x .git/hooks/pre-commit
+```
+
+**已经提交了才发现**：不要只改文件再提交一次（旧值还在历史里）。用 `git filter-branch -f --tree-filter '<替换脚本>' -- --all`，然后依次 `git update-ref -d refs/original/*` → `git reflog expire --expire=now --all` → `git gc --prune=now`，最后 `git push --force`。少任何一步，`git log --all -p | grep` 都还能搜到。
+
+> 出处：2026-12 这个仓库把真实挂载名、楼栋 VLAN、校园网关、芯片型号、整机型号一起推到了公开仓库，最终靠 19 个提交全量重写才清掉。
+
+## 第 0 步（最重要）：先确认这台设备"配不配"
+
 ## 第 0 步（最重要）：先确认这台设备"配不配"
 
 **在动手之前先跑这一组检查。任何一项不满足，后面的步骤都会白做——要么 UA3F 装不上，要么一启动就崩，要么反检测形同虚设。**
@@ -96,7 +143,7 @@ Location: http://1.1.1.1:8888/webauth.do?wlanacip=1.1.1.1&wlanacname=hhxy&wlanus
 ```
 
 - `wlanacname` 必须是 `hhxy`（缺了会返回"未知网关"）
-- `vlan` 与楼栋有关（四位数字，每栋不同），换楼要重抓
+- `vlan` 与楼栋有关（四位数字，每栋不同，本文不写具体值），换楼要重抓
 - 门户是 **Dr.COM 城市热点 BOSS**，`/eportal/portal/login` 一定 404
 
 ## 第 2 步：判断认证状态（唯一可信判据）
@@ -264,7 +311,7 @@ IPID 无法改写（内核无 `xt_IPID`/`NET_ACT_PEDIT`），实测每条流随�
 
 ## 第 7 步：WiFi（MTK 原厂驱动才有这些问题）
 
-本机没有 `/etc/config/wireless`，配置在 `/etc/wireless/mediatek/<soc>.dbdc.b{0,1}.dat`，改完**必须重启**。
+本机没有 `/etc/config/wireless`，配置在 `/etc/wireless/mediatek/<soc>.dbdc.b{0,1}.dat`（`<soc>` 用 `ls /etc/wireless/mediatek/` 看，如 `mt7622`），改完**必须重启**。
 
 ```
 AuthMode=WPA2PSK        # 混合 WPA2/WPA3 会让部分手机"能搜到、连不上"

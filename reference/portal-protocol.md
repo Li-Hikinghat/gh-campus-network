@@ -23,7 +23,7 @@ Location: http://1.1.1.1:8888/webauth.do?wlanacip=1.1.1.1&wlanacname=hhxy&wlanus
 | `wlanacname=hhxy` | 航海学院 | **缺了会报"未知网关"** |
 | `wlanuserip` | 客户端 IP | 会变（DHCP 后重抓） |
 | `mac` | 客户端 MAC | 小写冒号 |
-| `vlan=<楼栋VLAN>` | 业务 VLAN | 与楼栋相关，换楼重抓 |
+| `vlan=<楼栋VLAN>` | 业务 VLAN | 四位数字，每栋不同，换楼重抓 |
 | `url` | 原访问地址 | 可填任意 http 地址 |
 
 ## 2. 门户是什么系统
@@ -51,7 +51,7 @@ POST http://1.1.1.1:8888/webauth.do;JSESSIONID-BOSS-0=<sid>?<上面的参数>
 ## 4. 认证状态探针（唯一可信判据）
 
 ```sh
-# 探测地址 = connect.rom.miui.com 的 A 记录（实测 <探测IP>）
+# 探测地址 = connect.rom.miui.com 的 A 记录（每次解析都可能不同，自己 nslookup 一次）
 ip route replace <探测IP>/32 via <校园网关> dev <WAN接口>
 curl -s -o /dev/null -w '%{http_code}\n' \
      -H 'Host: connect.rom.miui.com' http://<探测IP>/generate_204
@@ -103,7 +103,7 @@ POST /eportal/portal/login?callback=dr1005&login_method=1
 
 ## 7. 其他实测细节
 
-- 校园 DHCP 段：`10.x.x.0/19`，网关 `10.x.x.1`，DNS `223.5.5.5 / 114.114.114.114`
+- 校园 DHCP 段：`10.x.x.x/19`，网关 `10.x.x.1`，DNS `223.5.5.5 / 114.114.114.114`
 - 认证按 **IP + MAC** 绑定；重新 DHCP 换 IP 后需要重新认证
 - 同一账号在已登录状态下**重复强制登录**，门户会返回 **503**，并可能触发风控 → 认证脚本必须指数退避，不要死循环
 - WAN 口上游是**共享二层段**：抓包能看到同网段其他主机（如 `10.y.y.y`）的单播帧，属正常现象，不是自己泄漏

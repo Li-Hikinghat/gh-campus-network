@@ -2,9 +2,11 @@
 # 广航校园网自动认证 —— 一键安装（默认只安装，不切换出口）
 #
 # 用法:
-#   sh install.sh <账号> <密码> [--switch] [--iface eth0.2] [--acname hhxy]
-#                 [--acip 1.1.1.1] [--vlan <楼栋VLAN>] [--portal http://1.1.1.1:8888]
+#   sh install.sh <账号> <密码> --vlan <楼栋VLAN> [--switch] [--iface eth0.2]
+#                 [--acname hhxy] [--acip 1.1.1.1] [--portal http://1.1.1.1:8888]
 #
+#   --vlan     必填。从门户跳转的 302 Location 里取（`vlan=` 后面那串四位数字），
+#              每栋楼不同，本文档不写具体值
 #   --switch   安装并验证通过后，把校园口切成默认出口（会同时启用看门狗）
 #   --acip     AC（网关）地址；不给就取 --portal 里的 IP，再退回 1.1.1.1
 #
@@ -46,6 +48,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$USERID" ] && [ -n "$PASSWD" ] || usage
+[ -n "$VLAN" ] || { printf '\n!! 缺少 --vlan：从门户跳转的 302 Location 里取（vlan= 后面那串数字），每栋楼不同\n' >&2; exit 1; }
 
 # 门户地址是唯一来源：--acip 显式给了就听它的，否则用 --portal 里的 IP。
 # （campus-drcom 与防火墙规则必须指向同一个 AC，否则要么认证失败、要么规则拦空）

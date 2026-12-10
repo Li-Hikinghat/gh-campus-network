@@ -45,6 +45,8 @@ ALLOW = re.compile(
 
 SKIP_DIRS = {".git", "tools", "node_modules"}
 SKIP_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".zip", ".pcap", ".ipk", ".apk", ".pdf"}
+# 本机黑名单：故意保存真实值，但被 .gitignore 忽略、永不提交，不参与扫描
+SKIP_FILES = {".privacy-terms"}
 
 # 校验和文件里的长十六进制串常被误判成手机号/身份证号（纯数字巧合），先打码再匹配
 HEX_LONG = re.compile(r"\b[0-9a-fA-F]{32,}\b")
@@ -92,6 +94,8 @@ def main():
     for dirpath, dirs, files in os.walk(ROOT):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for name in files:
+            if name in SKIP_FILES:
+                continue
             if os.path.splitext(name)[1].lower() in SKIP_EXT:
                 continue
             path = os.path.join(dirpath, name)

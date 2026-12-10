@@ -10,6 +10,9 @@ campus-drcom.last
 campus-guard.state
 privacy-audit-report.txt
 
+# ---- 本地敏感词黑名单（真实值只存在本机，永不提交）----
+.privacy-terms
+
 # ---- 抓包、凭据、私钥（永远不要提交）----
 *.key
 *.pem

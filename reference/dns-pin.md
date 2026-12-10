@@ -1,6 +1,6 @@
 # DNS 钉住：适用范围、坑与验证
 
-> 本文是 2026-12 在一台 ImmortalWrt 21.02上的实测总结。
+> 本文是 2026-12 在一台 ImmortalWrt 21.02 上的实测总结。
 > 目标不是"翻墙"，而是**在目标站点有多个边缘 IP、且封锁只发生在部分 IP 上时，让域名解析落到能通的那个 IP**。
 > 配套脚本：`scripts/dns-pin.sh`，示例配置：`scripts/dns-pin.conf.example`。
 

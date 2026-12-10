@@ -23,7 +23,7 @@ load_creds() {
     PORTAL=$(get portal);          PORTAL=${PORTAL:-http://1.1.1.1:8888}
     ACIP=$(get acip);              ACIP=${ACIP:-1.1.1.1}
     ACNAME=$(get acname);          ACNAME=${ACNAME:-hhxy}
-    VLAN=$(get vlan);              VLAN=${VLAN:-}}
+    VLAN=$(get vlan);              VLAN=${VLAN:-}
     USERID=$(get user)
     PASSWORD=$(get password)
     CHECK=$(get check_url);        CHECK=${CHECK:-http://connect.rom.miui.com/generate_204}
@@ -99,6 +99,10 @@ login() {
     fi
     if [ -z "$USERID" ] || [ -z "$PASSWORD" ]; then
         log "account/password empty in /etc/config/campus-drcom"
+        return 1
+    fi
+    if [ -z "$VLAN" ]; then
+        log "vlan empty in /etc/config/campus-drcom (uci campus-drcom.main.vlan)，从门户 302 的 Location 里取，每栋楼不同"
         return 1
     fi
     mac=$(iface_mac)

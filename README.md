@@ -70,7 +70,7 @@ http://1.1.1.1:8888/webauth.do?wlanacip=1.1.1.1&wlanacname=hhxy&wlanuserip=<你�
 ```
 
 - `wlanacname=hhxy` —— 航海学院，**这个值是关键**，缺了它会返回「未知网关，请检查接入设备是否配置正确!」
-- `vlan=<楼栋VLAN>` —— 本楼栋业务 VLAN，换楼可能变（届时重新抓一次跳转）
+- `vlan=<楼栋VLAN>` —— 业务 VLAN，**每栋楼不同**，四位数字；本文不写具体值，换楼必须重新抓一次跳转
 - 门户是 **Dr.COM 城市热点 BOSS**（页面里有 `JSESSIONID-BOSS-0`），不是深澜
 
 ### 1.2 认证动作（三步，实测有效）
@@ -85,7 +85,7 @@ curl -s -b /tmp/ck \
   --data-urlencode "userId=<账号>"     --data-urlencode "passwd=<密码>" \
   --data-urlencode "wlanuserip=<你的IP>" --data-urlencode "wlanacname=hhxy" \
   --data-urlencode "wlanacip=1.1.1.1"  --data-urlencode "mac=<你的MAC>" \
-  --data-urlencode "vlan=<楼栋VLAN>"         --data-urlencode "pageid=-1" \
+  --data-urlencode "vlan=<楼栋VLAN>"    --data-urlencode "pageid=-1" \
   --data-urlencode "url=http://connect.rom.miui.com/" \
   "http://1.1.1.1:8888/webauth.do;JSESSIONID-BOSS-0=$SID?<上面的参数>"
 
@@ -313,6 +313,8 @@ uci commit firewall && /etc/init.d/firewall reload
 - `/etc/wireless/l1profile.dat`（总表）
 - `/etc/wireless/mediatek/<soc>.dbdc.b0.dat`（2.4G）
 - `/etc/wireless/mediatek/<soc>.dbdc.b1.dat`（5G）
+
+`<soc>` 是芯片型号（MTK 原厂固件按 SoC 命名，如 `mt7622`、`mt7986`），用 `ls /etc/wireless/mediatek/` 看实际文件名。
 
 改完必须**重启**才生效（驱动加载时读取）。关键参数：
 
@@ -903,7 +905,7 @@ sh tools/distrust-ca.sh emSign --apply  # 执行
 1. **电信线路未验证**：本校移动实测通过（账号=手机号，直接填即可）。电信可能需要账号后缀（如 `@telecom`）或在门户上选运营商，**需要有人实测后补充本节**。
 2. **防检测还有 9 处已知漏洞**：UDP、HTTPS SNI、IPv6、TLS 指纹、并发规模等，详见 **5.1 已知漏洞（诚实清单）**。
 3. **门户协议可能变**：学校升级门户后 `wlanacname/vlan/路径` 都可能变，届时重新抓一次 302 即可。
-4. **`vlan=<楼栋VLAN>` 是楼栋相关的**，换宿舍/教学楼要重新抓。
+4. **`vlan` 是楼栋相关的**，换宿舍/教学楼要重新抓。
 5. **本方案不保证"隐身"**：它只是把能被改的信号改掉，并把剩余风险列清楚；是否够用取决于学校实际用什么策略（这一点只能靠长期观察）。
 
 ---
@@ -953,6 +955,7 @@ gh-campus-network/
 │   └── install.sh                 # 一键安装
 └── tools/
     ├── privacy-audit.py           # 发布前自检：手机号/MAC/内网IP/口令/令牌/私钥/身份证/本地路径
+    ├── privacy-check.sh           # 用本机 .privacy-terms 黑名单扫暂存区 + 全部历史
     ├── privacy-allowlist.txt      # 允许的「基础设施地址」清单
     └── distrust-ca.sh             # 按关键字撤销某个 CA（重建 bundle，自动备份）
 ```
@@ -964,7 +967,8 @@ gh-campus-network/
 - 账号/密码从不写入文档，只出现在路由器本地的 `/etc/config/campus-drcom`（0600）
 - 抓包示例里的 MAC 统一写成 `aa:bb:cc:dd:ee:ff`，客户端 IP 写成 `10.x.x.x`
 - 同网段其他同学的 IP 已打码为 `10.y.y.y`
-- 保留下来的 `10.x.x.0/19`、`10.x.x.1`、`192.168.1.1` 属于**校园网/系统的基础设施地址**，不是个人信息
+- 校园网 DHCP 段、网关、探测 IP 也一律写成 `10.x.x.x/19`、`10.x.x.1`、`<探测IP>`，不保留真实值
+- 只有 `192.168.1.1`（OpenWrt 默认 LAN）这类通用地址是原文
 - 版权人写的是 `gh-campus-network contributors`（匿名），没有真名、学号、邮箱、QQ/微信或本机路径
 - 仓库里**不含** `.7z` 打包件、抓包文件、路由器配置备份；`.gitignore` 已默认排除
 
@@ -973,6 +977,12 @@ gh-campus-network/
 ```sh
 python3 tools/privacy-audit.py .
 # CLEAN — no personal data found
+```
+
+**每次提交前都要跑**，规则与完整清单见 `SKILL.md` 的「提交纪律」一节。除了通用模式，还要拦真实值（挂载名、楼栋 VLAN、校园网关、芯片/整机型号）——它们写在**本机** `.privacy-terms` 里（`.gitignore` 已忽略，永不提交），由 `tools/privacy-check.sh` 同时扫暂存区和全部历史：
+
+```sh
+sh tools/privacy-check.sh           # OK 才能提交
 ```
 
 ## 9. 变更记录

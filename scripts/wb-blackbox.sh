@@ -1,0 +1,308 @@
+#!/bin/sh
+# wb-blackbox.sh — 断网黑匣子（只读取证）
+#
+# 设计原则：只读、不碰网络配置、不重启任何服务。
+#   - 平时不写盘，只在内存里判异常（无心跳、无日报、无开机记录）
+#   - 一旦判定断网/服务消失，抓一次现场到 /overlay/wb-blackbox/last（覆盖式）
+#   - 若机器上有 ≥100G 的独立分区，再把这份现场打成高压缩比包追加到那块盘，
+#     历史不删；只有该目录超过磁盘容量的 2% 时才删最旧的
+#   - 盘在电脑上只挂了子目录时，用 /etc/wb-blackbox.conf 的 ARCHIVE_BASE 指过去
+#
+# 用法：
+#   sh /usr/libexec/wb-blackbox.sh              运行循环（init 拉起）
+#   sh /usr/libexec/wb-blackbox.sh snap 原因     手工抓一次现场
+#   sh /usr/libexec/wb-blackbox.sh report       看上一次错误 + 归档情况
+#   sh /usr/libexec/wb-blackbox.sh clear        清掉本地留存（归档不动）
+#   sh /usr/libexec/wb-blackbox.sh disk         打印探测到的大盘与配额
+#
+# 优雅拉起（默认关闭，需显式开启）：
+#   touch /etc/wb-blackbox.heal   -> ua3f 进程消失时自动重启它
+#   rm /etc/wb-blackbox.heal      -> 回到纯观察
+
+DIR=/overlay/wb-blackbox
+LAST=$DIR/last
+INTERVAL=60
+TAIL_LINES=3000
+WARMUP=180
+SNAP_COOLDOWN=600
+PROBE_URL=http://connect.rom.miui.com/generate_204
+HEAL_FLAG=/etc/wb-blackbox.heal
+
+# 大盘判定：容量 ≥ 100G（单位 KB），配额 = 该盘容量的 2%
+MIN_DISK_KB=$((100 * 1024 * 1024))
+QUOTA_PCT=2
+
+# 归档根目录：留空 = 自动挑 ≥100G 的分区根；
+# 若这块盘在电脑上只挂了某个子目录（如 sshfs 挂 /mnt/disk/share），
+# 就在 /etc/wb-blackbox.conf 里写 ARCHIVE_BASE=/mnt/disk/share，日志才看得见。
+ARCHIVE_BASE=""
+[ -f /etc/wb-blackbox.conf ] && . /etc/wb-blackbox.conf
+
+log() { logger -t blackbox "$*"; }
+
+l3dev() {
+    ubus call network.interface.campus status 2>/dev/null \
+        | sed -n 's/.*"l3_device": "\([^"]*\)".*/\1/p' | head -1
+}
+campus_gw() {
+    ubus call network.interface.campus status 2>/dev/null \
+        | sed -n 's/.*"nexthop": "\([0-9.]*\)".*/\1/p' | head -1
+}
+iface_ip() {
+    ip -4 addr show dev "$1" 2>/dev/null \
+        | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -1
+}
+defdev() {
+    ip route show default 2>/dev/null | awk 'NR==1{print $5}'
+}
+defgw() {
+    ip route show default 2>/dev/null | awk 'NR==1{print $3}'
+}
+probe() {
+    curl -s -m 6 -o /dev/null -w '%{http_code}' "$PROBE_URL" 2>/dev/null
+}
+ct_count() { wc -l < /proc/net/nf_conntrack 2>/dev/null || echo 0; }
+
+# ---------------- 大盘探测 ----------------
+# 输出：<挂载点> <总KB> <可用KB>；没有则空
+big_disk() {
+    df -P -k 2>/dev/null | awk -v min="$MIN_DISK_KB" '
+        NR > 1 && $1 ~ /^\/dev\// && $2 + 0 >= min {
+            mp = $6
+            if (mp == "/" || mp == "/rom" || mp == "/overlay" || mp == "/tmp" || mp == "/boot") next
+            if (mp ~ /^\/(proc|sys|dev)/) next
+            print $6, $2, $4
+        }' | sort -k3 -nr | head -1
+}
+
+# 归档目标：优先用 ARCHIVE_BASE，否则自动挑大盘。输出：<目录> <该文件系统总KB> <可用KB>
+archive_target() {
+    if [ -n "$ARCHIVE_BASE" ]; then
+        [ -d "$ARCHIVE_BASE" ] || mkdir -p "$ARCHIVE_BASE" 2>/dev/null
+        if [ -d "$ARCHIVE_BASE" ] && [ -w "$ARCHIVE_BASE" ]; then
+            set -- $(df -P -k "$ARCHIVE_BASE" 2>/dev/null | awk 'NR==2{print $2, $4}')
+            [ -n "$1" ] && { echo "$ARCHIVE_BASE $1 $2"; return 0; }
+        fi
+    fi
+    big_disk
+}
+
+# 归档用压缩器：有 xz 用 xz -9e，有 zstd 用 zstd -19，都没有就 gzip -9
+comp_cmd() {
+    if command -v xz >/dev/null 2>&1; then echo "xz -9e -c|tar.xz"
+    elif command -v zstd >/dev/null 2>&1; then echo "zstd -19 -q -c|tar.zst"
+    else echo "gzip -9 -c|tar.gz"
+    fi
+}
+
+# 配额：目录超过大盘容量 QUOTA_PCT% 就删最旧的归档
+enforce_quota() {
+    adir="$1"; total_kb="$2"
+    quota=$((total_kb * QUOTA_PCT / 100))
+    used=$(du -sk "$adir" 2>/dev/null | awk '{print $1}')
+    used=${used:-0}
+    [ "$used" -le "$quota" ] && return 0
+    log "QUOTA: $adir ${used}KB > ${quota}KB, pruning oldest"
+    while [ "$used" -gt "$quota" ]; do
+        old=$(ls -1t "$adir" 2>/dev/null | grep '^wb-blackbox-' | tail -1)
+        [ -z "$old" ] && break
+        rm -f "$adir/$old"
+        used=$(du -sk "$adir" 2>/dev/null | awk '{print $1}')
+        used=${used:-0}
+    done
+}
+
+# 把 last 打包追加到大盘（历史保留）
+archive() {
+    reason="$1"
+    set -- $(archive_target)
+    [ -z "$1" ] && return 1
+    base=$1; total_kb=$2
+    adir="$base/wb-blackbox"
+    mkdir -p "$adir" 2>/dev/null || return 1
+    [ -w "$adir" ] || return 1
+
+    spec=$(comp_cmd)
+    comp=${spec%|*}
+    ext=${spec#*|}
+    ts=$(date +%Y%m%d-%H%M%S)
+    out="$adir/wb-blackbox-$ts-$reason.$ext"
+    tmp="$adir/.tmp.$$"
+
+    tar -C "$LAST" -cf - . 2>/dev/null | $comp > "$tmp" 2>/dev/null
+    if [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        log "ARCHIVE FAILED (compressor=$comp)"
+        return 1
+    fi
+    mv "$tmp" "$out"
+    log "ARCHIVED $reason -> $out ($(wc -c < "$out") bytes)"
+    enforce_quota "$adir" "$total_kb"
+    return 0
+}
+
+# ---------------- 现场快照（本地覆盖式）----------------
+snapshot() {
+    reason="$1"
+    tmp="$DIR/.tmp.$$"
+    rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+
+    {
+        echo "reason=$reason"
+        echo "captured=$(date '+%Y-%m-%d %H:%M:%S %Z')"
+        echo "uptime=$(cut -d. -f1 /proc/uptime)s"
+        echo "boot=$(date -d "@$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) ))" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
+        echo "loadavg=$(cut -d' ' -f1-3 /proc/loadavg)"
+        echo "defdev=$(defdev) defgw=$(defgw)"
+        echo "l3dev=$(l3dev) ifip=$(iface_ip "$(l3dev)")"
+        echo "guard_state=$([ -f /tmp/campus-guard.state ] && echo FALLBACK || echo normal)"
+        echo "ua3f_pid=$(pidof ua3f)"
+        echo "conntrack=$(ct_count)"
+    } > "$tmp/meta.txt" 2>&1
+
+    logread 2>/dev/null | tail -n "$TAIL_LINES" > "$tmp/syslog.tail" 2>&1
+
+    {
+        echo "### ip route"; ip route show 2>&1
+        echo; echo "### ip -4 addr"; ip -4 addr show 2>&1
+        echo; echo "### ip neigh"; ip neigh show 2>&1
+    } > "$tmp/net.txt" 2>&1
+
+    {
+        echo "### mangle PREROUTING"; iptables -t mangle -S PREROUTING 2>&1
+        echo; echo "### mangle UA3F (counters)"; iptables -t mangle -L UA3F -v -n 2>&1 | head -40
+        echo; echo "### filter FORWARD"; iptables -S FORWARD 2>&1 | head -40
+        echo; echo "### nat POSTROUTING"; iptables -t nat -S POSTROUTING 2>&1 | head -20
+    } > "$tmp/fw.txt" 2>&1
+
+    {
+        echo "### campus"; ubus call network.interface.campus status 2>&1
+        echo; echo "### wan"; ubus call network.interface.wan status 2>&1
+    } > "$tmp/ubus.txt" 2>&1
+
+    {
+        echo "### ps"; ps w 2>&1
+        echo; echo "### free"; free 2>&1
+        echo; echo "### df"; df -h 2>&1
+        echo; echo "### ua3f fds"; ls /proc/"$(pidof ua3f)"/fd 2>/dev/null | wc -l
+    } > "$tmp/proc.txt" 2>&1
+
+    dmesg 2>/dev/null | tail -n 200 > "$tmp/dmesg.txt" 2>&1
+    logread 2>/dev/null | grep -E "ua3f|campus-drcom|campus-guard" | tail -n 200 > "$tmp/auth.tail" 2>&1
+
+    rm -rf "$LAST"
+    mv "$tmp" "$LAST"
+    log "SNAPSHOT $reason -> $LAST"
+
+    # 大盘存在则追加一份压缩归档（本地那份照样覆盖，不占地方）
+    archive "$reason"
+}
+
+# ---------------- 主循环 ----------------
+run_loop() {
+    boot_ts=$(date +%s)
+    fail=0
+    prev_guard=0
+    prev_ua3f=1
+    prev_dev=""
+    last_snap_ts=0
+    last_snap_reason=""
+
+    d=$(archive_target)
+    if [ -n "$d" ]; then
+        log "started; archive base=$d"
+    else
+        log "started; no archive target, local overwrite only"
+    fi
+
+    while :; do
+        now=$(date +%s)
+        dev=$(l3dev); dev=${dev:-br-campus}
+        gw=$(campus_gw)
+        dd=$(defdev)
+        pid=$(pidof ua3f)
+        ua3f=down; [ -n "$pid" ] && ua3f=up
+        st=normal; [ -f /tmp/campus-guard.state ] && st=FALLBACK
+
+        code=$(probe)
+        code=${code:-000}
+
+        # 开机 WARMUP 秒内不判，避免 DHCP 未完成误报
+        if [ $((now - boot_ts)) -ge "$WARMUP" ]; then
+            snap=""
+            case "$code" in
+                204|302|200) fail=0 ;;
+                *)
+                    fail=$((fail + 1))
+                    [ "$fail" -ge 2 ] && snap="probe-$code"
+                    ;;
+            esac
+
+            [ "$st" = FALLBACK ] && [ "$prev_guard" -eq 0 ] && snap=fallback-enter
+            [ "$ua3f" = down ] && [ "$prev_ua3f" -eq 1 ] && snap=ua3f-down
+            [ -n "$dd" ] && [ -n "$prev_dev" ] && [ "$dd" != "$prev_dev" ] && snap="route-shift-$prev_dev-to-$dd"
+
+            if [ -n "$snap" ]; then
+                if [ "$snap" = "$last_snap_reason" ] && [ $((now - last_snap_ts)) -lt "$SNAP_COOLDOWN" ]; then
+                    :
+                else
+                    snapshot "$snap"
+                    last_snap_ts=$now
+                    last_snap_reason=$snap
+                fi
+            fi
+
+            # 优雅拉起：仅在显式开启且进程确实消失时动作
+            if [ "$ua3f" = down ] && [ -f "$HEAL_FLAG" ]; then
+                log "HEAL: ua3f down, restarting"
+                /etc/init.d/ua3f restart >/dev/null 2>&1
+            fi
+        fi
+
+        prev_guard=$([ "$st" = FALLBACK ] && echo 1 || echo 0)
+        prev_ua3f=$([ "$ua3f" = up ] && echo 1 || echo 0)
+        prev_dev=$dd
+
+        sleep "$INTERVAL"
+    done
+}
+
+# ---------------- 报表 ----------------
+report() {
+    echo "=== 上一次错误（本地 /overlay）==="
+    if [ -d "$LAST" ]; then
+        cat "$LAST/meta.txt" 2>/dev/null
+        echo
+        ls -la "$LAST"
+    else
+        echo "没有留存错误（一切正常）"
+    fi
+
+    echo
+    echo "=== 归档盘 ==="
+    d=$(archive_target)
+    if [ -z "$d" ]; then
+        echo "未发现 ≥100G 分区（也没配 ARCHIVE_BASE），仅本地覆盖，无归档"
+        return
+    fi
+    set -- $d
+    base=$1; total_kb=$2; avail_kb=$3
+    adir="$base/wb-blackbox"
+    [ -n "$ARCHIVE_BASE" ] && echo "来源: ARCHIVE_BASE（/etc/wb-blackbox.conf）"
+    echo "盘: $base  容量: $((total_kb / 1024 / 1024))G  可用: $((avail_kb / 1024 / 1024))G"
+    echo "配额(${QUOTA_PCT}%): $((total_kb * QUOTA_PCT / 100 / 1024))MB"
+    if [ -d "$adir" ]; then
+        echo "归档数: $(ls -1 "$adir" 2>/dev/null | grep -c '^wb-blackbox-')  占用: $(du -sh "$adir" 2>/dev/null | awk '{print $1}')"
+        ls -lht "$adir" 2>/dev/null | head -8
+    else
+        echo "归档目录尚未创建"
+    fi
+}
+
+case "$1" in
+    snap)   snapshot "${2:-manual}" ;;
+    report) report ;;
+    disk)   archive_target ;;
+    clear)  rm -rf "$LAST" "$DIR"/.tmp.* 2>/dev/null; echo "cleared (archives kept)" ;;
+    *)      run_loop ;;
+esac

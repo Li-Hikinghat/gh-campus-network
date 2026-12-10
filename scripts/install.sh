@@ -78,9 +78,13 @@ cp "$HERE/campus-drcom.sh"   /usr/libexec/campus-drcom.sh
 cp "$HERE/campus-guard.sh"   /usr/libexec/campus-guard.sh
 cp "$HERE/campus-drcom.init" /etc/init.d/campus-drcom
 cp "$HERE/campus-guard.init" /etc/init.d/campus-guard
+cp "$HERE/wb-blackbox.sh"    /usr/libexec/wb-blackbox.sh
+cp "$HERE/wb-blackbox.init"  /etc/init.d/wb-blackbox
 cp "$HERE/portal-block.dsh"  /etc/portal-block.dsh
 chmod 755 /usr/libexec/campus-drcom.sh /usr/libexec/campus-guard.sh \
-          /etc/init.d/campus-drcom /etc/init.d/campus-guard /etc/portal-block.dsh
+          /usr/libexec/wb-blackbox.sh \
+          /etc/init.d/campus-drcom /etc/init.d/campus-guard \
+          /etc/init.d/wb-blackbox /etc/portal-block.dsh
 
 say "写入凭据（0600，明文）"
 touch /etc/config/campus-drcom
@@ -159,6 +163,15 @@ say "启动认证保活"
 /etc/init.d/campus-drcom restart >/dev/null 2>&1
 sleep 8
 if pgrep -f campus-drcom.sh >/dev/null; then echo "  campus-drcom: running"; else echo "  campus-drcom: NOT running"; fi
+
+say "启动黑匣子（只读采样，不动网络）"
+# 只在出错时抓一次现场到 /overlay/wb-blackbox/last，平时不写盘；
+# 不碰路由/防火墙，不重启任何服务，断网也能事后查因。
+/etc/init.d/wb-blackbox enable >/dev/null 2>&1
+/etc/init.d/wb-blackbox restart >/dev/null 2>&1
+sleep 2
+if pgrep -f wb-blackbox.sh >/dev/null; then echo "  wb-blackbox: running"; else echo "  wb-blackbox: NOT running"; fi
+echo "  看现场: sh /usr/libexec/wb-blackbox.sh report"
 
 say "认证结果"
 logread | grep campus-drcom | tail -5

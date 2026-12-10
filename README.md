@@ -204,6 +204,59 @@ ip route show default               # 确认 campus 在前
 curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200 才算成功
 ```
 
+### 3.3.1 断网黑匣子（可选，但强烈建议）
+
+看门狗只解决"现在能不能上网"，解决不了"昨晚为什么断"。OpenWrt 的 syslog 默认只在 RAM 里（本机 `log_size=8192`，约 35 小时），一重启全丢。黑匣子只干一件事：**出错那一刻把现场抓下来**。
+
+```sh
+cp scripts/wb-blackbox.sh   /usr/libexec/wb-blackbox.sh
+cp scripts/wb-blackbox.init /etc/init.d/wb-blackbox
+chmod 755 /usr/libexec/wb-blackbox.sh /etc/init.d/wb-blackbox
+/etc/init.d/wb-blackbox enable && /etc/init.d/wb-blackbox start
+```
+
+行为（**纯观察，不碰路由、防火墙，不重启任何服务；平时不写盘**）：
+
+| 项 | 内容 |
+|---|---|
+| 触发 | 连续 2 次探测非 204/302 → `probe-xxx`；进 FALLBACK → `fallback-enter`；ua3f 消失 → `ua3f-down`；默认出口换口 → `route-shift-*` |
+| 本地留存 | `/overlay/wb-blackbox/last/` 一份，下次出错整体覆盖（约 750KB 原始文本） |
+| 内容 | `meta.txt`（原因/时间/启动时刻/负载/出口/UA3F pid/连接数）、`syslog.tail`（最后 3000 行）、`net.txt`、`fw.txt`、`ubus.txt`、`proc.txt`、`dmesg.txt`、`auth.tail` |
+| 大盘归档 | 探测到 **≥100G 的独立分区**（`/mnt/*` 等，排除 `/`、`/overlay`、`/tmp`）时，把这份现场 `tar + 高压缩` 追加到 `<盘>/wb-blackbox/wb-blackbox-<时间>-<原因>.tar.{xz,zst,gz}`，**历史不删** |
+| 挂载子目录 | 电脑上只挂了盘里的某个子目录（sshfs / SMB 指向 `…/share`）时，日志会落在挂载点之外、看不见。在 `/etc/wb-blackbox.conf` 写 `ARCHIVE_BASE=/mnt/disk/share` 指到那个子目录即可 |
+| 配额 | 只有归档目录超过该盘容量的 **2%** 才从最旧的开始删（107G 盘 ≈ 2.1GB，实测 48KB/次 ≈ 4.5 万次） |
+| 无大盘 | 维持原逻辑：只留 `last` 一份，覆盖式，不累积 |
+| 不做 | 无心跳、无日报、无开机记录——不持续磨损闪存 |
+| 优雅拉起 | **默认关闭**。`touch /etc/wb-blackbox.heal` 后，只在 ua3f 进程确实消失时才 `ua3f restart`（此时规则已没了，重启是恢复不是破坏） |
+
+```sh
+sh /usr/libexec/wb-blackbox.sh report      # 上一次错误 + 归档盘/配额/最近归档
+sh /usr/libexec/wb-blackbox.sh snap 手工    # 立刻抓一次现场（会同时归档）
+sh /usr/libexec/wb-blackbox.sh disk        # 只看探测到的归档目录与配额
+sh /usr/libexec/wb-blackbox.sh clear       # 清本地留存（归档不动）
+```
+
+归档目录优先级：`/etc/wb-blackbox.conf` 的 `ARCHIVE_BASE` > 自动挑 ≥100G 分区根。文件只有一行：
+
+```sh
+echo 'ARCHIVE_BASE=/mnt/disk/share' > /etc/wb-blackbox.conf
+```
+
+（本机实测：SSHFS 的 Z: 挂的是 `/mnt/disk/share`，不是磁盘根，所以必须指到这一层才看得见日志。）
+
+压缩器自动选择：有 `xz` 用 `xz -9e`，有 `zstd` 用 `zstd -19`，都没有回落 `gzip -9`。本机（ImmortalWrt 21.02，软件源已死）只有 busybox gzip，实测 748KB → 48.6KB（15×）；以后装了 xz 无需改代码，自动升级到约 25×。
+
+开机 180 秒内不判异常（DHCP 还没拿到地址时会误报）；同一原因 10 分钟内不重复抓，避免持续故障刷屏。
+
+**顺手把远程 syslog 关掉**：`log_ip` 指向的主机若没跑收集器，配了也是空转（还多一条 UDP 出站）。删配置即可，`logd` 本来就只带 `-S`，不需要重启（重启会清空当前 ring buffer）：
+
+```sh
+uci -q delete system.@system[0].log_ip
+uci -q delete system.@system[0].log_port
+uci -q delete system.@system[0].log_proto
+uci commit system
+```
+
 ### 3.4 UA3F（可选，但多设备共享必需）
 
 ```sh

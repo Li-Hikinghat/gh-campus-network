@@ -194,6 +194,37 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 
 看门狗逻辑：默认出口探测连续 3 次非 204/302 → `ip route del` 掉 campus 默认路由（热点接管）→ 每 30s 用 pinned 路由探测校园口，恢复 204 后自动切回。
 
+**看门狗只解决"现在能不能上网"，不解决"昨晚为什么断"。** 装个黑匣子：
+
+```sh
+cp scripts/wb-blackbox.sh /usr/libexec/wb-blackbox.sh
+cp scripts/wb-blackbox.init /etc/init.d/wb-blackbox
+chmod 755 /usr/libexec/wb-blackbox.sh /etc/init.d/wb-blackbox
+/etc/init.d/wb-blackbox enable && /etc/init.d/wb-blackbox start
+```
+
+只读取证：平时不写盘，出错时抓 `meta/syslog.tail(3000行)/net/fw/ubus/proc/dmesg/auth` 到 `/overlay/wb-blackbox/last`（覆盖式）。有 ≥100G 分区时再 `tar + xz|zstd|gzip` 追加到该盘，历史不删，超该盘 2% 才删最旧。`report` / `snap` / `disk` / `clear` 四个子命令。
+
+**必看：归档目录可能不在你能看到的地方。** 电脑上"挂载路由器盘"通常是 SSHFS/SMB 挂**盘里的某个子目录**，不是磁盘根。实例：Windows `Z:` = `\\sshfs\user@192.168.1.1`，实际根是 `/mnt/disk/share`，而脚本默认往 `/mnt/disk/wb-blackbox` 写——比挂载点高一层，用户在 Z 盘里永远看不到日志，还会误判成"没装/没生效"。
+
+先确认挂载点对的是哪一层——拿一个你 Z 盘上能看到的文件名，到路由器上找它：
+
+```sh
+find /mnt -maxdepth 3 -name 'sample-file.7z' 2>/dev/null
+# 输出 /mnt/disk/share/sample-file.7z
+# → 挂载根就是 /mnt/disk/share，ARCHIVE_BASE 填这个目录
+```
+
+然后用 `/etc/wb-blackbox.conf` 指过去（只有一行，优先于自动探测）：
+
+```sh
+echo 'ARCHIVE_BASE=/mnt/disk/share' > /etc/wb-blackbox.conf
+sh /usr/libexec/wb-blackbox.sh disk      # 确认输出就是挂载点
+sh /usr/libexec/wb-blackbox.sh snap test # 抓一次，在电脑上应立刻看到 .tar.gz
+```
+
+同类坑：`/overlay` 是 overlayfs 的 upper 目录，SSHFS 下 `/overlay/wb-blackbox` 和合并视图里的 `/wb-blackbox` 是同一份，别以为存了两处。
+
 ## 第 5 步：UA3F（多设备共享必需）
 
 已知约束：本机内核 `# CONFIG_NETFILTER_XT_TARGET_NFQUEUE is not set`；官方 ipk 外层是 gzip，opkg 不认；依赖 `iptables-mod-nfqueue` 装不上。
@@ -484,6 +515,7 @@ DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh                  # 干跑
 - [ ] 若做了 DNS 钉住：注入不可达 IP 后能在 20 秒内自愈；所有候选都不可用时**只解绑该域名**（回落到上游），不影响其他域名
 - [ ] 若做了 DNS 钉住：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
 - [ ] 断电重启后以上全部自动恢复
+- [ ] 若装了黑匣子：`sh /usr/libexec/wb-blackbox.sh disk` 输出的目录，就是电脑上挂载点能看到的那一层（不是高一层的磁盘根）
 
 ## 回滚
 

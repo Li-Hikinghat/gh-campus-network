@@ -1,0 +1,757 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本地工具箱 · 密码生成器 &amp; UA 检测</title>
+<style>
+:root{
+  --bg:#0a0d12;
+  --panel:#111822;
+  --panel-2:#0c121a;
+  --line:#1d2733;
+  --line-soft:#182130;
+  --text:#e6edf3;
+  --muted:#8592a3;
+  --accent:#4f9cf9;
+  --accent-dim:rgba(79,156,249,.13);
+  --green:#3fb950;
+  --yellow:#d29922;
+  --red:#f85149;
+  --cyan:#22d3ee;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box}
+html{color-scheme:dark}
+html,body{margin:0;padding:0}
+body{
+  background:
+    radial-gradient(1000px 520px at 12% -12%, rgba(79,156,249,.10), transparent 62%),
+    radial-gradient(820px 480px at 96% -6%, rgba(63,185,80,.055), transparent 62%),
+    var(--bg);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  font-size:14px;
+  min-height:100vh;
+  padding:38px 22px 64px;
+  -webkit-font-smoothing:antialiased;
+}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:#233040;border-radius:6px}
+::-webkit-scrollbar-thumb:hover{background:#2d3d50}
+::-webkit-scrollbar-track{background:transparent}
+
+.wrap{max-width:1160px;margin:0 auto}
+
+/* ---------- 页头 ---------- */
+.page-head{margin-bottom:26px}
+.title-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.page-head h1{
+  margin:0;font-size:24px;font-weight:650;letter-spacing:.4px;
+}
+.live{
+  display:inline-flex;align-items:center;gap:6px;
+  font-size:11.5px;color:#7ee2a8;background:rgba(63,185,80,.10);
+  border:1px solid rgba(63,185,80,.28);border-radius:20px;padding:3px 10px 3px 8px;
+}
+.live i{width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 0 3px rgba(63,185,80,.16);animation:pulse 2.4s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.sub{margin:9px 0 0;color:var(--muted);font-size:13px;letter-spacing:.2px}
+
+/* ---------- 布局 ---------- */
+.grid{
+  display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(0,1.02fr);
+  gap:20px;
+  align-items:start;
+}
+@media (max-width:900px){ .grid{grid-template-columns:minmax(0,1fr)} }
+
+.card{
+  background:linear-gradient(180deg,#131b26 0%,var(--panel) 100%);
+  border:1px solid var(--line);
+  border-radius:15px;
+  padding:22px 22px 24px;
+  box-shadow:0 18px 40px -28px rgba(0,0,0,.9), inset 0 1px 0 rgba(255,255,255,.025);
+}
+.card-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:18px}
+.card-head h2{
+  margin:0;font-size:15px;font-weight:600;letter-spacing:.6px;
+  display:flex;align-items:center;gap:9px;
+}
+.card-head h2::before{
+  content:"";width:3px;height:14px;border-radius:2px;
+  background:linear-gradient(180deg,var(--accent),#2f6fc4);
+}
+.hint{font-size:11.5px;color:var(--muted);letter-spacing:.2px;text-align:right}
+@media (max-width:520px){
+  body{padding:26px 14px 48px}
+  .card{padding:18px 16px 20px}
+  .card-head{flex-wrap:wrap;gap:4px}
+  .hint{text-align:left}
+}
+
+/* ---------- 密码显示 ---------- */
+.pw-display{
+  display:flex;align-items:flex-start;gap:10px;
+  background:#070a0e;border:1px solid var(--line);border-radius:11px;
+  padding:14px 12px 14px 15px;margin-bottom:14px;
+  box-shadow:inset 0 1px 12px rgba(0,0,0,.5);
+  transition:border-color .18s;
+}
+.pw-display:focus-within,.pw-display:hover{border-color:#27384d}
+.pw-display code{
+  flex:1;font-family:var(--mono);font-size:17.5px;line-height:1.6;
+  letter-spacing:.3px;word-break:break-all;color:#cfe4ff;
+  min-height:1.6em;cursor:pointer;user-select:all;
+}
+.pw-display code.warn{color:#ffb4ae;font-size:13.5px;font-family:inherit;letter-spacing:0}
+.icon-btn{
+  flex:none;width:32px;height:32px;display:grid;place-items:center;
+  border:1px solid var(--line);border-radius:8px;background:#141d28;
+  color:var(--muted);cursor:pointer;transition:.16s;
+}
+.icon-btn:hover{color:var(--accent);border-color:rgba(79,156,249,.45);background:var(--accent-dim);transform:rotate(45deg)}
+.icon-btn:active{transform:rotate(45deg) scale(.94)}
+
+/* ---------- 强度 ---------- */
+.strength{display:flex;align-items:center;gap:11px;margin-bottom:20px}
+.bars{display:flex;gap:5px;flex:1}
+.bars i{height:5px;flex:1;border-radius:3px;background:#1a2430;transition:background .28s}
+.strength-label{
+  font-size:11.5px;color:var(--muted);min-width:44px;text-align:right;letter-spacing:.4px;
+}
+
+/* ---------- 表单 ---------- */
+.field{margin-bottom:20px}
+.field-top{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:11px}
+.field-top>span{font-size:12.5px;color:var(--muted);letter-spacing:.3px}
+.field-top b{font-family:var(--mono);font-size:15px;color:var(--accent);font-weight:600}
+
+.len-input{
+  width:62px;padding:4px 8px;text-align:center;
+  font-family:var(--mono);font-size:14px;font-weight:600;line-height:1.5;
+  color:var(--accent);background:#0a1017;
+  border:1px solid var(--line);border-radius:7px;
+  outline:none;transition:border-color .16s,box-shadow .16s,color .16s;
+}
+.len-input:hover{border-color:#2b3b4f}
+.len-input:focus{
+  border-color:rgba(79,156,249,.62);
+  box-shadow:0 0 0 3px rgba(79,156,249,.13);
+  color:#a8cdff;
+}
+
+input[type=range]{
+  -webkit-appearance:none;appearance:none;width:100%;height:4px;border-radius:3px;
+  background:#1b2532;outline:none;cursor:pointer;
+}
+input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none;width:15px;height:15px;border-radius:50%;
+  background:var(--accent);border:3px solid #0a0d12;cursor:pointer;
+  box-shadow:0 0 0 1px rgba(79,156,249,.5),0 0 12px rgba(79,156,249,.45);
+  transition:transform .12s;
+}
+input[type=range]::-webkit-slider-thumb:hover{transform:scale(1.12)}
+input[type=range]::-moz-range-track{
+  height:4px;border-radius:3px;background:#1b2532;border:none;
+}
+input[type=range]::-moz-range-thumb{
+  width:13px;height:13px;border-radius:50%;background:var(--accent);
+  border:3px solid #0a0d12;cursor:pointer;
+}
+.range-scale{display:flex;justify-content:space-between;margin-top:7px;font-size:10.5px;color:#5b6878;font-family:var(--mono)}
+
+.chips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.chip{
+  position:relative;display:flex;align-items:center;gap:8px;
+  padding:9px 12px;border:1px solid var(--line);border-radius:9px;
+  background:var(--panel-2);cursor:pointer;transition:.16s;user-select:none;
+  font-size:12.5px;color:var(--muted);
+}
+.chip input{position:absolute;opacity:0;pointer-events:none}
+.chip em{margin-left:auto;font-style:normal;font-family:var(--mono);font-size:10.5px;color:#4d5b6c;letter-spacing:.3px}
+.chip:hover{border-color:#2a3a4d;color:#c3cfdd}
+.chip::before{
+  content:"";width:13px;height:13px;border-radius:4px;flex:none;
+  border:1.5px solid #33445a;background:#0a0f16;transition:.16s;
+}
+.chip:has(input:checked),
+.chip.on{
+  border-color:rgba(79,156,249,.5);background:var(--accent-dim);color:var(--text);
+}
+.chip:has(input:checked)::before,
+.chip.on::before{
+  background:var(--accent);border-color:var(--accent);
+  box-shadow:inset 0 0 0 2.5px #0a0f16;
+}
+.chip:has(input:checked) em,
+.chip.on em{color:#7fa8d8}
+
+/* ---------- 按钮 ---------- */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  border:1px solid var(--line);border-radius:9px;background:#161f2b;
+  color:var(--text);padding:10px 18px;font-size:13px;font-family:inherit;
+  cursor:pointer;transition:.16s;letter-spacing:.3px;
+}
+.btn:hover{background:#1c2735;border-color:#2b3b4f}
+.btn:active{transform:translateY(1px)}
+.btn.primary{
+  background:linear-gradient(180deg,#5aa6ff,#3d86e0);
+  border-color:#5aa6ff;color:#04101e;font-weight:600;
+  box-shadow:0 6px 18px -8px rgba(79,156,249,.9);
+}
+.btn.primary:hover{background:linear-gradient(180deg,#6db1ff,#4b93ea);border-color:#6db1ff}
+.btn.block{width:100%;padding:12px}
+.btn.sm{padding:6px 12px;font-size:12px;border-radius:7px}
+.btn svg{flex:none}
+
+/* ---------- UA 徽章 ---------- */
+.badges{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+.badge{
+  display:inline-flex;align-items:center;gap:6px;
+  font-size:11.5px;padding:4px 11px;border-radius:20px;
+  background:#161f2b;border:1px solid var(--line);color:#a8b6c6;letter-spacing:.3px;
+}
+.badge.accent{
+  background:var(--accent-dim);border-color:rgba(79,156,249,.42);color:#9cc6ff;font-weight:600;
+}
+.badge .d{width:5px;height:5px;border-radius:50%;background:currentColor;opacity:.85}
+
+/* ---------- 键值表 ---------- */
+.kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 22px;margin:0 0 20px}
+.kv-item{
+  display:flex;align-items:baseline;justify-content:space-between;gap:10px;
+  padding:9px 0;border-bottom:1px dashed var(--line-soft);min-width:0;
+}
+.kv-item dt{font-size:12px;color:var(--muted);flex:none;letter-spacing:.2px}
+.kv-item dd{
+  margin:0;font-size:12.5px;font-family:var(--mono);color:#cfdcea;
+  text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;
+}
+@media (max-width:520px){ .kv{grid-template-columns:minmax(0,1fr)} }
+
+/* ---------- 原始 UA ---------- */
+.raw-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:9px}
+.raw-head>span{font-size:12.5px;color:var(--muted);letter-spacing:.3px}
+.raw{
+  margin:0;padding:14px 15px;border-radius:10px;
+  background:#070a0e;border:1px solid var(--line);
+  font-family:var(--mono);font-size:12px;line-height:1.75;color:#9fb4ca;
+  white-space:pre-wrap;overflow-wrap:anywhere;max-height:190px;overflow:auto;
+  box-shadow:inset 0 1px 12px rgba(0,0,0,.5);user-select:all;
+}
+
+/* ---------- Toast ---------- */
+#toast{
+  position:fixed;left:50%;bottom:36px;transform:translate(-50%,16px);
+  background:#1b2634;border:1px solid #2c3d52;color:var(--text);
+  padding:10px 20px;border-radius:10px;font-size:13px;letter-spacing:.3px;
+  opacity:0;pointer-events:none;transition:opacity .22s,transform .22s;
+  box-shadow:0 14px 36px rgba(0,0,0,.6);z-index:99;white-space:nowrap;
+}
+#toast.show{opacity:1;transform:translate(-50%,0)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="page-head">
+    <div class="title-row">
+      <h1>本地工具箱</h1>
+      <span class="live"><i></i>离线可用</span>
+    </div>
+    <p class="sub">密码生成器 · User-Agent 检测 —— 纯前端实现，不发起任何网络请求，数据不出本机</p>
+  </header>
+
+  <main class="grid">
+
+    <!-- ============ 密码生成器 ============ -->
+    <section class="card">
+      <div class="card-head">
+        <h2>密码生成器</h2>
+        <span class="hint">已屏蔽 0 o O 1 i I l L q 9 g</span>
+      </div>
+
+      <div class="pw-display">
+        <code id="pwText" title="点击复制">—</code>
+        <button class="icon-btn" id="btnRegen" title="重新生成" aria-label="重新生成">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+      </div>
+
+      <div class="strength">
+        <div class="bars"><i></i><i></i><i></i><i></i></div>
+        <span class="strength-label" id="strengthLabel">—</span>
+      </div>
+
+      <div class="field">
+        <div class="field-top">
+          <span>密码长度</span>
+          <input class="len-input" type="number" id="lenNum" min="4" max="64" step="1" value="16" inputmode="numeric" aria-label="密码长度">
+        </div>
+        <input type="range" id="len" min="4" max="64" step="1" value="16">
+        <div class="range-scale"><span>4</span><span>64</span></div>
+      </div>
+
+      <div class="field">
+        <div class="field-top"><span>字符类型</span></div>
+        <div class="chips">
+          <label class="chip"><input type="checkbox" id="opt-lower" checked><span>小写字母</span><em>a-z</em></label>
+          <label class="chip"><input type="checkbox" id="opt-upper" checked><span>大写字母</span><em>A-Z</em></label>
+          <label class="chip"><input type="checkbox" id="opt-digits" checked><span>数字</span><em>2-8</em></label>
+          <label class="chip"><input type="checkbox" id="opt-symbols" checked><span>特殊字符</span><em>!@#$</em></label>
+        </div>
+      </div>
+
+      <button class="btn primary block" id="btnCopyPw">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        复制密码
+      </button>
+    </section>
+
+    <!-- ============ UA 检测 ============ -->
+    <section class="card">
+      <div class="card-head">
+        <h2>User-Agent 检测</h2>
+        <span class="hint">读取本机浏览器信息</span>
+      </div>
+
+      <div class="badges">
+        <span class="badge accent" id="bBrowser"><i class="d"></i>—</span>
+        <span class="badge" id="bOs"><i class="d"></i>—</span>
+        <span class="badge" id="bDevice"><i class="d"></i>—</span>
+      </div>
+
+      <dl class="kv">
+        <div class="kv-item"><dt>浏览器名称</dt><dd id="vBrowser">—</dd></div>
+        <div class="kv-item"><dt>浏览器版本</dt><dd id="vVersion">—</dd></div>
+        <div class="kv-item"><dt>系统平台</dt><dd id="vOs">—</dd></div>
+        <div class="kv-item"><dt>渲染引擎</dt><dd id="vEngine">—</dd></div>
+        <div class="kv-item"><dt>设备类型</dt><dd id="vDevice">—</dd></div>
+        <div class="kv-item"><dt>界面语言</dt><dd id="vLang">—</dd></div>
+        <div class="kv-item"><dt>屏幕分辨率</dt><dd id="vScreen">—</dd></div>
+        <div class="kv-item"><dt>时区</dt><dd id="vTz">—</dd></div>
+        <div class="kv-item"><dt>CPU 逻辑核心</dt><dd id="vCpu">—</dd></div>
+        <div class="kv-item"><dt>设备内存</dt><dd id="vMem">—</dd></div>
+      </dl>
+
+      <div class="raw-head">
+        <span>原始 UA 信息</span>
+        <button class="btn sm" id="btnCopyUA">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          复制
+        </button>
+      </div>
+      <pre class="raw" id="uaRaw">—</pre>
+    </section>
+
+  </main>
+
+</div>
+
+<div id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  /* ========== CSPRNG：OS 熵源 + 批量缓冲 + 严格拒绝采样 ========== */
+  var RNG = (function () {
+    var c = window.crypto || window.msCrypto;
+    if (!c || typeof c.getRandomValues !== 'function') return null;
+
+    var BUF = new Uint32Array(256);
+    var pos = BUF.length;
+
+    function next32() {
+      if (pos >= BUF.length) {
+        c.getRandomValues(BUF);
+        pos = 0;
+      }
+      return BUF[pos++];
+    }
+
+    /* 拒绝采样：丢弃 [limit, 2^32) 区间，保证各取值概率完全相等 */
+    function randInt(max) {
+      if (max <= 1) return 0;
+      var limit = Math.floor(4294967296 / max) * max;
+      var v;
+      do { v = next32(); } while (v >= limit);
+      return v % max;
+    }
+
+    return { randInt: randInt };
+  })();
+
+  /* ========== Toast ========== */
+  var toastTimer = null;
+  function toast(msg) {
+    var el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, 1700);
+  }
+
+  /* ========== 复制 ========== */
+  function copyText(text, okMsg) {
+    if (!text) return;
+    var done = function () { toast(okMsg || '已复制到剪贴板'); };
+    var fail = function () { toast('复制失败，请手动选中文本复制'); };
+
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done, function () { legacyCopy(text, done, fail); });
+    } else {
+      legacyCopy(text, done, fail);
+    }
+  }
+  function legacyCopy(text, done, fail) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-2000px;left:-2000px;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      var ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      ok ? done() : fail();
+    } catch (e) { fail(); }
+  }
+
+  /* ==========================================================
+     一、密码生成器
+     ========================================================== */
+  var BLOCKED = ['0', 'o', 'O', '1', 'i', 'I', 'l', 'L', 'q', '9', 'g'];
+  var BLOCK_MAP = {};
+  BLOCKED.forEach(function (c) { BLOCK_MAP[c] = true; });
+
+  var POOLS = {
+    lower:   'abcdefghijklmnopqrstuvwxyz',
+    upper:   'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    digits:  '0123456789',
+    symbols: '!@#$%^&*()-_=+[]{}<>;:,.?/~'
+  };
+  var KEYS = ['lower', 'upper', 'digits', 'symbols'];
+  var CLEAN = {};
+  KEYS.forEach(function (k) {
+    CLEAN[k] = POOLS[k].split('').filter(function (c) { return !BLOCK_MAP[c]; }).join('');
+  });
+
+  var pwText = $('pwText');
+  var lenRange = $('len');
+  var lenNum = $('lenNum');
+  var strengthLabel = $('strengthLabel');
+  var bars = Array.prototype.slice.call(document.querySelectorAll('.bars i'));
+  var currentPw = '';
+
+  function selectedPools() {
+    return KEYS
+      .filter(function (k) { return $('opt-' + k).checked && CLEAN[k].length; })
+      .map(function (k) { return CLEAN[k]; });
+  }
+
+  function updateStrength(len, poolSize) {
+    var score = 0;
+    if (len > 0 && poolSize > 0) {
+      var entropy = len * (Math.log(poolSize) / Math.LN2);
+      score = entropy >= 128 ? 4 : entropy >= 90 ? 3 : entropy >= 60 ? 2 : 1;
+    }
+    var colors = ['', '#f85149', '#d29922', '#3fb950', '#22d3ee'];
+    var labels = ['—', '弱', '一般', '强', '极强'];
+    bars.forEach(function (bar, i) {
+      bar.style.background = i < score ? colors[score] : '#1a2430';
+      bar.style.boxShadow = i < score ? '0 0 8px ' + colors[score] + '55' : 'none';
+    });
+    strengthLabel.textContent = labels[score];
+    strengthLabel.style.color = score ? colors[score] : 'var(--muted)';
+  }
+
+  var MIN_LEN = 4, MAX_LEN = 64, DEF_LEN = 16;
+
+  function clampLen(v) {
+    v = parseInt(v, 10);
+    if (isNaN(v)) return DEF_LEN;
+    return v < MIN_LEN ? MIN_LEN : v > MAX_LEN ? MAX_LEN : v;
+  }
+
+  function syncLen(v) {
+    v = clampLen(v);
+    lenRange.value = v;
+    lenNum.value = v;
+    return v;
+  }
+
+  /* 判断一组字符是否覆盖了所有被选中的类型 */
+  function coversAll(chars, pools) {
+    for (var i = 0; i < pools.length; i++) {
+      var hit = false;
+      for (var j = 0; j < chars.length; j++) {
+        if (pools[i].indexOf(chars[j]) !== -1) { hit = true; break; }
+      }
+      if (!hit) return false;
+    }
+    return true;
+  }
+
+  /* 独立均匀抽样，每个位置等概率取自全集 */
+  function rawDraw(len, all) {
+    var out = new Array(len);
+    for (var i = 0; i < len; i++) out[i] = all.charAt(RNG.randInt(all.length));
+    return out;
+  }
+
+  function generate() {
+    var len = clampLen(lenRange.value);
+    var pools = selectedPools();
+
+    if (!RNG) {
+      currentPw = '';
+      pwText.textContent = '当前环境不支持安全随机数';
+      pwText.classList.add('warn');
+      updateStrength(0, 0);
+      return;
+    }
+    if (!pools.length) {
+      currentPw = '';
+      pwText.textContent = '请至少选择一种字符类型';
+      pwText.classList.add('warn');
+      updateStrength(0, 0);
+      return;
+    }
+    pwText.classList.remove('warn');
+
+    var all = pools.join('');
+    var chars = null;
+
+    /* 约束均匀采样：整体重抽直到覆盖全部选中类型，保证在合法密码空间内严格均匀 */
+    if (len >= pools.length) {
+      for (var attempt = 0; attempt < 256; attempt++) {
+        var cand = rawDraw(len, all);
+        if (coversAll(cand, pools)) { chars = cand; break; }
+      }
+    } else {
+      chars = rawDraw(len, all);
+    }
+
+    /* 极低概率重抽失败时的回退：强制补位 + Fisher-Yates 洗牌 */
+    if (!chars) {
+      chars = [];
+      pools.forEach(function (p) { chars.push(p.charAt(RNG.randInt(p.length))); });
+      while (chars.length < len) chars.push(all.charAt(RNG.randInt(all.length)));
+      for (var i = chars.length - 1; i > 0; i--) {
+        var j = RNG.randInt(i + 1);
+        var t = chars[i]; chars[i] = chars[j]; chars[j] = t;
+      }
+    }
+
+    currentPw = chars.join('');
+    pwText.textContent = currentPw;
+    updateStrength(len, all.length);
+  }
+
+  lenRange.addEventListener('input', function () {
+    syncLen(lenRange.value);
+    generate();
+  });
+
+  lenNum.addEventListener('input', function () {
+    var v = parseInt(lenNum.value, 10);
+    if (!isNaN(v) && v >= MIN_LEN && v <= MAX_LEN) {
+      lenRange.value = v;
+      generate();
+    }
+  });
+
+  lenNum.addEventListener('blur', function () {
+    syncLen(lenNum.value);
+    generate();
+  });
+
+  lenNum.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); lenNum.blur(); }
+  });
+
+  KEYS.forEach(function (k) {
+    var el = $('opt-' + k);
+    el.addEventListener('change', function () {
+      syncChip(el);
+      generate();
+    });
+    syncChip(el);
+  });
+
+  /* 不支持 :has() 的浏览器靠 class 维持选中态 */
+  function syncChip(input) {
+    var label = input.parentNode;
+    if (!label || !label.classList) return;
+    if (input.checked) label.classList.add('on');
+    else label.classList.remove('on');
+  }
+  $('btnRegen').addEventListener('click', generate);
+  $('btnCopyPw').addEventListener('click', function () {
+    if (!currentPw) { toast('没有可复制的密码'); return; }
+    copyText(currentPw, '密码已复制');
+  });
+  pwText.addEventListener('click', function () {
+    if (currentPw) copyText(currentPw, '密码已复制');
+  });
+
+  if (!RNG) {
+    $('btnCopyPw').disabled = true;
+    $('btnRegen').disabled = true;
+  }
+  syncLen(lenRange.value);
+  generate();
+
+  /* ==========================================================
+     二、User-Agent 检测
+     ========================================================== */
+  var ua = navigator.userAgent || '';
+
+  function detectBrowser(u) {
+    var rules = [
+      ['微信内置浏览器', /MicroMessenger\/([\d.]+)/i],
+      ['QQ 浏览器',     /QQBrowser\/([\d.]+)/i],
+      ['QQ 内置浏览器', /MQQBrowser\/([\d.]+)/i],
+      ['Edge',          /Edg(?:e|A|iOS)?\/([\d.]+)/i],
+      ['Opera',         /(?:OPR|Opera)\/([\d.]+)/i],
+      ['Firefox',       /(?:Firefox|FxiOS)\/([\d.]+)/i],
+      ['Chrome',        /(?:Chrome|CriOS)\/([\d.]+)/i],
+      ['Safari',        /Version\/([\d.]+).*Safari/i],
+      ['Internet Explorer', /(?:MSIE |rv:)([\d.]+).*Trident/i]
+    ];
+    for (var i = 0; i < rules.length; i++) {
+      var m = u.match(rules[i][1]);
+      if (m) return { name: rules[i][0], version: m[1] || '—' };
+    }
+    return { name: '未知浏览器', version: '—' };
+  }
+
+  /* iPadOS 13+ 桌面模式：UA 伪装成 macOS，只能靠触点数识别 */
+  function isIPadDesktop() {
+    return navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+  }
+
+  function detectOS(u) {
+    var m;
+
+    /* 移动端优先，避免被后面的 Linux / Mac OS X 规则吞掉 */
+    if ((m = u.match(/Android\s*([\d.]+)/))) return 'Android ' + m[1];
+    if ((m = u.match(/(?:iPhone|iPad|iPod).*?OS ([\d_]+)/))) return 'iOS ' + m[1].replace(/_/g, '.');
+    if (/Windows Phone/.test(u)) return 'Windows Phone';
+
+    if ((m = u.match(/Mac OS X ([\d._]+)/))) {
+      if (isIPadDesktop()) return 'iPadOS';
+      return 'macOS ' + m[1].replace(/_/g, '.').replace(/\.$/, '');
+    }
+
+    if (/Windows NT 10\.0/.test(u)) return 'Windows 10 / 11';
+    if (/Windows NT 6\.3/.test(u)) return 'Windows 8.1';
+    if (/Windows NT 6\.2/.test(u)) return 'Windows 8';
+    if (/Windows NT 6\.1/.test(u)) return 'Windows 7';
+    if (/Windows/.test(u)) return 'Windows';
+
+    if (/CrOS/.test(u)) return 'Chrome OS';
+    if (/Linux/.test(u)) return 'Linux';
+    if (/X11|FreeBSD|OpenBSD|NetBSD|SunOS|Unix/.test(u)) return 'Unix';
+    return '未知平台';
+  }
+
+  /* 系统标签同时写入键值表和徽章 */
+  function setOS(text) {
+    setText('vOs', text);
+    $('bOs').innerHTML = '<i class="d"></i>' + escapeHtml(text);
+  }
+
+  /* UA 字符串里的系统版本早已冻结，用 Chromium 高熵 UA-CH 取真实版本 */
+  function refineOS() {
+    var uad = navigator.userAgentData;
+    if (!uad || typeof uad.getHighEntropyValues !== 'function') return;
+    uad.getHighEntropyValues(['platformVersion']).then(function (d) {
+      var pv = (d && d.platformVersion) || '';
+      var major = parseInt(pv, 10);
+      if (!pv || isNaN(major)) return;
+      if (uad.platform === 'macOS') {
+        if (isIPadDesktop()) return;
+        setOS('macOS ' + pv.replace(/(\.0)+$/, ''));
+      } else if (uad.platform === 'Windows') {
+        setOS(major >= 13 ? 'Windows 11' : 'Windows 10');
+      }
+    }, function () { /* 取不到就沿用 UA 解析结果 */ });
+  }
+
+  function detectEngine(u) {
+    if (/Trident\//.test(u)) return 'Trident';
+    if (/Gecko\//.test(u) && /Firefox|FxiOS/.test(u)) return 'Gecko';
+    if (/AppleWebKit\//.test(u)) {
+      return /Chrome|Chromium|CriOS|Edg|OPR/.test(u) ? 'Blink' : 'WebKit';
+    }
+    return '未知';
+  }
+
+  function detectDevice(u) {
+    if (isIPadDesktop()) return '平板';
+    if (/iPad|Tablet/i.test(u) || (/Android/.test(u) && !/Mobile/.test(u))) return '平板';
+    if (/Mobi|iPhone|iPod|Windows Phone/i.test(u)) return '手机';
+    return '桌面端';
+  }
+
+  function setText(id, val) {
+    $(id).textContent = (val === undefined || val === null || val === '') ? '—' : val;
+  }
+
+  function renderUA() {
+    var b = detectBrowser(ua);
+    var os = detectOS(ua);
+    var device = detectDevice(ua);
+    var engine = detectEngine(ua);
+
+    setText('vBrowser', b.name);
+    setText('vVersion', b.version);
+    setOS(os);
+    setText('vEngine', engine);
+    setText('vDevice', device);
+
+    setText('vLang', (navigator.languages && navigator.languages.length)
+      ? navigator.languages.join(', ')
+      : navigator.language);
+
+    setText('vScreen', screen.width + ' × ' + screen.height + ' @' + (window.devicePixelRatio || 1) + 'x');
+
+    try {
+      setText('vTz', Intl.DateTimeFormat().resolvedOptions().timeZone);
+    } catch (e) { setText('vTz', '—'); }
+
+    setText('vCpu', navigator.hardwareConcurrency ? navigator.hardwareConcurrency + ' 核' : '未公开');
+    setText('vMem', navigator.deviceMemory ? navigator.deviceMemory + ' GB' : '未公开');
+
+    $('bBrowser').innerHTML = '<i class="d"></i>' + escapeHtml(b.name);
+    $('bDevice').innerHTML = '<i class="d"></i>' + escapeHtml(device);
+
+    $('uaRaw').textContent = ua || '无法读取 User-Agent';
+
+    refineOS();
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  $('btnCopyUA').addEventListener('click', function () {
+    copyText(ua, 'UA 已复制');
+  });
+
+  renderUA();
+
+})();
+</script>
+</body>
+</html>

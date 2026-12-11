@@ -12,6 +12,14 @@
 
 NAME=campus-drcom
 
+# 失败现场留档：门户应答每次都写到 /tmp/$NAME.last，而 /tmp 是 tmpfs，
+# 下一次登录（哪怕是几小时后的成功登录）就会把它覆盖掉 —— 2026-12-11 那次
+# "登录返回 200 但不放行"的原始应答就是这么永久丢失的。所以认证失败时
+# 另存一份到 flash，由 wb-blackbox 打包带走。
+AUTH_DIR_DEFAULT=/overlay/wb-blackbox/auth
+AUTH_DIR_FALLBACK=/tmp/wb-blackbox-auth
+AUTH_KEEP=5
+
 get() { uci -q get "$NAME.main.$1"; }
 
 load_creds() {
@@ -81,6 +89,49 @@ probe() {
     curl -s -m 8 -o /dev/null -w '%{http_code}' "$CHECK" 2>/dev/null
 }
 
+# 留档目录：优先 flash（跨重启、跨登录都在），写不进去就退回 tmpfs
+auth_dir() {
+    local d
+    d=$(get auth_dir); d=${d:-$AUTH_DIR_DEFAULT}
+    if mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; then
+        echo "$d"; return 0
+    fi
+    mkdir -p "$AUTH_DIR_FALLBACK" 2>/dev/null && echo "$AUTH_DIR_FALLBACK"
+}
+
+# 把本次登录的原始应答留档（只在没认证成功时调用）。
+# body 是门户原样返回的页面；headers 里的 Location/Set-Cookie 往往才是门户
+# 真正的裁决，两个都留，别只留一个。只保留最近 AUTH_KEEP 份，避免磨损 flash。
+keep_auth_evidence() {
+    local http="$1" pr="$2" tag="$3" dir ts base loc bytes
+    dir=$(auth_dir)
+    [ -n "$dir" ] || return 0
+    ts=$(date +%Y%m%d-%H%M%S)
+    tag=${tag:-probe${pr:-000}}
+    base="$dir/auth-$ts-$tag"
+    bytes=0; loc=none
+    if [ -f "/tmp/$NAME.last" ]; then
+        bytes=$(wc -c < "/tmp/$NAME.last" 2>/dev/null)
+        [ -s "/tmp/$NAME.last" ] && cp "/tmp/$NAME.last" "$base.body" 2>/dev/null
+    fi
+    if [ -s "/tmp/$NAME.hdr" ]; then
+        cp "/tmp/$NAME.hdr" "$base.hdr" 2>/dev/null
+        loc=$(sed -n 's/^[Ll]ocation:[[:space:]]*//p' "/tmp/$NAME.hdr" 2>/dev/null | tr -d '\r' | head -1)
+        [ -n "$loc" ] || loc=none
+    fi
+    {
+        echo "time=$(date '+%F %T %Z')"
+        echo "http=${http:-none} probe=${pr:-timeout} body_bytes=${bytes:-0}"
+        echo "iface=$IFACE ip=$(iface_ip) gw=$(iface_gw)"
+        echo "portal=$PORTAL acname=$ACNAME vlan=$VLAN"
+        echo "location=${loc:-none}"
+    } > "$base.meta" 2>&1
+    ls -1t "$dir"/auth-*.meta 2>/dev/null | tail -n +$((AUTH_KEEP + 1)) | while read -r f; do
+        rm -f "${f%.meta}.body" "${f%.meta}.hdr" "$f" 2>/dev/null
+    done
+    log "auth evidence kept: $base.meta (http=${http:-none} probe=${pr:-timeout})"
+}
+
 # keep the portal reachable through the campus port, whatever the default route is
 pin_portal_route() {
     local gw pip
@@ -113,11 +164,12 @@ login() {
 
     if ! curl -s -m 10 -c "$ck" -o /dev/null "$PORTAL/webauth.do?$qs"; then
         log "portal unreachable at $PORTAL"
+        keep_auth_evidence "" "" portal-down
         return 1
     fi
     sid=$(awk '/JSESSIONID/{print $7}' "$ck" 2>/dev/null | head -1)
 
-    code=$(curl -s -m 15 -b "$ck" -o /tmp/$NAME.last -w '%{http_code}' \
+    code=$(curl -s -m 15 -b "$ck" -D /tmp/$NAME.hdr -o /tmp/$NAME.last -w '%{http_code}' \
         --data-urlencode "userId=$USERID" \
         --data-urlencode "passwd=$PASSWORD" \
         --data-urlencode "wlanuserip=$ip" \
@@ -134,9 +186,11 @@ login() {
     p=$(probe)
     if [ "$p" = "204" ]; then
         log "authenticated OK (probe 204)"
+        rm -f "/tmp/$NAME.hdr"
         return 0
     fi
     log "still blocked after login (probe ${p:-timeout})"
+    keep_auth_evidence "$code" "$p"
     return 1
 }
 

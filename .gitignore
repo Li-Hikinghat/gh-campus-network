@@ -5,6 +5,10 @@
 *.pcapng
 *.ck
 *.last
+# campus-drcom 的失败现场留档（门户原始应答，可能含账号）
+auth-*.body
+auth-*.hdr
+auth-*.meta
 campus-drcom.ck
 campus-drcom.last
 campus-guard.state

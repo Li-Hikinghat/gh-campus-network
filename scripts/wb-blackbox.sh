@@ -21,6 +21,10 @@
 
 DIR=/overlay/wb-blackbox
 LAST=$DIR/last
+# campus-drcom 在认证失败时把门户原始应答留在这里（body/headers/meta），
+# 它不在 LAST 里，所以不会被下一次 snapshot 的 rm -rf 抹掉。
+AUTH_DIR=$DIR/auth
+AUTH_DIR_TMP=/tmp/wb-blackbox-auth
 INTERVAL=60
 TAIL_LINES=3000
 WARMUP=180
@@ -62,6 +66,16 @@ probe() {
     curl -s -m 6 -o /dev/null -w '%{http_code}' "$PROBE_URL" 2>/dev/null
 }
 ct_count() { wc -l < /proc/net/nf_conntrack 2>/dev/null || echo 0; }
+
+# 已留档的认证失败现场份数（两个目录都算）
+auth_count() {
+    local n=0 ad
+    for ad in "$AUTH_DIR" "$AUTH_DIR_TMP"; do
+        [ -d "$ad" ] || continue
+        n=$((n + $(ls -1 "$ad"/auth-*.meta 2>/dev/null | wc -l)))
+    done
+    echo "$n"
+}
 
 # ---------------- 大盘探测 ----------------
 # 输出：<挂载点> <总KB> <可用KB>；没有则空
@@ -158,6 +172,7 @@ snapshot() {
         echo "guard_state=$([ -f /tmp/campus-guard.state ] && echo FALLBACK || echo normal)"
         echo "ua3f_pid=$(pidof ua3f)"
         echo "conntrack=$(ct_count)"
+        echo "auth_evidence=$(auth_count)"
     } > "$tmp/meta.txt" 2>&1
 
     logread 2>/dev/null | tail -n "$TAIL_LINES" > "$tmp/syslog.tail" 2>&1
@@ -189,6 +204,15 @@ snapshot() {
 
     dmesg 2>/dev/null | tail -n 200 > "$tmp/dmesg.txt" 2>&1
     logread 2>/dev/null | grep -E "ua3f|campus-drcom|campus-guard" | tail -n 200 > "$tmp/auth.tail" 2>&1
+
+    # 认证失败现场：campus-drcom 留档的门户原始应答（body + headers + meta）。
+    # 没有它就只能看到"http=200 probe=000"，看不到 AC 到底回了什么。
+    for ad in "$AUTH_DIR" "$AUTH_DIR_TMP"; do
+        [ -d "$ad" ] || continue
+        mkdir -p "$tmp/auth" 2>/dev/null
+        cp "$ad"/auth-*.meta "$ad"/auth-*.hdr "$ad"/auth-*.body "$tmp/auth"/ 2>/dev/null
+    done
+    [ -d "$tmp/auth" ] && [ -z "$(ls -A "$tmp/auth" 2>/dev/null)" ] && rmdir "$tmp/auth" 2>/dev/null
 
     rm -rf "$LAST"
     mv "$tmp" "$LAST"
@@ -303,6 +327,6 @@ case "$1" in
     snap)   snapshot "${2:-manual}" ;;
     report) report ;;
     disk)   archive_target ;;
-    clear)  rm -rf "$LAST" "$DIR"/.tmp.* 2>/dev/null; echo "cleared (archives kept)" ;;
+    clear)  rm -rf "$LAST" "$DIR"/.tmp.* "$AUTH_DIR" "$AUTH_DIR_TMP" 2>/dev/null; echo "cleared (archives kept)" ;;
     *)      run_loop ;;
 esac

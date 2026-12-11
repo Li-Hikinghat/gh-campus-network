@@ -263,6 +263,8 @@ chmod 755 /usr/libexec/wb-blackbox.sh /etc/init.d/wb-blackbox
 
 只读取证：平时不写盘，出错时抓 `meta/syslog.tail(3000行)/net/fw/ubus/proc/dmesg/auth` 到 `/overlay/wb-blackbox/last`（覆盖式）。有 ≥100G 分区时再 `tar + xz|zstd|gzip` 追加到该盘，历史不删，超该盘 2% 才删最旧。`report` / `snap` / `disk` / `clear` 四个子命令。
 
+包里的 `auth/` 是**认证失败现场**：`campus-drcom` 每次登录都把门户应答写到 `/tmp/campus-drcom.last`，而 `/tmp` 是 tmpfs、下一次登录（哪怕几小时后的成功登录）就覆盖 —— 结果只剩日志里一句 `http=200 probe=000`，永远看不到 AC 到底回了什么。所以认证没成功时它会另存 `body`（门户原始页面）+ `hdr`（`Location`/`Set-Cookie` 往往才是真正的裁决）+ `meta` 到 `/overlay/wb-blackbox/auth/`，只留最近 5 份，由黑匣子一起打包。**排查"登录成功但不放行"时先看 `auth/*.hdr` 的 `Location`。**
+
 **必看：归档目录可能不在你能看到的地方。** 电脑上"挂载路由器盘"通常是 SSHFS/SMB 挂**盘里的某个子目录**，不是磁盘根。实例：Windows `Z:` = `\\sshfs\user@192.168.1.1`，实际根是 `/mnt/disk/share`，而脚本默认往 `/mnt/disk/wb-blackbox` 写——比挂载点高一层，用户在 Z 盘里永远看不到日志，还会误判成"没装/没生效"。
 
 先确认挂载点对的是哪一层——拿一个你 Z 盘上能看到的文件名，到路由器上找它：

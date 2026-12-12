@@ -31,6 +31,8 @@ LOG="/tmp/dns-pin.log"
 LOCK="/tmp/dns-pin.lock"
 SKIPDIR="/tmp/dns-pin-skip"
 DRY="${DNS_PIN_DRY:-0}"
+# 单次探测上限（秒）。线路上有限速时放宽到 12–20，避免把"慢"判成"死"。
+PROBE_TIMEOUT="${DNS_PIN_PROBE_TIMEOUT:-8}"
 
 log() {
 	echo "$(date '+%F %T') $*" >> "$LOG"
@@ -42,8 +44,15 @@ log() {
 
 probe() {
 	# 必须发完整 HTTPS 请求：只测 TCP 会被透明代理/中间盒骗过
-	curl -sS -o /dev/null --connect-timeout 3 --max-time 6 \
-		--resolve "$1:443:$3" "$2" >/dev/null 2>&1
+	# 探针要"小"：先 HEAD（只取响应头），不行再 GET 前 1 KB。
+	# 用首页 / manifest.json 这类大响应，在被限速的线路上会把"慢"误判成"死"：
+	# 实测某线路 GitHub 只有 40–50 KB/s，6 秒超时下必然判不可达，
+	# 于是每轮都重钉一次 + 一次 dnsmasq HUP，纯抖动。
+	# 只判可达性，不看状态码：403/404/405 同样证明 TLS + HTTP 往返正常。
+	curl -sS -I -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
+		--resolve "$1:443:$3" "$2" >/dev/null 2>&1 && return 0
+	curl -sS -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
+		--range 0-1023 --resolve "$1:443:$3" "$2" >/dev/null 2>&1
 }
 
 status_add() {

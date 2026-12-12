@@ -623,8 +623,8 @@ done
 
 ```sh
 cp scripts/dns-pin.sh /usr/libexec/dns-pin.sh && chmod 755 /usr/libexec/dns-pin.sh
-cp scripts/dns-pin.conf.example /etc/dns-pin.conf     # 按上面的测试结果填候选
-touch /etc/dns-pin.hosts
+cp scripts/dns-pin.conf.example /etc/dns-pin.conf     # 按上面的测试结果填种子候选
+touch /etc/dns-pin.hosts /etc/dns-pin.pool            # 池子首轮由脚本用 conf 候选播种
 uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/dns-pin.hosts'
 uci commit dhcp
 /etc/init.d/dnsmasq reload                            # 生成新配置
@@ -632,6 +632,13 @@ echo '* * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root   # 每分钟唤�
 /etc/init.d/cron restart
 DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh                  # 干跑
 /usr/libexec/dns-pin.sh                                # 实跑
+```
+
+**现场路径和默认值不一样时，不要改脚本**：写 `/etc/dns-pin.env`，脚本启动会 source 它（`DNS_PIN_CONF` / `DNS_PIN_STATE` / `DNS_PIN_HOSTS` / `DNS_PIN_POOL` / `DNS_PIN_STATUS`）。改脚本本身的话，下次从仓库同步就把改动冲掉了——这也是现场出现「两套脚本各写各的」的原因之一。
+
+```sh
+printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' \
+  'DNS_PIN_HOSTS=/etc/wb-pin.hosts' 'DNS_PIN_POOL=/etc/wb-pin.pool' > /etc/dns-pin.env
 ```
 
 **五个必须知道的坑**：
@@ -644,8 +651,27 @@ DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh                  # 干跑
 
 **节拍**：cron 每分钟唤醒，脚本内部随机 2–6 分钟跑一轮（固定节拍比流量本身更容易被识别）；**00:00–07:59 静默**，夜间失效不修，08:00 第一轮再管；锁超过 10 分钟视为残留自动清理。
 
-**面板联动**：脚本每轮写 `/tmp/dns-pin.status`（每行一个 JSON：域名、状态、当前地址、时间），监控面板直接读它，
-只显示状态——`正常`（绿，当前地址探测通过）/ `直连`（红，全部候选不可达、已解绑回落上游）。
+**连续失败才回落**：一轮全不通就解绑，会让 `github.com` 这类站点在抖动时反复「解绑 → 回落上游 → 再钉回」（实测同一 IP 在 17:05 被解绑、17:19 又钉回去）。现在要求**连续 3 轮**全部候选不可达才 `state_del` + 退避 600 秒；前两轮保持钉住旧地址不动，面板显示「异常」而不是「正常」。代价是阈值内该域名仍指向死 IP（本来也不通），换来的是不为了上游那点概率把好地址扔掉。阈值用 `DNS_PIN_FAIL_ROUNDS` 调。
+
+**IP 池（奖惩机制）**：`/etc/dns-pin.pool` 每行 `域名 ip ip ...`，顺序即优先级；首次见到域名时用 conf 候选播种（conf 只是种子，之后不再回读候选）。之后自管：
+
+| 本轮结果 | 对池的动作 |
+| --- | --- |
+| 当前地址通（稳定轮） | 删池尾 1 个（跳过当前地址），下限 2 |
+| 当前地址不通、但找到替代 | 换地址 + 从 DoH 新地址里补 2 个，上限 8 |
+| 全部候选不通 | 同样补 2 个 + 连续失败计数 +1 |
+
+池满 8 后不再增长，改为**淘汰池尾等量的旧地址再追加**（否则 8 个全死会永远卡在同一批地址上）。淘汰和追加必须一次算完——分两步做的话，第二个新地址会把刚加进去的第一个挤掉（本地桩测踩过）。
+边界可用环境变量改：`DNS_PIN_POOL_MIN`（默认 2）/ `DNS_PIN_POOL_MAX`（8）/ `DNS_PIN_POOL_GROW`（2）。
+**代价**：每个「不通轮」多一次 DoH 查询；池子变大后单轮探测次数线性增长（8 个 × 8 s，最坏 64 s），靠锁保证不叠轮，日志里会看到「隔一轮才更新」。
+
+**面板联动**：脚本每轮写 `/tmp/dns-pin.status`（每行一个 JSON：域名、状态、当前地址、连续失败轮数、时间），监控面板直接读它，只显示状态：
+
+| 状态 | 面板 | 含义 |
+| --- | --- | --- |
+| `pinned` | `正常`（绿） | 当前钉住的地址探测通过 |
+| `failing` | `异常`（黄） | 全部候选不通，但还没到连续阈值，仍钉着旧地址 |
+| `unpinned` | `直连`（红） | 已解绑，回落上游解析（并退避） |
 
 **别在面板上显示"几个 IP 可达"**。这个分母只有两种取值方式，两种都是坏信息：探全部候选 → 每轮多花 3–4 次请求，
 在限速线路上还更容易把"慢"判成"死"；短路探测（找到能用的就停）→ 稳态恒为 `1/1`，用户会读成"只剩一个 IP 可达"，
@@ -673,7 +699,8 @@ DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh                  # 干跑
 - [ ] 若装了监控：**方向核对过**——播放视频时"无线 5G 下行"和"WAN 下行"应同时上涨，而不是只有"上行"涨
 - [ ] 若做了 DNS 钉住：`nslookup <host> 127.0.0.1` 只返回钉住的那个 IP，客户端查同一域名结果一致
 - [ ] 若做了 DNS 钉住：`/monitor/` 的 DNS 钉住卡与 `cat /tmp/dns-pin.status` 一致；断网域名显示红色 `直连` 而不是继续装成绿
-- [ ] 若做了 DNS 钉住：注入不可达 IP 后能在**下一个探测轮次**（2–6 分钟）内自愈；所有候选都不可用时**只解绑该域名**（回落到上游），不影响其他域名
+- [ ] 若做了 DNS 钉住：注入不可达 IP 后能在**下一个探测轮次**（2–6 分钟）内自愈；**单轮全不通不会立刻解绑**（面板显示黄色 `异常`，`n` 递增），连续 3 轮才变红 `直连`，且只解绑该域名
+- [ ] 若做了 DNS 钉住：`cat /etc/dns-pin.pool` 每个域名 2–8 个地址；抖动域名的池子会变大、稳定域名的池子会缩到 2 个后停住
 - [ ] 若做了 DNS 钉住：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
 - [ ] **已告知用户**：每天 00:00 会被统一踢下线一次，属正常，脚本 ≤60s 自动重登（若开了夜间静默则要等静默结束）
 - [ ] 断电重启后以上全部自动恢复

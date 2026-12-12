@@ -36,7 +36,6 @@
   .pin-row span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .pin-row b{flex:none;margin-left:10px}
   .pin-row.good span,.pin-row.good b{color:var(--green)}
-  .pin-row.warn span,.pin-row.warn b{color:var(--orange)}
   .pin-row.bad span,.pin-row.bad b{color:var(--red)}
   .pin-list.stale{opacity:.45}
   .pin-age{float:right;font-weight:400;color:var(--dim);letter-spacing:0}
@@ -220,12 +219,13 @@ function draw(id, series) {
 }
 
 // ---- DNS 钉住状态（dns-pin.sh 每轮写 /tmp/dns-pin.status，采集器拼成 d.pin）----
-// 语义：pinned = 正在钉的 IP 可用，x/y 是"配置的候选里几个能通"；
+// 语义：pinned = 当前钉住的地址本轮探测通过（正常）；
 //       unpinned = 全部候选都失败，该域名已解绑、回落上游解析（直连）。
+// 只显示状态，不显示"几个 IP 可达"：短路探测下那个分母恒为 1，是假信息。
 const pinCard = document.getElementById('pin_card');
 const pinList = document.getElementById('pin_list');
 const pinAge  = document.getElementById('pin_age');
-const PIN_STALE = 1200;                         // 夜间静默 + 3 分钟抖动，超过 20 分钟必是旧数据
+const PIN_STALE = 1200;                         // 夜间静默 + 6 分钟抖动，超过 20 分钟必是旧数据
 
 function ageText(sec) {
   if (sec < 90) return '刚刚更新';
@@ -240,17 +240,15 @@ function renderPin(list, now) {
   const frag = document.createDocumentFragment();
   for (const p of list) {
     const pinned = p.st === 'pinned';
-    const ok = +p.ok || 0, tot = +p.tot || 0;
     const row = document.createElement('div');
-    row.className = 'stat pin-row ' +
-      (!pinned ? 'bad' : (tot > 0 && ok >= tot ? 'good' : 'warn'));
+    row.className = 'stat pin-row ' + (pinned ? 'good' : 'bad');
     const ip = (p.ip || '').trim();
     const h = document.createElement('span');
     h.textContent = ip ? p.h + ' \u00b7 ' + ip : p.h;   // 带上当前钉住的 IP
     h.title = p.h + (ip ? ' -> ' + ip : '');     // 窄卡片里长域名会省略，悬停看全名
     const v = document.createElement('b');
-    v.textContent = pinned ? ok + '/' + tot + ' 可达IP' : '解绑*直连';
-    v.title = pinned ? '本轮实探 ' + tot + ' 个候选，' + ok + ' 个可达' : '全部候选失败，已回落上游解析';
+    v.textContent = pinned ? '正常' : '直连';
+    v.title = pinned ? '当前钉住的地址探测通过' : '全部候选不可达，已解除钉住、回落上游解析';
     row.appendChild(h); row.appendChild(v);
     frag.appendChild(row);
     if ((+p.ts || 0) > newest) newest = +p.ts || 0;

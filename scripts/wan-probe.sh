@@ -110,3 +110,81 @@ wan_probe_age() {
 	case "$_ts" in ''|*[!0-9]*) return 1 ;; esac
 	printf '%s\n' $(( $(date +%s) - _ts ))
 }
+
+# 4) 校园口探测：地址缓存优先，探不通才重新解析
+#
+#    回退态下默认路由不在校园口，按域名请求会从热点出去——必须先知道一个 IP、
+#    钉成 /32，才能从校园口发出去。所以"总得有一个地址"这件事绕不开。
+#
+#    规则（也就是"多久解析一次"的答案）：
+#      · 有缓存 → 直接用缓存地址探，**不解析**
+#      · 缓存地址给出 204/302/200 → 有结论，本轮结束（稳态下 0 次 DNS 查询）
+#      · 没缓存，或缓存地址探不通 → 多解析器重新解析（223.5.5.5 → 119.29.29.29
+#        → 本机 dnsmasq），成功就更新缓存，再用新地址探一次
+#
+#    为什么不再写死一个 IP 兜底：写死的地址会过期。实测某个硬编码边缘地址已经
+#    掉出解析池，而它失败后的表现和"校园口真断"在调用方眼里完全一样（都落进
+#    case 的 *) 分支），于是兜底变成静默单点——永远回不到校园口。
+#    缓存不同：它天然是本机解析成功过的地址，随网络漂移自动更新。
+#
+#    缓存：/tmp/campus-probe.ip（tmpfs，不磨闪存；重启后首轮重新解析一次）
+
+WAN_PROBE_IP_CACHE="${WAN_PROBE_IP_CACHE:-/tmp/campus-probe.ip}"
+WAN_PROBE_RESOLVERS="${WAN_PROBE_RESOLVERS:-223.5.5.5 119.29.29.29}"
+
+# 钉一条 /32 从校园口出去（$1 IP $2 网关 $3 接口）
+wan_probe_pin() {
+	ip route replace "$1/32" via "$2" dev "$3" 2>/dev/null
+}
+
+# 解析探测目标：$1 主机名。成功打印 IP 并写缓存；失败打印缓存旧值（可能为空）
+wan_probe_resolve() {
+	_h=$1
+	_ip=""
+	for _r in $WAN_PROBE_RESOLVERS; do
+		_ip=$(nslookup "$_h" "$_r" 2>/dev/null \
+			| sed -n 's/^Address [0-9]*: *\([0-9.]*\)/\1/p' | tail -1)
+		[ -n "$_ip" ] && break
+	done
+	# 解析器都不通时再问本机 dnsmasq（它可能还有上游缓存）
+	[ -z "$_ip" ] && _ip=$(nslookup "$_h" 2>/dev/null \
+		| sed -n 's/^Address [0-9]*: *\([0-9.]*\)/\1/p' | tail -1)
+	if [ -n "$_ip" ]; then
+		printf '%s\n' "$_ip" > "$WAN_PROBE_IP_CACHE" 2>/dev/null
+		printf '%s\n' "$_ip"
+		return 0
+	fi
+	cat "$WAN_PROBE_IP_CACHE" 2>/dev/null
+}
+
+# 从校园口探一次，打印 HTTP 码；拿不到地址打印 nodns，没有网关打印 nogw
+# $1 主机名 $2 路径 $3 校园口 $4 校园网关 $5 超时
+wan_probe_campus() {
+	_ch=$1
+	_cp=$2
+	_cif=$3
+	_cgw=$4
+	_ct=${5:-6}
+	[ -n "$_cgw" ] || { printf 'nogw\n'; return; }
+
+	_c=""
+	_cached=$(cat "$WAN_PROBE_IP_CACHE" 2>/dev/null)
+	if [ -n "$_cached" ]; then
+		wan_probe_pin "$_cached" "$_cgw" "$_cif"
+		_c=$(curl -s -m "$_ct" -o /dev/null -w '%{http_code}' \
+			-H "Host: $_ch" "http://$_cached$_cp" 2>/dev/null)
+		_c=${_c:-000}
+		case "$_c" in
+			204|302|200) printf '%s\n' "$_c"; return ;;
+		esac
+	fi
+
+	_ip=$(wan_probe_resolve "$_ch")
+	[ -n "$_ip" ] || { printf 'nodns\n'; return; }
+	# 解析回来还是刚才那个地址：别把同一个探测重复做一遍
+	[ "$_ip" = "$_cached" ] && { printf '%s\n' "${_c:-000}"; return; }
+
+	wan_probe_pin "$_ip" "$_cgw" "$_cif"
+	curl -s -m "$_ct" -o /dev/null -w '%{http_code}' \
+		-H "Host: $_ch" "http://$_ip$_cp" 2>/dev/null
+}

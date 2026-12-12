@@ -58,11 +58,12 @@ probe() {
 status_add() {
 	# 面板状态行。域名只允许 [A-Za-z0-9._-]（见主循环的校验），写进 JSON 不用转义
 	if [ "$DRY" = 1 ]; then
-		echo "[DRY] status $1 $2/$3 $4"
+		echo "[DRY] status $1 $2/$3 $4 ${5:-}"
 		return
 	fi
-	printf '{"h":"%s","ok":%s,"tot":%s,"st":"%s","ts":%s}\n' \
-		"$1" "$2" "$3" "$4" "$(date +%s)" >> "$STATUS.tmp"
+	# ip 是本轮钉住/待钉的地址，面板上直接显示，省得再去翻 hosts
+	printf '{"h":"%s","ok":%s,"tot":%s,"st":"%s","ip":"%s","ts":%s}\n' \
+		"$1" "$2" "$3" "$4" "${5:-}" "$(date +%s)" >> "$STATUS.tmp"
 }
 
 discover() {
@@ -223,7 +224,7 @@ while IFS='|' read -r host url cands; do
 	# 当前 IP 可用：保持不动，避免抖动
 	if [ -n "$cur" ] && [ "$cur_ok" = 1 ]; then
 		rm -f "$skipfile"
-		status_add "$host" "$ok" "$tot" pinned
+		status_add "$host" "$ok" "$tot" pinned "$cur"
 		continue
 	fi
 
@@ -259,7 +260,7 @@ while IFS='|' read -r host url cands; do
 			dirty=1
 			log "pinned $host -> $found ($ok/$tot reachable)"
 		fi
-		status_add "$host" "$ok" "$tot" pinned
+		status_add "$host" "$ok" "$tot" pinned "$found"
 	else
 		echo "[FAIL] $host: no candidate reachable"
 		if [ "$DRY" = 1 ]; then

@@ -53,9 +53,16 @@ probe_default() {
 }
 
 # probe the campus port even when it is not the default route
+# 地址解析与缓存都在 wan-probe.sh 里（wan_probe_campus）：缓存优先，探不通才重解析。
+# 这样 campus-guard 和 diag-log 用同一份地址、同一套判定，日志不会互相打架。
 probe_campus() {
-    local gw pip
+    local gw
     gw=$(campus_gw)
+    if command -v wan_probe_campus >/dev/null 2>&1; then
+        wan_probe_campus "$CHECK_HOST" "$CHECK_PATH" "$CAMPUS_IF" "$gw" 6
+        return
+    fi
+    # wan-probe.sh 缺失时的退路（不缓存，行为等同旧版）
     [ -z "$gw" ] && { echo nogw; return; }
     pip=$(nslookup "$CHECK_HOST" 223.5.5.5 2>/dev/null \
         | sed -n 's/^Address [0-9]*: *\([0-9.]*\)/\1/p' | tail -1)

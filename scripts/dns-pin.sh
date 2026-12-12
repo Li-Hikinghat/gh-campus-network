@@ -271,12 +271,17 @@ rebuild_hosts() {
 }
 
 # 锁：崩溃可能留下残留目录，超过 10 分钟视为失效并清掉
+# 残留锁：busybox 没有 stat，读不了目录 mtime（会取到 0，算出的 age 恒为极大值，
+# 于是任何人的锁都会被判成过期、互斥失效）。改成把时间戳写进 $LOCK/ts。
 if [ -d "$LOCK" ]; then
-	age=$(( $(date +%s) - $(stat -c %Y "$LOCK" 2>/dev/null || echo 0) ))
-	[ "$age" -gt 600 ] && rmdir "$LOCK" 2>/dev/null
+	_t=$(cat "$LOCK/ts" 2>/dev/null)
+	case "$_t" in ''|*[!0-9]*) _t=0 ;; esac
+	[ "$_t" -eq 0 ] && _t=$(date +%s)          # 老版本留下的空锁目录：给一次宽限
+	age=$(( $(date +%s) - _t ))
+	[ "$age" -gt 600 ] && rm -rf "$LOCK" 2>/dev/null
 fi
-mkdir "$LOCK" 2>/dev/null || exit 0
-trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+mkdir "$LOCK" 2>/dev/null && { date +%s > "$LOCK/ts" 2>/dev/null; } || exit 0
+trap 'rm -rf "$LOCK" 2>/dev/null' EXIT
 
 # 夜间静默：00:00–07:59 不探测。此间失效就保持失效，08:00 后第一轮再修。
 h="$(date +%H)"

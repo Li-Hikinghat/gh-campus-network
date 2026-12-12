@@ -20,13 +20,9 @@ if command -v wan_probe_urls >/dev/null 2>&1; then
 fi
 [ -n "${PROBE_URLS:-}" ] || PROBE_URLS=http://connect.rom.miui.com/generate_204
 
-# 校园口探测用的主机/路径：和 campus-guard 同源（都从 PROBE_URLS 推），
-# 否则两个脚本会对"校园口是否活着"给出不同结论。
-CAM_URL=${PROBE_URLS%% *}
-CAM_HOST=$(printf '%s' "$CAM_URL" | sed 's|^[^:]*://||; s|/.*||')
-CAM_PATH=$(printf '%s' "$CAM_URL" | sed 's|^[^:]*://[^/]*||')
-[ -n "$CAM_HOST" ] || CAM_HOST=connect.rom.miui.com
-[ -n "$CAM_PATH" ] || CAM_PATH=/generate_204
+# 2026-12：手机热点备用出口移除后，校园口是唯一出口，
+# 旧的"校园口单独探测（p_cam，pinned /32 + 多解析器重解析）"与默认探测走的是
+# 同一条路径、同一个 URL —— 只是把同一件事多探了 120 次/小时，故整套去掉。
 
 # 心跳：每轮无条件刷新，probe-watchdog.sh 靠它区分"活着"和"活着但卡死"
 HB=/tmp/diag-log.hb
@@ -45,9 +41,6 @@ campus_gw() {
 iface_ip() {
     ip -4 addr show dev "$1" 2>/dev/null \
         | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -1
-}
-sta_count() {
-    cat "/sys/class/net/$1/operstate" 2>/dev/null || echo na
 }
 # 从网桥 FDB 数"桥进校园口的 2.4G 客户端 MAC 数"，就是校园交换机看到的额外 MAC
 ra0_macs() {
@@ -73,13 +66,6 @@ while :; do
     pcage=$(wan_probe_age 2>/dev/null)
     pcage=${pcage:-none}
 
-    # 校园口探测：地址走 /tmp/campus-probe.ip 缓存，和 campus-guard 共用
-    p_cam=nogw
-    if [ -n "$gw" ] && command -v wan_probe_campus >/dev/null 2>&1; then
-        p_cam=$(wan_probe_campus "$CAM_HOST" "$CAM_PATH" "$dev" "$gw" 6)
-    fi
-    pcip=$(cat /tmp/campus-probe.ip 2>/dev/null)
-
     dns=$(nslookup www.baidu.com 223.5.5.5 >/dev/null 2>&1 && echo ok || echo fail)
     pid=$(pidof ua3f)
     if [ -n "$pid" ]; then
@@ -89,15 +75,16 @@ while :; do
         ua3f=DOWN
     fi
     conns=$(wc -l < /proc/net/nf_conntrack 2>/dev/null || echo 0)
-    st=normal
-    [ -f /tmp/campus-guard.state ] && st=FALLBACK
-    w24=$(sta_count ra0); w5=$(sta_count rax0)
+    # campus-guard 只写标记、不改路由（2026-12：热点备用出口已移除）
+    st=$(cat /tmp/campus-guard.state 2>/dev/null | tr -d '\r\n')
+    st=${st:-normal}
     arp=$(ip neigh show "$gw" 2>/dev/null | awk '{print $NF}')
-    wan=$(ubus call network.interface.wan status 2>/dev/null | grep -q '"up": *true' && echo up || echo down)
+    # 2026-12：去掉 wan=（network.wan 已删除，这个字段只会永远显示 down，属误导）
+    # 和 wifi24/wifi5=（无线驱动对 /sys/class/net/*/operstate 一律回 unknown，从来没生效过）
     ppe=$(sed -n 's/^BIND_PPE0=//p' /sys/kernel/debug/hnat/hnat_stats 2>/dev/null)
 
     wmac=$(ra0_macs)
     gwmac=$(ip neigh show "$gw" 2>/dev/null | awk '{print $5}')
-    logger -t diag "wmac=$wmac gwmac=${gwmac:-none} dev=$dev ip=${ip4:-none} def=${defdev:-none} gw=${defgw:-none} arp=${arp:-none} p_def=${p_def:-xxx} pcage=$pcage p_cam=$p_cam pcip=${pcip:-none} dns=$dns ua3f=$ua3f ct=$conns st=$st wan=$wan ppe=${ppe:-na} wifi24=$w24 wifi5=$w5"
+    logger -t diag "wmac=$wmac gwmac=${gwmac:-none} dev=$dev ip=${ip4:-none} def=${defdev:-none} gw=${defgw:-none} arp=${arp:-none} p_def=${p_def:-xxx} pcage=$pcage dns=$dns ua3f=$ua3f ct=$conns st=$st ppe=${ppe:-na}"
     sleep "$INTERVAL"
 done

@@ -108,7 +108,7 @@ uci -q commit campus-drcom
 echo "  user=$USERID  acip=$ACIP  acname=$ACNAME  vlan=$VLAN"
 
 say "写探测地址（/etc/config/wan-probe，主 + 备）"
-# 探测地址只在这一处：campus-guard / campus-drcom / wb-blackbox / netguard 都读它。
+# 探测地址只在这一处：campus-guard / campus-drcom / wb-blackbox / diag-log 都读它。
 # 以前是四个脚本各自硬编码，换地址要改代码；现在 uci set 一行就行。
 # 已存在就不覆盖 —— 重装时保留用户改过的地址。
 if [ ! -f /etc/config/wan-probe ]; then
@@ -225,8 +225,9 @@ if [ "$SWITCH" = "1" ]; then
     /etc/init.d/campus-guard enable >/dev/null 2>&1
     /etc/init.d/campus-guard restart >/dev/null 2>&1
     sleep 3
+    # 单出口模型（2026-12）：没有手机热点备用出口，校园口就是唯一默认出口。
+    # 所以这里不再改 wan.metric —— 那需要另一个真实存在的出口。
     uci -q set network.campus.metric='0'
-    uci -q set network.wan.metric='20'
     uci -q commit network
     nohup /etc/init.d/network reload >/tmp/install_switch.log 2>&1 &
     sleep 14
@@ -236,19 +237,16 @@ if [ "$SWITCH" = "1" ]; then
     if [ "$code" = "200" ]; then
         echo "  切换成功"
     else
-        echo "  !! 切换失败，回滚为热点优先"
-        uci -q set network.campus.metric='10'
-        uci -q set network.wan.metric='0'
-        uci -q commit network
-        nohup /etc/init.d/network reload >/tmp/install_revert.log 2>&1 &
-        sleep 10
+        echo "  !! 校园口没有给出可用出口（baidu=$code）"
+        echo "     现在没有备用出口可回退：先确认网线插在 $IFACE、门户能认证，再重试。"
+        echo "     要临时恢复其它上网方式，插回原来的 WAN 口并在 LuCI 里重建该接口。"
         exit 1
     fi
 else
     echo
-    echo "  未切换出口（默认热点优先）。确认认证正常后执行："
+    echo "  未切换出口（campus 仍是 metric 10）。确认认证正常后执行："
     echo "    /etc/init.d/campus-guard enable && /etc/init.d/campus-guard start"
-    echo "    uci set network.campus.metric='0'; uci set network.wan.metric='20'; uci commit network"
+    echo "    uci set network.campus.metric='0'; uci commit network"
     echo "    /etc/init.d/network reload"
 fi
 

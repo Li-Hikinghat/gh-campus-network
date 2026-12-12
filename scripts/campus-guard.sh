@@ -1,22 +1,26 @@
 #!/bin/sh
-# Keeps the campus uplink usable:
-#   - campus line answers but portal blocks  -> let the keeper authenticate
-#   - campus line stops answering (3 strikes) -> drop its default route so the
-#     hotspot (metric 20) takes over; keep probing and restore when it is back.
-# Only the campus default route is touched; config stays unchanged.
+# Keeps the campus uplink usable — **observe only, never touches routes**.
+#   - campus line answers but portal blocks -> ask the keeper to authenticate
+#   - probe keeps failing (3 strikes)       -> mark DEGRADED and say so loudly
+#
+# 2026-12 变更（重要）：手机热点备用出口已移除，本脚本不再删/建默认路由。
+# 以前是"连续 3 次探测失败就 ip route del 校园默认路由，让热点 metric 20 接管"。
+# 但备用出口一旦不存在（没连热点 / 热点关了），这条 ip route del 删掉的就是
+# **唯一的默认路由**——不是"接管"，是全网断。现在只标记状态 + 记日志：
+# 链路回来时 netifd/DHCP 自己会把路由恢复，脚本负责如实报告，不负责改路由。
 
 CHECK_HOST=connect.rom.miui.com
 CHECK_PATH=/generate_204
 CAMPUS_IF=eth0.2          # 每轮会被 netifd 的实际 l3_device 覆盖
-STATE=/tmp/campus-guard.state
+STATE=/tmp/campus-guard.state   # 存在 = degraded（纯标记，不影响路由）
 # 心跳：每轮无条件刷新，probe-watchdog.sh 靠它区分"活着"和"活着但卡死"
 HB=/tmp/campus-guard.hb
 INTERVAL=20
-FALLBACK_INTERVAL=30
 DEAD_LIMIT=3
 AUTH_COOLDOWN=180
 
 LAST_AUTH=0
+DEGRADED=0
 
 log() { logger -t campus-guard "$*"; }
 
@@ -37,9 +41,9 @@ CHECK_PATH=$(printf '%s' "$CHECK_URL" | sed 's|^[^:]*://[^/]*||')
 [ -n "$CHECK_HOST" ] || CHECK_HOST=connect.rom.miui.com
 [ -n "$CHECK_PATH" ] || CHECK_PATH=/generate_204
 
-campus_gw() {
+l3dev() {
     ubus call network.interface.campus status 2>/dev/null \
-        | sed -n 's/.*"nexthop": "\([0-9.]*\)".*/\1/p' | head -1
+        | sed -n 's/.*"l3_device": "\([^"]*\)".*/\1/p' | head -1
 }
 
 probe_default() {
@@ -52,31 +56,10 @@ probe_default() {
     curl -s -m 6 -o /dev/null -w '%{http_code}' "$CHECK_URL" 2>/dev/null
 }
 
-# probe the campus port even when it is not the default route
-# 地址解析与缓存都在 wan-probe.sh 里（wan_probe_campus）：缓存优先，探不通才重解析。
-# 这样 campus-guard 和 diag-log 用同一份地址、同一套判定，日志不会互相打架。
-probe_campus() {
-    local gw
-    gw=$(campus_gw)
-    if command -v wan_probe_campus >/dev/null 2>&1; then
-        wan_probe_campus "$CHECK_HOST" "$CHECK_PATH" "$CAMPUS_IF" "$gw" 6
-        return
-    fi
-    # wan-probe.sh 缺失时的退路（不缓存，行为等同旧版）
-    [ -z "$gw" ] && { echo nogw; return; }
-    pip=$(nslookup "$CHECK_HOST" 223.5.5.5 2>/dev/null \
-        | sed -n 's/^Address [0-9]*: *\([0-9.]*\)/\1/p' | tail -1)
-    if [ -z "$pip" ]; then
-        pip=$(nslookup "$CHECK_HOST" 2>/dev/null \
-            | sed -n 's/^Address [0-9]*: *\([0-9.]*\)/\1/p' | tail -1)
-    fi
-    [ -z "$pip" ] && { echo nodns; return; }
-    ip route replace "$pip/32" via "$gw" dev "$CAMPUS_IF" 2>/dev/null
-    curl -s -m 6 -o /dev/null -w '%{http_code}' \
-        -H "Host: $CHECK_HOST" "http://$pip$CHECK_PATH"
-}
-
 attempt_auth() {
+    # 只有"从 degraded 恢复、但门户还在劫持"时才催一次登录：
+    # 常驻 keeper 自己每 60s 会试，这里只负责在它退避到 1800s 时补一脚。
+    # 真正的互斥在 campus-drcom.sh 里（/tmp/campus-drcom.lock），这里不重复加锁。
     local now
     now=$(date +%s)
     [ $((now - LAST_AUTH)) -lt $AUTH_COOLDOWN ] && return
@@ -85,61 +68,50 @@ attempt_auth() {
     /usr/libexec/campus-drcom.sh once >/dev/null 2>&1
 }
 
-do_fallback() {
-    local gw
-    gw=$(campus_gw)
-    [ -n "$gw" ] && ip route del default via "$gw" dev "$CAMPUS_IF" 2>/dev/null
-    echo fallback > "$STATE"
-    log "FALLBACK: campus line unreachable, hotspot takes over"
-}
-
-do_restore() {
-    local gw
-    gw=$(campus_gw)
-    [ -n "$gw" ] && ip route replace default via "$gw" dev "$CAMPUS_IF" 2>/dev/null
-    rm -f "$STATE"
-    log "RESTORE: campus uplink is primary again"
-}
-
 dead=0
-log "started on $CAMPUS_IF (interval ${INTERVAL}s, fallback after ${DEAD_LIMIT} strikes)"
+log "started on $(l3dev):${CAMPUS_IF} (interval ${INTERVAL}s, degraded after ${DEAD_LIMIT} strikes, route changes disabled)"
+if [ -f "$STATE" ]; then
+    DEGRADED=1
+    log "started in DEGRADED state (stale $STATE from before restart), will keep probing"
+fi
 
 while :; do
     date +%s > "$HB" 2>/dev/null
 
     # 跟随 netifd 实际把校园网 L3 挂在哪（eth0.2 或桥接后的 br-campus）
-    L3=$(ubus call network.interface.campus status 2>/dev/null \
-        | sed -n 's/.*"l3_device": "\([^"]*\)".*/\1/p' | head -1)
+    L3=$(l3dev)
     [ -n "$L3" ] && CAMPUS_IF=$L3
 
-    if [ -f "$STATE" ]; then
-        code=$(probe_campus)
-        case "$code" in
-            204) do_restore; dead=0 ;;
-            302|200) attempt_auth ;;
-            *) : ;;
-        esac
-        sleep "$FALLBACK_INTERVAL"
-    else
-        code=$(probe_default)
-        case "$code" in
-            204)
-                dead=0
-                ;;
-            302|200)
-                # line is alive, portal is hijacking; keeper deals with the login
-                dead=0
-                ;;
-            *)
-                dead=$((dead + 1))
+    code=$(probe_default)
+
+    case "$code" in
+        204)
+            dead=0
+            if [ "$DEGRADED" = 1 ]; then
+                DEGRADED=0; rm -f "$STATE"
+                log "RECOVERED: campus uplink answers again (probe 204)"
+            fi
+            ;;
+        302|200)
+            # 线路是通的，只是被门户劫持 —— 这是"能修"的状态，不是断网
+            dead=0
+            if [ "$DEGRADED" = 1 ]; then
+                DEGRADED=0; rm -f "$STATE"
+                log "RECOVERED: line answers (probe $code), portal blocks again -> nudge keeper"
+                attempt_auth
+            fi
+            ;;
+        *)
+            dead=$((dead + 1))
+            [ "$dead" -le "$DEAD_LIMIT" ] && \
                 log "probe=${code:-timeout} strike $dead/$DEAD_LIMIT"
-                if [ "$dead" -ge "$DEAD_LIMIT" ] && \
-                   ip route show default 2>/dev/null | grep -q "dev $CAMPUS_IF"; then
-                    do_fallback
-                    dead=0
-                fi
-                ;;
-        esac
-        sleep "$INTERVAL"
-    fi
+            if [ "$dead" -ge "$DEAD_LIMIT" ] && [ "$DEGRADED" != 1 ]; then
+                DEGRADED=1; echo degraded > "$STATE"
+                # 只标记，不动路由。真断了也修不了，如实说清楚，别再自己制造断网。
+                log "DEGRADED: campus uplink unreachable (probe=${code:-timeout}); routes untouched, keep probing"
+            fi
+            ;;
+    esac
+
+    sleep "$INTERVAL"
 done

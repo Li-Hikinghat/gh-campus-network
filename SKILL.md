@@ -1,11 +1,11 @@
 ---
 name: guanghang-campus-network
-description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园网做自动认证、双出口回退与防共享检测（Dr.COM webauth + UA3F）。当用户提到广航校园网、Dr.COM 认证、UA3F 崩溃、路由器认证后断网，或内网设备能打开 1.1.1.1:8888 门户页/被人抢认证时使用。
+description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园网做自动认证与防共享检测（Dr.COM webauth + UA3F）。当用户提到广航校园网、Dr.COM 认证、UA3F 崩溃、路由器认证后断网，或内网设备能打开 1.1.1.1:8888 门户页/被人抢认证时使用。
 ---
 
 # 广航校园网自动认证（OpenWrt）
 
-本 skill 是**可执行手册**：面向一台已能 SSH 的 OpenWrt/ImmortalWrt 路由器，把广航校园网的 Dr.COM 认证、双出口回退、UA3F 反检测一次性配好。
+本 skill 是**可执行手册**：面向一台已能 SSH 的 OpenWrt/ImmortalWrt 路由器，把广航校园网的 Dr.COM 认证、UA3F 反检测一次性配好。
 部署命令、验证、回滚、纪律全在这里；`README.md` 只讲原理、实测结论与踩坑记录；脚本在 `scripts/`。
 
 ## 操作纪律（先读：违反一次就可能让人当场断网）
@@ -16,7 +16,7 @@ description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园�
 
 | 动作                                             | 会断多久                 | 要求                                                                      |
 | ------------------------------------------------ | ------------------------ | ------------------------------------------------------------------------- |
-| `/etc/init.d/ua3f restart`                       | 数秒起；重建失败就一直断 | 先问"现在能断吗"，得到明确同意再动                                        |
+| `/etc/init.d/ua3f restart`                       | 数秒断流，**且通常会连带掉认证（实测 4–6 分钟）**；重建失败就一直断 | 先问"现在能断吗"，得到明确同意再动；重启后要主动补一次登录（见第 5 步） |
 | `/etc/init.d/network reload`、改 `network`、改桥 | 5–15 秒，可能丢默认路由  | 同上；改前先 `cp /etc/config/network /etc/config/network.bak.$(date +%s)` |
 | `/etc/init.d/firewall reload`                    | 通常 <1 秒，规则写错就断 | 同上；改前 `uci show firewall > /tmp/fw.bak`                              |
 | 改 WiFi `.dat`、重启 WiFi、重启/断电路由器       | 30 秒–2 分钟             | 确认用户不在下载/开会/考试                                                |
@@ -173,10 +173,10 @@ curl -s -o /dev/null -w '%{http_code}\n' http://connect.rom.miui.com/generate_20
 
 ### 主备 + 统一配置（别让它变成单点）
 
-这个端点挂了会连带出问题：`netguard` 会把"探针坏了"判成"没网"，开机时误回滚拓扑；`campus-guard` 3 次 strike 后摘掉校园默认路由。所以探测改成**主备顺序短路**，地址统一收在 UCI：
+这个端点挂了会连带出问题：所有脚本都会把"探针坏了"当成"网断了"——`campus-guard` 会记 3 次 strike 并标 DEGRADED，`campus-drcom` 会去重登录。所以探测改成**主备顺序短路**，地址统一收在 UCI：
 
 ```sh
-# 唯一来源。四个脚本（campus-guard / campus-drcom / wb-blackbox / netguard）都读这里
+# 唯一来源。四个脚本（campus-guard / campus-drcom / wb-blackbox / diag-log）都读这里
 uci set wan-probe.main.check_url='http://connect.rom.miui.com/generate_204'
 uci set wan-probe.main.check_url_fallback='http://connectivitycheck.platform.hicloud.com/generate_204'
 uci commit wan-probe
@@ -224,7 +224,15 @@ logread | grep campus-drcom        # 期望 "authenticated OK (probe 204)"
 
 脚本行为：GET 拿 JSESSIONID → POST `userId/passwd/wlanuserip/wlanacname/wlanacip/mac/vlan/pageid/url` → 用 204 判定；失败指数退避至 600s，连续失败 8 次后拉长到 1800s；**每轮重读 UCI**，所以用户改密码无需重启服务。
 
-**不定期 00:00 全校统一踢下线**：门户清掉所有在线会话。表现是 `generate_204` 由 204 变 302、日志出现 `still blocked after login`、`campus-guard` 可能短暂回退热点。**这是正常现象，不要排障、不要重启服务**——`campus-drcom` 下一轮（≤60s）自动重登，通常只断十几秒。向用户解释一句即可，别去动 `ua3f`/`network`。
+**登录必须互斥（`/tmp/campus-drcom.lock`）。** 有两个入口会去登录：常驻 `run` 循环（60s）和 `campus-guard` 在链路恢复时拉起的 `once`。它们互不知情，短时间内对同一账号重复提交，门户会回 503 或直接风控——表现就是"登录返回 200 但不放行"，然后进入 1800s 退避，**断网时间被自己拉长**。现在用一把目录锁钉死"同一时刻只有一个登录者"：
+
+- 拿不到锁 → 记一行 `login skipped: another login is in progress`，**不计失败、不动退避**（那不是登录失败，是没轮到）；
+- 锁超过 180s 视为持有者已死（登录最长路径约 40s），自动 `rmdir` 后重取，不会因为一次 OOM 永久卡住；
+- `once` 拿不到锁直接 `exit 0`，让 guard 下一轮再说。
+
+顺带把**空会话号**这条路堵了：`sid` 为空时以前会拼出 `webauth.do;JSESSIONID-BOSS-0=?qs`（带着空的会话号去登录，门户回 200 但不放行，日志里只剩 `http=200`，最难查）。现在拿不到会话号就改走不带 `;JSESSIONID` 后缀的入口，并显式记一条 `WARN: no JSESSIONID`。
+
+**不定期 00:00 全校统一踢下线**：门户清掉所有在线会话。表现是 `generate_204` 由 204 变 302、日志出现 `still blocked after login`、`campus-guard` 可能短暂标 `degraded`。**这是正常现象，不要排障、不要重启服务**——`campus-drcom` 下一轮（≤60s）自动重登，通常只断十几秒。向用户解释一句即可，别去动 `ua3f`/`network`。
 
 **只有确认"整夜都登不上"才开夜间静默**（只是零点踢下线的话，见上一条，别开）：
 
@@ -263,7 +271,7 @@ uci commit firewall && /etc/init.d/firewall reload
 关掉：`uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload`（会把 mangle 旁路一起撤掉）。彻底撤销：删 `firewall.block_portal_lan` 与 `firewall.portal_block` 两段、`rm /etc/portal-block.dsh`、删掉 `mangle PREROUTING` 里那条 8888 RETURN，再重载防火墙。
 注意三点：只影响经路由器 NAT 的流量，第 9 步的透明 AP（二层桥）客户端不受影响；AC 地址/端口换了要同步 `dest_ip`/`dest_port`（`campus-drcom.main.acip` 一起改）；没有 UA3F 的机器上 include 仍然无害（RETURN 之后照常 REJECT）。
 
-## 第 4 步：双出口 + 看门狗（顺序强制）
+## 第 4 步：单出口看门狗（顺序强制）
 
 ```sh
 cp scripts/campus-guard.sh /usr/libexec/campus-guard.sh
@@ -274,19 +282,35 @@ chmod 755 /usr/libexec/campus-guard.sh /etc/init.d/campus-guard
 uci set network.campus=interface
 uci set network.campus.proto='dhcp'
 uci set network.campus.device='eth0.2'
-uci set network.campus.metric='0'          # 校园主出口
-uci set network.wan.metric='20'            # 热点备用
+uci set network.campus.metric='0'          # 唯一默认出口
 uci commit network
 uci add_list firewall.@zone[1].network='campus'; uci commit firewall
 /etc/init.d/network reload
 
-ip route show default                        # campus 在前
+ip route show default                        # 只有 campus 一条
 curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 ```
 
 **红线：没有看门狗之前，绝对不要把 campus 设成唯一默认出口。** 曾因此全网断，只能断电重启。
 
-看门狗逻辑：默认出口探测连续 3 次非 204/302 → `ip route del` 掉 campus 默认路由（热点接管）→ 每 30s 用 pinned 路由探测校园口，恢复 204 后自动切回。
+**单出口模型（2026-12 定稿）**：手机热点不再做备用出口。原因是一份实机审计暴露出来的：
+
+- 备用出口 `apcli0` 长期 `Not-Associated`（没人连、热点随时关），`diag` 日志里 `wan=down` 是常态；
+- 而旧版看门狗在"连续 3 次探测失败"时会 `ip route del` 掉校园默认路由，赌"metric 20 的热点接管"。备用出口不在时，这一刀删掉的就是**唯一的默认路由**——不是接管，是全网断，而且要等 `campus-guard` 下一轮探测恢复（≥30 秒）才能自己爬回来；
+- 换句话说，那个"双出口"从来没真正双过，只是给断网多准备了一条路径。
+
+现在的看门狗是**只读观察者**：探测、写缓存、刷心跳、标状态，**一行路由都不改**。
+
+| 探测结果 | 看门狗动作 |
+| --- | --- |
+| `204` | `dead=0`；若之前是 degraded 就清标记并记 `RECOVERED` |
+| `302` / `200` | `dead=0`（线路通、只是被门户劫持）；从 degraded 回来时顺便催一次登录 |
+| 其它（000/404/503…） | `dead+1`；前 3 次记 `strike n/3`，第 3 次写 `/tmp/campus-guard.state`（内容 `degraded`）并记一条 `DEGRADED`，之后保持沉默继续探测 |
+
+`/tmp/campus-guard.state` 只剩"标记"作用：`diag-log` 的 `st=` 字段、`wb-blackbox` 的 `degraded-enter` 快照读它。**看到 `st=degraded` 表示校园口真的不通了，脚本不会去动路由，也不会假装修好了。**
+
+真断了怎么办：查物理链路和 DHCP 租约（`ip -4 addr show br-campus`、`ip route show default`），链路回来后 netifd 自己会把默认路由放回去，脚本下一轮就记 `RECOVERED`。**不要**手工 `ip route add default` 硬顶——那是临时遮住症状。
+
 
 **四个守护脚本共用一次探测**（`scripts/wan-probe.sh`）。`campus-guard`(20s)、`diag-log`(30s)、`wb-blackbox`(60s)、`campus-drcom`(60s) 原本各探一次同一个 `generate_204`，合计 420 次/小时，而结果本来就该是同一个。现在把"探"和"用"拆开：
 
@@ -313,25 +337,21 @@ cp scripts/wan-probe.sh /usr/libexec/wan-probe.sh && chmod 755 /usr/libexec/wan-
 
 | 进程               | 间隔                                      | 目标                                                                           | 用途                   |
 | ------------------ | ----------------------------------------- | ------------------------------------------------------------------------------ | ---------------------- |
-| `campus-guard.sh`  | 20s                                       | `generate_204`（主备顺序；主挂才探备。回退态改探校园口的 `<探测IP>` 每 30s）   | 出口看门狗（**写方**） |
-| `diag-log.sh`      | 30s                                       | 复用缓存 + `<探测IP>` 走校园口 + `nslookup baidu 223.5.5.5`                     | 诊断日志（可选）       |
+| `campus-guard.sh`  | 20s                                       | `generate_204`（主备顺序，主挂才探备）                                         | 出口看门狗（**写方**） |
+| `diag-log.sh`      | 30s                                       | 复用缓存 + `nslookup www.baidu.com 223.5.5.5`                                  | 诊断日志（可选）       |
 | `campus-drcom.sh`  | 60s（失败退避至 1800s）                   | 复用缓存（登录后确认、`once` 才真探）                                          | 认证保活               |
 | `wb-blackbox.sh`   | 60s                                       | 复用缓存                                                                       | 故障取证触发           |
 | `dns-pin.sh`       | cron 1min / 实跑 2–6min，00:00–07:59 静默 | 各域名 `https://<host>/robots.txt`（HEAD）                     | DNS 钉住               |
 | `ntpd`             | 64s→1024s 退避                            | 腾讯/阿里/国家授时 NTP                                                         | 时钟                   |
 
-表里的 `<探测IP>` 不是写死的地址，而是 `/tmp/campus-probe.ip` 里的缓存值。回退态下默认路由不在校园口，按域名请求会从热点出去，所以必须先拿到一个 IP、钉成 `/32` 才能从校园口发出去。规则是**缓存优先、探不通才重解析**：
+合计仍是约 540 次/小时（guard 180 + diag 120 + dns-pin 60–180 + ntpd 15）。
 
-| 情形 | 是否解析 |
-| --- | --- |
-| 有缓存，且缓存地址给出 204/302/200 | **不解析**（稳态 0 次 DNS 查询） |
-| 没缓存（首次开机 / 重启后第一轮） | 解析一次，成功后写入缓存 |
-| 缓存地址探不通 | 依次问 `223.5.5.5` → `119.29.29.29` → 本机 dnsmasq，成功就更新缓存，再用新地址探一次 |
-| 解析全失败 | 沿用缓存旧值再探一次；只有连缓存都没有时才打印 `nodns` |
-
-所以答案是：**不是解析一次就固定**。校园口健康时根本不解析；只有"没缓存"或"缓存地址不通"才解析，一次失败只重解析一次，不会每轮都打 DNS。缓存落在 `/tmp`（tmpfs），重启后首轮重新解析一次。
-
-**不要写死一个 IP 兜底**。写死的地址会过期，而它失败后的表现和"校园口真断"在 `case` 里完全一样（都落进 `*)` 分支），于是脚本永远认为校园口没恢复——兜底反而变成静默单点。实测那个被写死的边缘地址已经掉出解析池（该域名现在解析到另外两个地址），是现成的例子。
+> **已删除：校园口独立探测（`p_cam` / `/tmp/campus-probe.ip` / `wan_probe_campus`）。**
+> 那套东西存在的唯一理由是"回退态下默认路由不在校园口，必须把探测 IP 钉成 `/32` 才能从校园口发出去"。
+> 单出口模型下默认路由一直在校园口，这条探测和 `p_def` 走的是同一条路径、同一个 URL，
+> 只是把同一件事多探了 120 次/小时。`wan_probe_pin` / `wan_probe_resolve` / `WAN_PROBE_IP_CACHE`
+> 一并移除。**如果以后重新引入第二出口，需要从 git 历史取回这一节**（它解决的问题很真实：
+> 写死 IP 兜底会变成静默单点，因为"地址过期"和"校园口真断"在 `case` 里长得一样）。
 
 **探针自己会不会挂？** 会。而且要分四种，应对完全不同：
 
@@ -340,7 +360,7 @@ cp scripts/wan-probe.sh /usr/libexec/wan-probe.sh && chmod 755 /usr/libexec/wan-
 | 进程**退出**                                           | procd `respawn`     | 秒级                 | 崩溃后没人管                                                                   |
 | 崩溃**够多次**后 procd 放手                            | `probe-watchdog.sh` | ≤5 分钟              | 服务永久躺着，网络"看着正常"直到下次断网                                       |
 | 进程还在但**循环卡死**                                 | `probe-watchdog.sh` | ≤5 分钟              | 门户一踢人就没救，且日志里毫无异常                                             |
-| **探测端点本身挂了**（`connect.rom.miui.com` 404/503） | 主备顺序探测        | ≤20s（下一轮就切备） | 探针坏被判成"断网"：`netguard` 开机误回滚拓扑、`campus-guard` 摘掉校园默认路由 |
+| **探测端点本身挂了**（`connect.rom.miui.com` 404/503） | 主备顺序探测        | ≤20s（下一轮就切备） | 探针坏被判成"断网"：记假 strike、keeper 反复重登录白刷门户风控 |
 
 最后一条最阴：进程全活着、日志全正常，但判断依据本身失效了。**进程健康不等于判据健康**——这也是为什么探测地址必须有备选，且地址要能从 UCI 改（见第 2 步）。
 
@@ -371,6 +391,18 @@ chmod 755 /usr/libexec/wb-blackbox.sh /etc/init.d/wb-blackbox
 ```
 
 只读取证：平时不写盘，出错时抓 `meta/syslog.tail(3000行)/net/fw/ubus/proc/dmesg/auth` 到 `/overlay/wb-blackbox/last`（覆盖式）。有 ≥100G 分区时再 `tar + xz|zstd|gzip` 追加到该盘，历史不删，超该盘 2% 才删最旧。`report` / `snap` / `disk` / `clear` 四个子命令。
+
+**抓现场冷却必须是全局的（`SNAP_COOLDOWN` 600s），不能按原因分别算。** 抖动时 `probe-000` 和 `route-shift-xxx` 会交替出现，两条原因不同 → 按原因冷却等于没有冷却 → 每 60 秒往闪存写一份 840KB 的现场，半小时就是 25MB 闪存写入。
+
+**归档必须落在"你电脑上真看得见"的那个目录里。** 三件事一起做，缺一个就会出现"脚本说归档成功、你翻遍硬盘找不到"：
+
+1. **`ARCHIVE_BASE` 指到共享根下的子目录**，而不是挂载点本身。例：硬盘挂在 `/mnt/disk`，但电脑上浏览的是共享里的 `disk` 文件夹 → 写 `/etc/wb-blackbox.conf`：`ARCHIVE_BASE=/mnt/disk/share`（现场就是这个情形，写成 `/mnt/disk` 会落在共享根，PC 侧看不到）。验证方式不是猜，是 `sh /usr/libexec/wb-blackbox.sh disk` 看它到底往哪写，再去 PC 上对一遍。
+2. **盘没挂上时必须拒绝写。** 路径不存在时 `mkdir -p` 会在 overlay 上建出一个同名目录，归档"成功"但写进了 943MB 的闪存。判据用 `df -P` 的挂载点：`[ "$(df -P "$ARCHIVE_BASE"|awk 'NR==2{print $6}')" = "$(df -P /|awk 'NR==2{print $6}')" ]` 就说明退化了，本次不归档并记一条日志。（**别用 `stat -c %d` 比设备号**——这台设备的 busybox 根本没有 `stat`。）
+3. **在归档目录放一份 `latest.txt`**：纯文本写着最近一次事故的 `meta`（reason/时间/默认出口/网关/conntrack/ua3f pid）加一句解包命令。这样打开硬盘就能看，不用先解压。
+
+**暖机判据要用"系统运行时长"，不是"本进程启动时长"。** `WARMUP=180` 本意是躲开开机时 DHCP 没完成的误报，但如果写成 `now - boot_ts`，出故障时有人（看门狗或你自己）把黑匣子重启一次，它就重新数 180 秒——正好把眼前这次事故挡在门外。2026-12-12 实测踩到：20:23 重启，20:24–20:30 那次掉认证全程落在它自己的暖机期里，一份现场都没抓到。改成 `[ "$(cut -d. -f1 /proc/uptime)" -ge "$WARMUP" ]` 即可，系统早就跑够了就直接判。
+
+**配额清理不能有无界 `while`。** 删最旧归档那段以前是 `while [used -gt quota]` + 静默 `rm -f`：`rm` 一旦失败（只读挂载、文件被占、盘掉线），`used` 不变、`old` 还是同一个文件，就是真正的死循环；而看门狗 420s 后重启它，重启后照样卡。现在每轮都检查"有没有真的变小"，不再变小就退出，另加 200 次硬上限。
 
 包里的 `auth/` 是**认证失败现场**：`campus-drcom` 每次登录都把门户应答写到 `/tmp/campus-drcom.last`，而 `/tmp` 是 tmpfs、下一次登录（哪怕几小时后的成功登录）就覆盖 —— 结果只剩日志里一句 `http=200 probe=000`，永远看不到 AC 到底回了什么。所以认证没成功时它会另存 `body`（门户原始页面）+ `hdr`（`Location`/`Set-Cookie` 往往才是真正的裁决）+ `meta` 到 `/overlay/wb-blackbox/auth/`，只留最近 5 份，由黑匣子一起打包。**排查"登录成功但不放行"时先看 `auth/*.hdr` 的 `Location`。**
 
@@ -418,6 +450,34 @@ uci commit ua3f && /etc/init.d/ua3f restart
 UA3F 停止时会自己清规则（29 条），不会留下指向死端口的断网隐患。
 
 对于UA，不推荐填成FFF，建议用户去skill配套 local-toolbox.html 脚本或 https://useragent.buyaocha.com/ 查询自己的真实UA，再填写。
+
+**日志级别要设成 `ERROR`，不要用 `WARN`（2026-12 实测教训）。** UA3F 在 `WARN` 下会把**每一条**连接失败都写一行（`msg=base.Connect ... dial tcp x.x.x.x:443: connect: connection timed out`）。校园网侧本来就有一堆目标不可达，实测 27.5 小时积累了 **2.8 万行**，占 logd 8MB 环形缓冲的 **77.7%**——缓冲只够留 27.5 小时，真正要看的那一行（登录失败、`DEGRADED`、`RECOVERED`）半小时内就被冲掉，黑匣子抓的 `syslog.tail(3000 行)` 里同样是 78% 噪声。
+
+```sh
+uci set ua3f.main.log_level='ERROR'
+uci commit ua3f && /etc/init.d/ua3f restart     # 需要重启 UA3F，会断几秒 TCP
+```
+
+验证：`logread | grep -c 'ua3f\['` 应在一小时内基本不再增长；`logread | tail -5` 仍是正常业务日志。
+
+**重启 UA3F 会连带掉认证——这不是"断几秒"那么简单（2026-12-12 实测）。** 透明代理一重启，LAN 侧所有长连接被重置，AC 那边看起来就是客户端走了，会话被清掉；于是 `generate_204` 从 204 变 302，需要重新登录。而重新登录又常常撞上门户的频率限制：
+
+```
+20:26:24 login attempt: user=*** http=200     # http=200 也不代表放行
+20:26:27 still blocked after login (probe 302)
+20:26:27 next retry in 240s (consecutive failures: 2)   # 退避把故障拖到 4 分钟
+20:30:27 login attempt: user=*** http=200
+20:30:30 authenticated OK (probe 204)
+```
+
+所以改 `log_level` 这类必须重启 ua3f 的参数时：
+
+1. 挑没人在用网的时候（`logread | grep diag | tail -1` 看 `ct=` 连接数，几百以上就是有人在用）；
+2. 重启后**立刻**补一次登录，别等循环自己转：`/usr/libexec/campus-drcom.sh once`；
+3. 30 秒后再看一次 `curl -s -o /dev/null -w '%{http_code}' http://connect.rom.miui.com/generate_204`，不是 204 就再 `once` 一次；
+4. 两次都是 `http=200 + probe 302` 就停手，等门户的频率窗口过去（几分钟），别再手动打——越打越久。
+
+**结论：能不改 ua3f 参数就别改。** 日志噪声的代价是"看不到故障"；重启 ua3f 的代价是"亲手制造一次故障"。
 
 ## 第 6 步：反检测收尾
 
@@ -542,10 +602,10 @@ uci set network.br_campus=device; uci set network.br_campus.name='br-campus'
 uci set network.br_campus.type='bridge'; uci add_list network.br_campus.ports='eth0.2'
 uci set network.campus.device='br-campus'; uci commit network
 
-# 4) 钩子 + 自动回退（这两个是硬性要求，见 pitfalls）
+# 4) 钩子（apbridge 是硬性要求；netguard 已废弃，见 pitfalls 第 3 条）
 cp scripts/apbridge.init /etc/init.d/apbridge && chmod 755 /etc/init.d/apbridge && /etc/init.d/apbridge enable
-cp /etc/config/network /etc/config/network.good      # 必须先存"已验证能上网"的那份
-cp scripts/netguard.init /etc/init.d/netguard && chmod 755 /etc/init.d/netguard && /etc/init.d/netguard enable
+cp /etc/config/network /etc/config/network.good      # 只作手工回滚用，不再有脚本自动回滚
+/etc/init.d/netguard disable 2>/dev/null; rm -f /etc/init.d/netguard /etc/rc.d/*netguard
 /etc/init.d/wifi24off disable
 reboot
 ```
@@ -558,7 +618,8 @@ reboot
 1. **守进程比接口早一步** → 它把"没有 IP"当失败，退避 120 秒，表现为"开机后两分钟没网"。
    必须在循环里 `if [ -z "$(iface_ip)" ]; then sleep 10; continue; fi`。
 2. **apbridge 不能用 procd**：一次性任务 `exit 0` 会被反复拉起，6 次后 crash loop。用 `start() { ( ... ) & }`。
-3. **必须装 netguard**：开机 3 分钟仍无网就恢复 `network.good`。否则改错一次，人不在现场就只能拔电。
+3. **不要装 `netguard`（2026-12 已删除，遇到旧文档要删掉这一步）**。它原来的想法是"开机 3 分钟仍无网就恢复 `network.good`"，但判据是 `probe = 204` 才算正常——**302（线路通、只是还没认证）也被判成没网**。开机 180 秒时认证没走完（DHCP 慢、门户改版、账号异常、正好撞上 00:00 踢下线）就会触发：`cp network.good → network` + `apbridge disable` + 把 `campus-drcom.iface` 改回 `eth0.2`，全是**写盘级别的持久修改**，下次开机也不会自己恢复；而 `apbridge` 的 `stop()` 是空的，`ra0` 不会被移回 `br-lan`，"回退"只回退了一半。
+   → 正确做法：**开机失败就让它显示为失败**，人上去看一眼；真要兜底，判据必须是"真的不通"（`000/timeout`），且只 `logger` 不写盘。
 
 回退：
 
@@ -693,6 +754,245 @@ printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' 
 **客户端侧还有三个隐形坑**（第二个解析器绕过钉住、加速器的 DNS 优选覆盖、IPv6 DNS 白等 2 秒），
 以及故障注入测试和回滚命令，见 `reference/dns-pin.md`。
 
+## 第 12 步（可选）：现场卫生——把"装过但没用"的东西收掉
+
+一台跑了大半年的路由器，真正拖后腿的往往不是主链路，是这些沉积物。**每一条都只读就能查，删之前先看一眼。**
+
+**① 装了但根本没在跑的服务**（有 `rc.d` 链接、有 uci 配置、没有进程）：
+
+```sh
+for s in mosdns zerotier tailscale shadowsocks-libev miniupnpd msd_lite nettest wechatpush; do
+    printf '%-20s link=%s proc=%s\n' "$s" \
+      "$([ -e /etc/rc.d/S??$s ] && echo Y || echo n)" "$(pidof $s || echo -)"
+done
+ubus call service list '{}' | grep -E '^\s{1,8}"[a-z0-9_-]+": \{$'
+```
+
+`ubus` 里只剩一个名字、`instances` 是空对象的，就是"开机跑一遍就退"的。要么 `disable`、要么查为什么起不来——**别让它们留着冒充"已部署"**。
+
+**② `appfilter` / `oafd`：关着的功能还在吃资源**
+
+```sh
+uci -q get appfilter.global.enable      # 0 = 功能是关的
+pidof oafd                              # 但进程还在跑
+```
+
+这台固件的 `/etc/init.d/appfilter` 只负责把 `oafd` 拉起来，**不读 `enable`**——所以"关了"只是 UI 上说关了。不用它就直接收掉：
+
+```sh
+/etc/init.d/appfilter stop; /etc/init.d/appfilter disable
+```
+
+> 顺手纠正一个容易搞错的判断：`appfilter.global.disable_hnat='1'` **不代表硬件加速真的被关**。要确认看这两个：
+> `cat /sys/kernel/debug/hnat/hook_toggle`（应为 `enabled`）和 `head -6 /sys/kernel/debug/hnat/hnat_entry`（有活跃 NAPT 表项就是真在用）。
+> `BIND_PPE0` 是**当前绑定条目数**，不是累计计数，空闲时 0–20 都正常，别拿它当"加速没生效"的证据。
+
+**③ 只留一套 DNS 钉住脚本**
+
+历史遗留常见三套并存：`dns-pin.sh`（在跑）、`wb-dns-pin.sh`、`wb-dns-pin-v3.sh`。后两个是早版本，只在 `crontab` 里出现 `dns-pin.sh` 时它们就是死文件，而"改错文件"是这类部署最常见的翻车点：
+
+```sh
+crontab -l | grep dns-pin                       # 谁在跑
+ls -la /usr/libexec/*dns-pin*                   # 谁还在
+rm -f /usr/libexec/wb-dns-pin.sh /usr/libexec/wb-dns-pin-v3.sh
+```
+
+同理，`/etc/dns-pin.env` 把状态文件指到 `/etc/wb-pin.*` 时，**注释里"落 /tmp 不磨闪存"的说法就不成立了**——那四个文件都在闪存上，每次改钉住都会写盘。知道就行，不必改（写频率很低）。
+
+**④ 抓包与临时文件：最占内存的往往是 `/tmp` 里忘了删的 pcap**
+
+```sh
+du -sh /tmp/* 2>/dev/null | sort -rn | head -10        # busybox 的 sort 没有 -h，用 -rn
+ls -la /tmp/*.pcap* /tmp/*.log 2>/dev/null
+cat /tmp/*.pid 2>/dev/null                             # 抓包进程还在吗（不在就是废弃物，直接删）
+```
+
+`/tmp` 是 tmpfs，**占的是 RAM**：一份 27MB 的 pcap 就等于少 27MB 可用内存，重启才释放。抓包脚本（`tcpdump -C 10 -W 4`）写满 4×10MB 就停，但文件会留在那儿。
+
+`/root/ipid` 这类"一次性实验"的产物在闪存上，不会自己消失——不留就删。
+
+```sh
+rm -f /tmp/mid-*.pcap* /tmp/midcap.* /tmp/midlogread.* /tmp/midstate.log
+rm -rf /root/ipid
+```
+
+**⑤ 这台设备的 busybox 没有 `stat`**
+
+`stat` 找不到时 `$(stat -c %Y f 2>/dev/null || echo 0)` 会安静地返回 `0`，算出来的"年龄"永远是"从 1970 年到现在"。任何"用目录 mtime 判断锁是否过期"的写法都会因此恒判过期、互斥形同虚设。要时间戳就写文件：进锁时 `date +%s > "$LOCK/ts"`，判断时读它。
+
+```sh
+command -v stat || echo "没有 stat：别用 mtime 做过期判断"
+```
+
+**⑥ 代码备份文件**：`/usr/libexec/*.bak*` 每次现场改脚本都会多一份，实测能堆到 20 个 / 150KB。仓库有 git 历史，这些就地删：
+
+```sh
+rm -f /usr/libexec/*.bak /usr/libexec/*.bak.*
+```
+
+**不要**顺手删 `/etc/config/*.bak*`——那是配置的唯一本地回滚点（尤其 `network.bak.*`、`network.good`）；`firewall.bak.*` 这种时间戳备份留最近一两份即可。
+
+## 第 13 步（可选）：2.4G 做备用出口（手机热点 / 另一台 AP 当备份上行）
+
+**默认不要做。** 第 4 步已经把"没有备用出口"定成常态，因为一份实机审计证明了：一个"名义上存在、实际上从没连上过"的备用出口，比没有更危险——它会诱使看门狗去删唯一默认路由。这一章讲的是**真要做的话，怎么做到不出事**。
+
+### 13.1 什么时候值得做
+
+| 情况 | 结论 |
+| --- | --- |
+| 宿舍里有一台**常开**的路由器/热点，你知道它的 SSID 和密码，且它自己走的是流量卡或另一条宽带 | 值得做，但要接受下面的代价 |
+| 手机热点，人在才开 | **别做**。它 90% 的时间不在，看门狗会把"它不在"当成"可以摘主路由"的理由 |
+| 只想"断网时别彻底没网" | 先看 §4.1：单出口 + 老老实实报错，比一个假的备份出口安全 |
+
+### 13.2 硬件前提（<soc> / MTK 原厂驱动）
+
+这台机器是**双频双并发**，两个频段各自都能同时跑 AP + STA：
+
+| 射频 | AP 口 | STA 口 | 说明 |
+| --- | --- | --- | --- |
+| 2.4G（`b0`） | `ra0` | `apcli0` | 第 9 步的透明 AP 就占着 `ra0` |
+| 5G（`b1`） | `rax0` | `apclix0` | 5G 做 STA 时，5G AP 与它同信道 |
+
+先确认现状（**不要凭型号猜**）：
+
+```sh
+iwinfo | grep -E '^[a-z]|Mode|ESSID'      # ra0/rax0=Master，apcli0/apclix0=Client
+iwconfig apcli0                            # Not-Associated = 现在没连任何东西
+ls /etc/wireless/*/                        # MTK 原厂驱动的配置在 .dat，不在 uci wireless
+```
+
+> **`uci show wireless` 是空的，这很正常。** MTK 原厂驱动不读 uci，改 WiFi 要改 `.dat` 再 `wifi reload`。
+
+**关键约束：同一个射频的 AP 和 STA 必须同信道。** `ra0` 当前在 ch1（2.4G），而手机热点多半在 ch6/ch11。STA 连上去时驱动会把整个 2.4G 射频切到热点那个信道，**挂在 `ra0` 上的客户端会集体重连一次**；如果 `.dat` 里把 `Channel` 写死成 ch1，STA 也可能根本连不上。所以要么把 `Channel=0`（自动跟随），要么手工对齐。
+
+### 13.3 步骤一：打开 STA（`ApCli*` 五件套）
+
+```sh
+# 2.4G 的那份 dat（b0）；5G 是 b1，文件名按机型可能是 .dat / .b0.dat
+DAT=$(ls /etc/wireless/*/*dbdc*b0*.dat 2>/dev/null | head -1); echo "$DAT"
+cp "$DAT" "$DAT.bak.$(date +%s)"
+
+sed -i \
+  -e 's/^ApCliEnable=.*/ApCliEnable=1/' \
+  -e "s|^ApCliSsid=.*|ApCliSsid=YOUR_BACKUP_SSID|" \
+  -e 's/^ApCliAuthMode=.*/ApCliAuthMode=WPA2PSK/' \
+  -e 's/^ApCliEncrypType=.*/ApCliEncrypType=AES/' \
+  -e "s|^ApCliWPAPSK=.*|ApCliWPAPSK=YOUR_BACKUP_PASSWORD|" \
+  -e 's/^Channel=.*/Channel=0/' \
+  "$DAT"
+
+wifi reload            # 会断 WiFi 十秒左右；有线不受影响
+```
+
+要连的是 **WPA3 热点**就把 `ApCliAuthMode` 改成 `WPA3PSK`、`ApCliEncrypType` 改 `GCMP`（`iwinfo apcli0` 那行 `Encryption:` 会告诉你驱动支持什么）。BSSID 不确定就留空，让驱动自己扫。
+
+**验证（做不到这三条，后面全部不要做）：**
+
+```sh
+iwconfig apcli0 | grep -E 'ESSID|Access Point|Link Quality'   # 要 Associated + 信号非 0
+```
+
+### 13.4 步骤二：建第二个出口（`metric 20`）
+
+```sh
+uci set network.wan=interface
+uci set network.wan.proto='dhcp'
+uci set network.wan.device='apcli0'
+uci set network.wan.metric='20'          # 只在 campus 不可用时才被选中
+uci set network.wan.hostname='*'
+uci commit network
+
+uci add_list firewall.@zone[1].network='wan'
+uci commit firewall
+/etc/init.d/firewall reload
+/etc/init.d/network reload               # 5–15 秒，会断网，挑没人在用的时候
+```
+
+### 13.5 步骤三：证明"它真的能出去"（本章的核心）
+
+```sh
+ubus call network.interface.wan status | grep -E '"up"|"address"|"nexthop"'
+ip route show default                     # 应该看到两条：campus(0) 和 apcli0(20)
+# 用备份口单独发一次请求：把它自己的 IP 当源地址
+BIP=$(ip -4 addr show apcli0 | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -1)
+curl -s -m 8 --interface "$BIP" -o /dev/null -w 'backup_probe=%{http_code}\n' \
+     http://connectivitycheck.platform.hicloud.com/generate_204
+```
+
+`backup_probe` 必须是 `204`（备选端点也可以，只要不是 `000`）。**只看到"有 IP、有路由"不算数**——热点的"已连接但没流量"（没有 SIM 流量、需要网页认证、限速为 0）在这一步全都现形。
+
+### 13.6 步骤四：只有"备份确实在"时才允许回退（条件回退）
+
+把第 4 步的只读看门狗**有条件地**升回"能摘路由"，但加一条硬前提：**先确认备份口自己有地址、有默认路由**。做不到就退回只读模式，不动路由。
+
+```sh
+# 追加到 campus-guard.sh 顶部
+BACKUP_IF=${BACKUP_IF:-apcli0}
+
+backup_usable() {
+    local bip
+    bip=$(ip -4 addr show dev "$BACKUP_IF" 2>/dev/null \
+          | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -1)
+    [ -n "$bip" ] || return 1
+    ip route show default 2>/dev/null | grep -q "dev $BACKUP_IF" || return 1
+    # 最后一道：真的能出去（这一步多花 3 秒，换掉一次全网断）
+    [ "$(curl -s -m 6 --interface "$bip" -o /dev/null -w '%{http_code}' \
+         http://connectivitycheck.platform.hicloud.com/generate_204)" = "204" ]
+}
+```
+
+然后把主循环里"标 degraded"那一支换成：
+
+```sh
+        *)
+            dead=$((dead + 1))
+            if [ "$dead" -ge "$DEAD_LIMIT" ] && [ "$DEGRADED" != 1 ]; then
+                if backup_usable; then
+                    gw=$(ubus call network.interface.campus status 2>/dev/null \
+                         | sed -n 's/.*"nexthop": "\([0-9.]*\)".*/\1/p' | head -1)
+                    [ -n "$gw" ] && ip route del default via "$gw" dev "$CAMPUS_IF" 2>/dev/null
+                    DEGRADED=1; echo degraded > "$STATE"
+                    log "FAILOVER: campus down, backup $BACKUP_IF takes over"
+                else
+                    # 备份不可用：只标记，绝不删唯一默认路由
+                    DEGRADED=1; echo degraded > "$STATE"
+                    log "DEGRADED: campus down and backup $BACKUP_IF NOT usable; routes untouched"
+                fi
+            fi
+            ;;
+```
+
+恢复分支（探测回 204 / 302）里补一句把主路由放回去：
+
+```sh
+            if [ "$DEGRADED" = 1 ]; then
+                gw=$(ubus call network.interface.campus status 2>/dev/null \
+                     | sed -n 's/.*"nexthop": "\([0-9.]*\)".*/\1/p' | head -1)
+                [ -n "$gw" ] && ip route replace default via "$gw" dev "$CAMPUS_IF" 2>/dev/null
+                DEGRADED=0; rm -f "$STATE"
+                log "RECOVERED: campus uplink is primary again"
+            fi
+```
+
+**这三行是整个方案的安全性所在**：`backup_usable` 为假时，脚本宁可什么都不做——因为你已经知道"删了唯一默认路由"长什么样了（§4.1）。
+
+### 13.7 回滚
+
+```sh
+uci -q delete network.wan; uci -q commit network
+uci -q del_list firewall.@zone[1].network='wan'; uci -q commit firewall
+sed -i 's/^ApCliEnable=.*/ApCliEnable=0/' "$DAT" && wifi reload
+/etc/init.d/firewall reload; /etc/init.d/network reload
+```
+
+### 13.8 已知代价（做之前先认）
+
+- **2.4G 只剩一个信道**：AP 和 STA 共用，切信道时 `ra0` 上的客户端会重连；2.4G 吞吐本来就只有百兆级，做上行会更挤。
+- **手机热点做备份=限速 + 掉线**：运营商热点常有限速、锁屏断流，`backup_usable` 会频繁判假，结果是"看着配了、实际从没接管过"——这正是第 4 步被删掉的那个假象。
+- **多 MAC 风险**：备份口出去的是路由器自己的 MAC，与校园网无冲突；但如果 2.4G 客户端同时桥在 `br-campus`（第 9 步），校园交换机看到的 MAC 数不变，反而更安全。
+- **`network reload` 会把主路由加回来**：netifd 重载后 campus 的 metric 0 默认路由会回来，看门狗下一轮重新判定——至少闪断一次，属正常。
+- **别用它做负载均衡**：两条 default 路由不会分流，只有 metric 决定优先级。"双出口"在这里只等于"备份"。
+
 ## 验收清单
 
 - [ ] `generate_204` = 204
@@ -707,7 +1007,7 @@ printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' 
 - [ ] `ca-bundle` 版本日期不超过 18 个月，`/etc/ssl/certs` 里没有手工塞进去的根证书
 - [ ] 已知被攻破的 CA 已撤销：`curl https://dv-g3b-emudhra.we-have-a-problem.com/` 必须**失败**
 - [ ] **已向用户说明剩余破绽**（UDP / HTTPS SNI / IPv6 / TLS 指纹 / 并发规模，见 `README.md` §5.1），不要让用户误以为已经"隐身"
-- [ ] 若做了 AP 模式：`l3_device=br-campus`、成员含 `eth0.2 ra0`、桥后 macvlan 能拿到校园 IP、`netguard` 已启用
+- [ ] 若做了 AP 模式：`l3_device=br-campus`、成员含 `eth0.2 ra0`、桥后 macvlan 能拿到校园 IP、**`netguard` 不存在**（`ls /etc/init.d/netguard` 应报 No such file）
 - [ ] 若装了监控：`/cgi-bin/monitor` 返回 200 且 JSON 里 `up` 在变化，`monitor-daemon` 的 CPU 时间不疯涨（没空转）
 - [ ] 若装了监控：**方向核对过**——播放视频时"无线 5G 下行"和"WAN 下行"应同时上涨，而不是只有"上行"涨
 - [ ] 若做了 DNS 钉住：`nslookup <host> 127.0.0.1` 只返回钉住的那个 IP，客户端查同一域名结果一致
@@ -722,10 +1022,12 @@ printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' 
 ## 回滚
 
 ```sh
-uci set network.campus.metric='10'; uci set network.wan.metric='0'; uci commit network
+uci set network.campus.metric='10'; uci commit network
 /etc/init.d/network reload
 /etc/init.d/campus-drcom stop; /etc/init.d/campus-guard stop
 ```
+
+没有备用出口之后，"回滚"只意味着让校园口退成 metric 10（不再抢默认路由），再把另一个真实存在的 WAN 接回来——`network.wan.metric` 这类写法不再适用。
 
 `/etc/config/network.bak.*` 里保留了多个时间点备份。
 
@@ -735,6 +1037,7 @@ uci set network.campus.metric='10'; uci set network.wan.metric='0'; uci commit n
 - 把每天 00:00 的踢下线当成故障去重启 `ua3f` / `network`（下一轮会自己重登）
 - 在没确认是"整夜断网"的情况下打开夜间静默（会让人整夜掉线）
 - 在没有看门狗时把校园口设为唯一默认出口
+- 让看门狗去 `ip route del` 默认路由（没有备用出口时，那等于自己制造断网）
 - 在已认证状态下反复强制登录（门户会 503，并可能风控）
 - 用 `ping 1.1.1.1` 判断认证状态
 - 在没确认 `ra0` 存在时用 `rc.local` 关 WiFi

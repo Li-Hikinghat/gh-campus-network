@@ -29,6 +29,22 @@ id_ed25519*
 secrets.*
 credentials.*
 
+# ---- API key / 访问令牌（调试用的密钥绝不进仓库）----
+# 规则：任何文件名里带这些词的都不提交；值只放本地 env 或路由器 UCI
+*api-key*
+*api_key*
+*api-keyfile*
+*apikey*
+*apiKey*
+*API-KEY*
+*.key.json
+*token*
+*secret*
+credentials.json
+config.local.*
+local.settings.*
+*.env
+
 # ---- 编辑器 / 系统 ----
 .DS_Store
 Thumbs.db

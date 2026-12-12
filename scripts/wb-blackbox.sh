@@ -110,6 +110,15 @@ archive_target() {
     if [ -n "$ARCHIVE_BASE" ]; then
         [ -d "$ARCHIVE_BASE" ] || mkdir -p "$ARCHIVE_BASE" 2>/dev/null
         if [ -d "$ARCHIVE_BASE" ] && [ -w "$ARCHIVE_BASE" ]; then
+            # 盘没挂上时这个路径会退化成 overlay 上的普通目录，归档就悄悄写进闪存了。
+            # 用 df 的挂载点识别这种退化——宁可这次不归档，也别默默吃闪存。
+            # （这台设备的 busybox 没有 stat，不能比设备号，只能比 mountpoint）
+            _bmp=$(df -P "$ARCHIVE_BASE" 2>/dev/null | awk 'NR==2{print $6}')
+            _rmp=$(df -P / 2>/dev/null | awk 'NR==2{print $6}')
+            if [ -n "$_bmp" ] && [ "$_bmp" = "$_rmp" ]; then
+                log "ARCHIVE: $ARCHIVE_BASE 与 / 同文件系统（盘没挂上？），本次不归档"
+                return 1
+            fi
             set -- $(df -P -k "$ARCHIVE_BASE" 2>/dev/null | awk 'NR==2{print $2, $4}')
             [ -n "$1" ] && { echo "$ARCHIVE_BASE $1 $2"; return 0; }
         fi
@@ -133,12 +142,27 @@ enforce_quota() {
     used=${used:-0}
     [ "$used" -le "$quota" ] && return 0
     log "QUOTA: $adir ${used}KB > ${quota}KB, pruning oldest"
+    # 这里以前是 `while [ used -gt quota ]` + 静默 `rm -f`：
+    # rm 一旦失败（只读挂载、文件被占、盘掉线），used 每轮都不变、old 每轮都是同一个，
+    # 就是一个真正的死循环；看门狗 420s 后把它重启，重启后照样卡。
+    # 现在两条刹车：每轮必须真的变小，否则退出；再加一个硬上限兜底。
+    n=0
     while [ "$used" -gt "$quota" ]; do
         old=$(ls -1t "$adir" 2>/dev/null | grep '^wb-blackbox-' | tail -1)
         [ -z "$old" ] && break
-        rm -f "$adir/$old"
+        n=$((n + 1))
+        if [ "$n" -gt 200 ]; then
+            log "QUOTA: gave up after 200 deletes, ${used}KB still > ${quota}KB"
+            break
+        fi
+        before=$used
+        rm -f "$adir/$old" 2>/dev/null || log "QUOTA: rm failed: $old"
         used=$(du -sk "$adir" 2>/dev/null | awk '{print $1}')
         used=${used:-0}
+        if [ "$used" -ge "$before" ]; then
+            log "QUOTA: $old not removable (${before}KB -> ${used}KB), stop pruning"
+            break
+        fi
     done
 }
 
@@ -146,7 +170,10 @@ enforce_quota() {
 archive() {
     reason="$1"
     set -- $(archive_target)
-    [ -z "$1" ] && return 1
+    if [ -z "$1" ]; then
+        log "ARCHIVE SKIPPED: 没有可用的归档盘（本地那份在 $LAST，仍然可查）"
+        return 1
+    fi
     base=$1; total_kb=$2
     adir="$base/wb-blackbox"
     mkdir -p "$adir" 2>/dev/null || return 1
@@ -166,6 +193,18 @@ archive() {
         return 1
     fi
     mv "$tmp" "$out"
+    # 给"在电脑上直接看"准备一份纯文本摘要：不用解包就知道最近一次事故是什么
+    {
+        printf 'archive  : %s\n' "${out##*/}"
+        printf 'bytes    : %s\n' "$(wc -c < "$out")"
+        printf 'written  : %s\n' "$(date '+%F %T %Z')"
+        echo
+        cat "$LAST/meta.txt" 2>/dev/null
+        echo
+        echo '包内文件: meta.txt syslog.tail net.txt fw.txt ubus.txt proc.txt dmesg.txt auth.tail auth/'
+        echo "解包全部: tar -xzf ${out##*/}"
+        echo "只看日志: tar -xzOf ${out##*/} ./syslog.tail | less"
+    } > "$adir/latest.txt" 2>/dev/null
     log "ARCHIVED $reason -> $out ($(wc -c < "$out") bytes)"
     enforce_quota "$adir" "$total_kb"
     return 0
@@ -185,7 +224,7 @@ snapshot() {
         echo "loadavg=$(cut -d' ' -f1-3 /proc/loadavg)"
         echo "defdev=$(defdev) defgw=$(defgw)"
         echo "l3dev=$(l3dev) ifip=$(iface_ip "$(l3dev)")"
-        echo "guard_state=$([ -f /tmp/campus-guard.state ] && echo FALLBACK || echo normal)"
+        echo "guard_state=$(cat /tmp/campus-guard.state 2>/dev/null || echo normal)"
         echo "ua3f_pid=$(pidof ua3f)"
         echo "conntrack=$(ct_count)"
         echo "auth_evidence=$(auth_count)"
@@ -250,7 +289,9 @@ run_loop() {
 
     d=$(archive_target)
     if [ -n "$d" ]; then
-        log "started; archive base=$d"
+        set -- $d
+        _tb=${2:-0}; _fb=${3:-0}
+        log "started; archive base=$1 ($((_tb / 1024 / 1024))G total, $((_fb / 1024 / 1024))G free)"
     else
         log "started; no archive target, local overwrite only"
     fi
@@ -264,13 +305,17 @@ run_loop() {
         dd=$(defdev)
         pid=$(pidof ua3f)
         ua3f=down; [ -n "$pid" ] && ua3f=up
-        st=normal; [ -f /tmp/campus-guard.state ] && st=FALLBACK
+        st=$(cat /tmp/campus-guard.state 2>/dev/null | tr -d "\r\n"); st=${st:-normal}
 
         code=$(probe)
         code=${code:-000}
 
-        # 开机 WARMUP 秒内不判，避免 DHCP 未完成误报
-        if [ $((now - boot_ts)) -ge "$WARMUP" ]; then
+        # 开机 WARMUP 秒内不判，避免 DHCP 未完成误报。
+        # 判据用"系统已运行多久"而不是"本进程启动多久"：出故障时若有人（看门狗/手工）
+        # 把它重启一次，按进程计时会重新数 180 秒，正好把眼前这次事故挡在门外。
+        # 2026-12-12 实测踩到过：20:23 重启，20:24–20:30 的断网全程落在它自己的暖机期里。
+        sys_up=$(cut -d. -f1 /proc/uptime 2>/dev/null); [ -n "$sys_up" ] || sys_up=0
+        if [ "$sys_up" -ge "$WARMUP" ] || [ $((now - boot_ts)) -ge "$WARMUP" ]; then
             snap=""
             case "$code" in
                 204|302|200) fail=0 ;;
@@ -280,12 +325,15 @@ run_loop() {
                     ;;
             esac
 
-            [ "$st" = FALLBACK ] && [ "$prev_guard" -eq 0 ] && snap=fallback-enter
+            [ "$st" = degraded ] && [ "$prev_guard" -eq 0 ] && snap=degraded-enter
             [ "$ua3f" = down ] && [ "$prev_ua3f" -eq 1 ] && snap=ua3f-down
             [ -n "$dd" ] && [ -n "$prev_dev" ] && [ "$dd" != "$prev_dev" ] && snap="route-shift-$prev_dev-to-$dd"
 
             if [ -n "$snap" ]; then
-                if [ "$snap" = "$last_snap_reason" ] && [ $((now - last_snap_ts)) -lt "$SNAP_COOLDOWN" ]; then
+                # 冷却必须是**全局**的，不能按原因分别算：
+                # 抖动时 probe-000 和 route-shift-xxx 会交替出现，两条原因不同 ->
+                # 按原因冷却等于没有冷却 -> 每 60s 往闪存写一份 840KB 的现场。
+                if [ "$last_snap_ts" -gt 0 ] && [ $((now - last_snap_ts)) -lt "$SNAP_COOLDOWN" ]; then
                     :
                 else
                     snapshot "$snap"
@@ -301,7 +349,7 @@ run_loop() {
             fi
         fi
 
-        prev_guard=$([ "$st" = FALLBACK ] && echo 1 || echo 0)
+        prev_guard=$([ "$st" = degraded ] && echo 1 || echo 0)
         prev_ua3f=$([ "$ua3f" = up ] && echo 1 || echo 0)
         prev_dev=$dd
 

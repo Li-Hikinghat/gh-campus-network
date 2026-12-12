@@ -195,6 +195,15 @@ login() {
         return 1
     fi
     sid=$(awk '/JSESSIONID/{print $7}' "$ck" 2>/dev/null | head -1)
+    # 会话 id 可能拿不到（门户改版、Cookie 名变了、GET 被中间盒吞了）。
+    # 以前这时会拼出 "...webauth.do;JSESSIONID-BOSS-0=?qs" —— 带着空的会话号去登录，
+    # 门户回 200 但不放行，日志里只剩"http=200"，最难查。
+    # 现在改成：拿不到会话号就走不带 ;JSESSIONID 后缀的入口，并把这件事写进日志与留档。
+    url_session="$PORTAL/webauth.do;JSESSIONID-BOSS-0=$sid?$qs"
+    if [ -z "$sid" ]; then
+        url_session="$PORTAL/webauth.do?$qs"
+        log "WARN: no JSESSIONID in cookie jar ($ck), posting to plain webauth.do"
+    fi
 
     code=$(curl -s -m 15 -b "$ck" -D /tmp/$NAME.hdr -o /tmp/$NAME.last -w '%{http_code}' \
         --data-urlencode "userId=$USERID" \
@@ -206,7 +215,7 @@ login() {
         --data-urlencode "vlan=$VLAN" \
         --data-urlencode "pageid=-1" \
         --data-urlencode "url=$RETURN_URL" \
-        "$PORTAL/webauth.do;JSESSIONID-BOSS-0=$sid?$qs" 2>/dev/null)
+        "$url_session" 2>/dev/null)
 
     log "login attempt: user=$USERID ip=$ip http=${code:-none}"
     sleep 3
@@ -221,9 +230,48 @@ login() {
     return 1
 }
 
+# ---- 登录互斥（2026-12）--------------------------------------------------
+# 两个入口都会去登录门户：常驻的 `run` 循环每 60s 一次，`campus-guard` 在链路恢复
+# 时还会额外拉起一次 `once`。它们互不知情，短时间内对同一账号重复提交登录，
+# 门户会回 503 或直接风控（表现就是"登录成功但不放行"）。
+# 用一把目录锁把"同一时刻只允许一个登录者"钉死：拿不到锁就跳过本轮，不改退避。
+LOCK=${CAMPUS_DRCOM_LOCK:-/tmp/campus-drcom.lock}
+LOCK_STALE=180           # 锁超过这个秒数视为持有者已死（登录最长 path ≈ 40s）
+LOCKED=0
+
+lock_take() {
+    mkdir "$LOCK" 2>/dev/null && { date +%s > "$LOCK/ts" 2>/dev/null; LOCKED=1; return 0; }
+    # 残留锁：上一次登录被 OOM/重启打断，目录留在 /tmp 里。
+    # 不能用 stat 读目录 mtime —— 这台设备的 busybox 没有 stat，取不到会返回 0，
+    # 算出来的 age 恒为"从 1970 到现在"，于是每把锁都被判成过期、互斥形同虚设。
+    # 所以进锁时把时间戳写进 $LOCK/ts，过期判断只读这个文件。
+    _t=$(cat "$LOCK/ts" 2>/dev/null)
+    case "$_t" in ''|*[!0-9]*) _t=0 ;; esac
+    _age=$(( $(date +%s) - _t ))
+    if [ "$_t" -eq 0 ] || [ "$_age" -gt "$LOCK_STALE" ]; then
+        rm -rf "$LOCK" 2>/dev/null
+        mkdir "$LOCK" 2>/dev/null && {
+            date +%s > "$LOCK/ts" 2>/dev/null
+            LOCKED=1
+            log "took over stale login lock (age ${_age}s)"
+            return 0
+        }
+    fi
+    return 1
+}
+
+lock_drop() {
+    [ "$LOCKED" = 1 ] && { rm -rf "$LOCK" 2>/dev/null; LOCKED=0; }
+}
+
 load_creds
 
 if [ "$1" = "once" ]; then
+    if ! lock_take; then
+        log "once: another login is in progress, skip"
+        exit 0
+    fi
+    trap 'lock_drop' EXIT INT TERM
     p=$(probe)
     log "once: probe ${p:-timeout}"
     login && exit 0
@@ -270,6 +318,15 @@ while :; do
     fi
 
     [ "$force" = "1" ] && log "forced login (probe ${p:-timeout})"
+    # 拿不到锁说明 campus-guard 拉起的 `once` 正在登录：跳过本轮，
+    # 不计失败、不动退避（那不是"登录失败"，是"没轮到"）。
+    if ! lock_take; then
+        log "login skipped: another login is in progress (lock $LOCK)"
+        [ "$backoff" -lt "$INTERVAL" ] && backoff=$INTERVAL
+        force=0
+        sleep "$backoff"
+        continue
+    fi
     if login; then
         fails=0
         backoff=$INTERVAL
@@ -283,6 +340,7 @@ while :; do
         fi
         log "next retry in ${backoff}s (consecutive failures: $fails)"
     fi
+    lock_drop
     force=0
     sleep "$backoff"
 done

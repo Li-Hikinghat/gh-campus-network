@@ -32,6 +32,9 @@ SNAP_COOLDOWN=600
 PROBE_URL=http://connect.rom.miui.com/generate_204
 HEAL_FLAG=/etc/wb-blackbox.heal
 
+# 出口探测结果共享（只读方，见 wan-probe.sh）
+. /usr/libexec/wan-probe.sh 2>/dev/null
+
 # 大盘判定：容量 ≥ 100G（单位 KB），配额 = 该盘容量的 2%
 MIN_DISK_KB=$((100 * 1024 * 1024))
 QUOTA_PCT=2
@@ -63,6 +66,12 @@ defgw() {
     ip route show default 2>/dev/null | awk 'NR==1{print $3}'
 }
 probe() {
+    # 读方：campus-guard 每 20s 会把结果写进共享缓存，这里 25s 内直接复用，
+    # 免得三个守护脚本各探一次同一个 generate_204（见 wan-probe.sh）
+    command -v wan_probe_shared >/dev/null 2>&1 && {
+        wan_probe_shared "$PROBE_URL" 6 25
+        return
+    }
     curl -s -m 6 -o /dev/null -w '%{http_code}' "$PROBE_URL" 2>/dev/null
 }
 ct_count() { wc -l < /proc/net/nf_conntrack 2>/dev/null || echo 0; }

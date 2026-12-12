@@ -83,9 +83,10 @@ cp "$HERE/campus-drcom.init" /etc/init.d/campus-drcom
 cp "$HERE/campus-guard.init" /etc/init.d/campus-guard
 cp "$HERE/wb-blackbox.sh"    /usr/libexec/wb-blackbox.sh
 cp "$HERE/wb-blackbox.init"  /etc/init.d/wb-blackbox
+cp "$HERE/wan-probe.sh"      /usr/libexec/wan-probe.sh
 cp "$HERE/portal-block.dsh"  /etc/portal-block.dsh
 chmod 755 /usr/libexec/campus-drcom.sh /usr/libexec/campus-guard.sh \
-          /usr/libexec/wb-blackbox.sh \
+          /usr/libexec/wb-blackbox.sh /usr/libexec/wan-probe.sh \
           /etc/init.d/campus-drcom /etc/init.d/campus-guard \
           /etc/init.d/wb-blackbox /etc/portal-block.dsh
 

@@ -18,12 +18,21 @@ LAST_AUTH=0
 
 log() { logger -t campus-guard "$*"; }
 
+# 出口探测结果共享：本脚本是"写方"，每轮真探并写缓存；
+# diag-log / wb-blackbox 是"读方"，直接复用，不再重复请求同一 URL。
+. /usr/libexec/wan-probe.sh 2>/dev/null
+
 campus_gw() {
     ubus call network.interface.campus status 2>/dev/null \
         | sed -n 's/.*"nexthop": "\([0-9.]*\)".*/\1/p' | head -1
 }
 
 probe_default() {
+    # 必须每轮真探（看门狗判据不能吃缓存），顺手把结果写给其它脚本
+    command -v wan_probe_run >/dev/null 2>&1 && {
+        wan_probe_run "http://$CHECK_HOST$CHECK_PATH" 6
+        return
+    }
     curl -s -m 6 -o /dev/null -w '%{http_code}' "http://$CHECK_HOST$CHECK_PATH" 2>/dev/null
 }
 

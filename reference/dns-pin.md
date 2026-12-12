@@ -4,16 +4,43 @@
 > 目标不是"翻墙"，而是**在目标站点有多个边缘 IP、且封锁只发生在部分 IP 上时，让域名解析落到能通的那个 IP**。
 > 配套脚本：`scripts/dns-pin.sh`，示例配置：`scripts/dns-pin.conf.example`。
 
-## 1. 先判定封锁层级（不判定就动手，大概率白做）
+## 1. 先判定：污染、IP 黑洞、还是 SNI 封锁（不判定就动手，大概率白做）
 
-用**同一个 IP、只换 SNI**做控制变量。`curl --connect-to` 可以在保持 SNI/Host 不变的前提下改目的地：
+三者现象都是"打不开"，修法却相反——判错一次，做的是**负功**。顺序固定：先判污染，再判封锁层级，最后才决定要不要钉。
+
+### 1.1 第一步：判"污染"——明文 UDP 53 与加密 DoH 对比
+
+投毒只发生在明文 DNS 链路上。同一台机器、同一时刻，两条路径分别解析同一个域名：
 
 ```sh
-IP=203.0.113.10
+h=target.example.com
+# 明文（走校园网出口，可能被投毒）
+nslookup "$h" 127.0.0.1 | awk '/^Address/{printf "%s ",$3}'; echo
+# 加密（链路改不了应答内容）
+curl -s "https://doh.pub/dns-query?name=$h&type=A" -H 'accept: application/dns-json' \
+  | sed -n 's/.*"data":"\([0-9.]*\)".*/\1/p' | tr '\n' ' '; echo
+```
+
+| 现象 | 结论 | 下一步 |
+|---|---|---|
+| 两列一致 | 未被污染 | 跳到 §1.2，卡点在可达性或 SNI |
+| 两列不同，且明文应答落在**无关大站网段** | **投毒** | 用 DoH 的结果当候选，但**必须**过 §1.2 |
+| 明文无应答/超时 | 链路阻断或解析器故障 | 先修解析器，别急着钉 |
+
+判读经验：投毒应答常落在 Facebook（`69.171.x` / `31.13.x`）、Twitter（`104.244.4x.x`）这类与目标毫无关系的段上，且会**跨域名串位**——查 A 域名返回的却是 B 域名的真地址。看到"域名与 IP 归属明显不匹配"，基本就是投毒，不要当成上游解析器抽风重试。
+
+**投毒 ≠ 钉住能救。拿到真实 IP 只完成了一半**，另一半在 §1.2。
+
+### 1.2 第二步：判"封锁层级"——同 IP 只换 SNI
+
+用**同一个 IP、只换 SNI**做控制变量。`curl --resolve`（或 `--connect-to`）能在保持 SNI/Host 不变的前提下改目的地：
+
+```sh
+IP=<DoH 拿到的真实 IP>
 for sni in target.example.com cdn.example.net; do
-  curl -sS -o /dev/null --connect-timeout 5 --max-time 8 \
-    --connect-to "$sni:443:$IP:443" "https://$sni/" \
-    && echo "$sni OK" || echo "$sni 失败"
+  curl -sSI -o /dev/null -m 8 --connect-timeout 5 \
+    --resolve "$sni:443:$IP" "https://$sni/robots.txt" \
+    -w "$sni code=%{http_code} tls=%{time_appconnect}\n" || echo "$sni 失败 rc=$?"
 done
 ```
 
@@ -25,7 +52,27 @@ done
 | 同 IP、换 SNI 结果不同 | **域名级（SNI）封锁** | ❌ 无效，只能代理 |
 | 所有 IP、所有 SNI 都不通 | 整域封锁/路由不可达 | ❌ 无效 |
 
-实测经验：CDN 主站常是 IP 级（一批边缘节点里有的黑洞、有的正常），站点前端/API 常是 SNI 级（TCP 能连、TLS 被 RST）。同一个站点不同子域可能分属两类——先测再配。
+判据盯 `rc` 和 `%{time_appconnect}`，不要盯 `time_connect`（见 §4.4）：`rc=28` 且 `tls=0.000000` = 连上了但握手没走完，是典型 SNI 被吃；`rc=0` 即使 HTTP 状态是 403/404/500 也证明**整条 TLS + HTTP 往返是通的**。
+
+实测经验：CDN 主站常是 IP 级（一批边缘节点里有的黑洞、有的正常），站点前端/API 常是 SNI 级（TCP 能连、TLS 被 RST 或静默丢包）。同一个站点不同子域可能分属两类——先测再配。
+
+### 1.3 第三步：只有判成 IP 级才往下走
+
+判成 SNI 级就停手——钉住只是把客户端指向同一个会被拦的 SNI，除了增加维护成本没有任何收益。部署、自愈、回滚见 §3 起。
+
+**2026-12 实测案例（脱敏，SNI 级）**：某站点 CDN 后缀未被拦、主域与 API 域被拦。同一台机器、同一个边缘 IP、同一分钟：
+
+| SNI | 结果 |
+|---|---|
+| `k.<cdn 后缀>` | `rc=0`，HTTP 404，TLS 0.149 s |
+| `static.<cdn 后缀>` | `rc=0`，HTTP 500，TLS 0.267 s |
+| `<主域>` | `rc=28` 超时，TLS 从未建立 |
+| `api.<主域>` | `rc=28` 超时，TLS 从未建立 |
+
+同期 DNS 侧：主域、API 域、登录域三个都被投毒，CDN 域解析正常。**结论：IP 是真的、可达的，被拦的是 SNI。** 这种组合下把 DoH 的真实 IP 钉进 hosts 不会有任何改善——客户端 ClientHello 里的 SNI 仍然是主域，一样被吃。能通只能改变 SNI 与落点本身（本地反代 / 代理），不是 DNS 能解决的问题。
+
+反过来这也解释了"为什么本机装个带本地反代的加速器就能用、而路由器上改 DNS 没用"：前者动了 SNI 与落点，后者只动了 A 记录。
+
 
 ## 2. 原理与边界
 
@@ -78,8 +125,27 @@ cat /etc/dns-pin.state /etc/dns-pin.hosts
 
 ### 4.4 只测 TCP 会被透明代理骗过
 
-开了 UA3F（TPROXY 透明代理）时，本机所有 TCP 都由它终结再重发，`curl -w '%{time_connect}'` 量到的是**到路由器的距离（1–2 ms）**，不是到目标的 RTT。
+开了 UA3F（TPROXY 透明代理）时，本机所有 TCP 都由它终结再重发，`curl -w '%{time_connect}'` 量到的是**到路由器的距离**，不是到目标的 RTT。
 所以探针必须发**完整 HTTPS 请求**（`--resolve` + 真 URL），不能只看 connect 是否成功。
+
+这个失真不止影响精度，会让人**把"UA3F 上游失败"误判成"线路不通"**。UA3F 的挂载点不止 PREROUTING：
+
+```sh
+iptables -t mangle -S | grep UA3F
+# -A PREROUTING -p tcp -j UA3F
+# -A OUTPUT     -p tcp -j UA3F_OUTPUT     ← 路由器本机发出的连接也被本地终结
+```
+
+2026-12 实测：路由器上跑 `curl`，即使目标在境外，`%{time_connect}` 恒在 **0.5 ms** 量级。判读只看 `rc` 与 `%{time_appconnect}`：
+
+| 观测 | 含义 |
+|---|---|
+| `rc=0`（哪怕 HTTP 403/404/500） | 解析 + 连接 + TLS + HTTP 全程走通 |
+| `rc=28` 且 `tls=0.000000` | 连上了但握手没开始/被吃；**别据此说 IP 不可达** |
+| `rc=35` | 握手阶段被中断（多为 SNI 命中后 RST） |
+
+要真实 RTT 就从 LAN 内另一台机器测，或接受"UA3F 在路径上"这个前提，只做通/不通判断。
+
 
 ### 4.5 TTL=0 是好事，也是代价
 
@@ -275,6 +341,8 @@ kill -HUP "$(pidof dnsmasq)"
 | CDN 主站（多边缘、部分 IP 黑洞） | IP 级 | ✅ | 典型场景；不同解析器给出的边缘不同 |
 | 站点 API/前端（TLS 被 RST） | SNI 级 | ❌ | 只能代理 |
 | 静态资源 CDN | 通常正常 | — | 无需处理 |
-| 被 DNS 污染的域名 | 污染 + 可能 SNI | ⚠️ | 需先拿到真实 IP；仍可能被 RST |
+| 被 DNS 污染的域名 | 污染 + 可能 SNI | ⚠️ | 需先拿到真实 IP；仍可能被 SNI 吃掉（§1.3 实测案例） |
+| CDN 后缀放行、主域被拦 | SNI 级 | ❌ | 同一 IP 换 SNI 即见分晓，钉住是负功 |
 
 > 判断依据始终是 §1 的控制变量实验，不要凭"时通时不通"猜。
+> 结论有时效：名单更新、CDN 换边缘都会改判，做过就记日期。

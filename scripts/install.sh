@@ -84,9 +84,11 @@ cp "$HERE/campus-guard.init" /etc/init.d/campus-guard
 cp "$HERE/wb-blackbox.sh"    /usr/libexec/wb-blackbox.sh
 cp "$HERE/wb-blackbox.init"  /etc/init.d/wb-blackbox
 cp "$HERE/wan-probe.sh"      /usr/libexec/wan-probe.sh
+cp "$HERE/probe-watchdog.sh" /usr/libexec/probe-watchdog.sh
 cp "$HERE/portal-block.dsh"  /etc/portal-block.dsh
 chmod 755 /usr/libexec/campus-drcom.sh /usr/libexec/campus-guard.sh \
           /usr/libexec/wb-blackbox.sh /usr/libexec/wan-probe.sh \
+          /usr/libexec/probe-watchdog.sh \
           /etc/init.d/campus-drcom /etc/init.d/campus-guard \
           /etc/init.d/wb-blackbox /etc/portal-block.dsh
 
@@ -176,6 +178,17 @@ say "启动黑匣子（只读采样，不动网络）"
 sleep 2
 if pgrep -f wb-blackbox.sh >/dev/null; then echo "  wb-blackbox: running"; else echo "  wb-blackbox: NOT running"; fi
 echo "  看现场: sh /usr/libexec/wb-blackbox.sh report"
+
+say "装探针看门狗（cron 每 5 分钟）"
+# procd 只认"进程退出"，认不出"进程还在、循环卡死"——这一块靠心跳文件补。
+CRON_LINE='*/5 * * * * /usr/libexec/probe-watchdog.sh'
+( crontab -l 2>/dev/null | grep -v 'probe-watchdog\.sh'; echo "$CRON_LINE" ) | crontab -
+if crontab -l 2>/dev/null | grep -q 'probe-watchdog\.sh'; then
+    echo "  已写入 crontab"
+else
+    echo "  !! crontab 写入失败，看门狗不会自动跑"
+fi
+echo "  手工查一轮: sh /usr/libexec/probe-watchdog.sh -v"
 
 say "认证结果"
 logread | grep campus-drcom | tail -5

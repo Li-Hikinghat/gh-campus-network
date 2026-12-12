@@ -31,6 +31,7 @@ WARMUP=180
 SNAP_COOLDOWN=600
 PROBE_URL=http://connect.rom.miui.com/generate_204
 HEAL_FLAG=/etc/wb-blackbox.heal
+HB=/tmp/wb-blackbox.hb
 
 # 出口探测结果共享（只读方，见 wan-probe.sh）
 . /usr/libexec/wan-probe.sh 2>/dev/null
@@ -250,6 +251,8 @@ run_loop() {
 
     while :; do
         now=$(date +%s)
+        # 心跳：每轮无条件刷新，probe-watchdog.sh 靠它区分"活着"和"活着但卡死"
+        printf '%s\n' "$now" > "$HB" 2>/dev/null
         dev=$(l3dev); dev=${dev:-br-campus}
         gw=$(campus_gw)
         dd=$(defdev)

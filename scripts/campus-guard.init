@@ -7,6 +7,10 @@ USE_PROCD=1
 start_service() {
     procd_open_instance
     procd_set_param command /usr/libexec/campus-guard.sh
+    # retry 5 是故意留的刹车：一个 while : 循环如果真的崩，就会立刻反复崩，
+    # retry 0 会把它变成每秒一次的无限重启（烧 CPU + 刷日志）。
+    # 代价是"崩够 5 次后 procd 彻底放手"，这一段由 probe-watchdog.sh 兜底：
+    # cron 每 5 分钟看心跳，进程没了或卡死了就 restart（10 分钟节流）。
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
     procd_set_param stderr 1

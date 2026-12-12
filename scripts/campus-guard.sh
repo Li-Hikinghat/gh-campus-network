@@ -9,6 +9,8 @@ CHECK_HOST=connect.rom.miui.com
 CHECK_PATH=/generate_204
 CAMPUS_IF=eth0.2          # 每轮会被 netifd 的实际 l3_device 覆盖
 STATE=/tmp/campus-guard.state
+# 心跳：每轮无条件刷新，probe-watchdog.sh 靠它区分"活着"和"活着但卡死"
+HB=/tmp/campus-guard.hb
 INTERVAL=20
 FALLBACK_INTERVAL=30
 DEAD_LIMIT=3
@@ -82,6 +84,8 @@ dead=0
 log "started on $CAMPUS_IF (interval ${INTERVAL}s, fallback after ${DEAD_LIMIT} strikes)"
 
 while :; do
+    date +%s > "$HB" 2>/dev/null
+
     # 跟随 netifd 实际把校园网 L3 挂在哪（eth0.2 或桥接后的 br-campus）
     L3=$(ubus call network.interface.campus status 2>/dev/null \
         | sed -n 's/.*"l3_device": "\([^"]*\)".*/\1/p' | head -1)

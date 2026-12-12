@@ -254,6 +254,7 @@ uci commit campus-drcom
 | `dnsmasq reload` 不重读 `addn-hosts`                  | 只有 `kill -HUP $(pidof dnsmasq)` 有效，校验失败再 `restart` 兜底  |
 | UA3F 下 `%{time_connect}` 只有 1–2ms                  | 不能用它判断目标可达，探针必须带 `--resolve` 发完整 HTTPS          |
 | 探针用首页 / `manifest.json`                          | 限速线路上"慢"会被判成"死"→ 每轮重钉 + dnsmasq HUP；改 HEAD + 1 KB |
+| procd 的 `respawn` 只认"进程退出"                     | 进程还在、循环卡死时它一无所知 → 每轮写心跳 + `probe-watchdog.sh` 兜底 |
 
 ---
 

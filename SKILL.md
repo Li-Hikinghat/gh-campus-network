@@ -279,6 +279,31 @@ cp scripts/wan-probe.sh /usr/libexec/wan-probe.sh && chmod 755 /usr/libexec/wan-
 | `wb-dns-pin-v3.sh` | cron 1min / 实跑 2–3min，00:00–07:59 静默 | 各域名 `https://<host>/robots.txt`（HEAD）                     | DNS 钉住               |
 | `ntpd`             | 64s→1024s 退避                            | 腾讯/阿里/国家授时 NTP                                         | 时钟                   |
 
+**探针自己会不会挂？** 会。而且要分两种，两种的应对完全不同：
+
+| 故障形态 | 谁负责 | 恢复时间 | 不修的后果 |
+| --- | --- | --- | --- |
+| 进程**退出** | procd `respawn` | 秒级 | 崩溃后没人管 |
+| 崩溃**够多次**后 procd 放手 | `probe-watchdog.sh` | ≤5 分钟 | 服务永久躺着，网络"看着正常"直到下次断网 |
+| 进程还在但**循环卡死** | `probe-watchdog.sh` | ≤5 分钟 | 门户一踢人就没救，且日志里毫无异常 |
+
+`respawn 3600 5 5` 里的 `retry 5` 是**故意留的刹车**：一个 `while :` 循环真崩了会立刻反复崩，改成 `retry 0` 就变成每秒一次无限重启，烧 CPU 刷日志。所以 procd 负责止血，看门狗负责兜底：
+
+```sh
+cp scripts/probe-watchdog.sh /usr/libexec/probe-watchdog.sh
+chmod 755 /usr/libexec/probe-watchdog.sh
+( crontab -l 2>/dev/null | grep -v 'probe-watchdog\.sh'
+  echo '*/5 * * * * /usr/libexec/probe-watchdog.sh' ) | crontab -
+sh /usr/libexec/probe-watchdog.sh -v      # 手工查一轮
+```
+
+判据是**心跳**不是"进程在不在"——每个长驻探针每轮无条件刷新 `/tmp/<名字>.hb`（epoch 秒），`diag` 日志里 `pcage=` 就是共享缓存的年龄，用来从读方视角看写方还活着没：
+
+- `pcage` ≤25 → 复用了缓存，写方正常
+- `pcage` 明显更大 → 这行是自己探的，写方可能卡住了
+
+默认监视 `campus-guard`(max 180s)、`diag-log`(180s)、`wb-blackbox`(420s)；要改就写 `/etc/probe-watchdog.conf`，每行 `服务名 心跳文件 最大年龄秒`。三条保护：**没 `enable` 的服务不管**（那是人主动停的）、**同一服务 10 分钟内只重启一次**（防抖动放大成风暴）、**心跳文件还没出现先等 3 轮**（刚启动的正常现象，不然会和 procd 抢着重启）。
+
 **看门狗只解决"现在能不能上网"，不解决"昨晚为什么断"。** 装个黑匣子：
 
 ```sh

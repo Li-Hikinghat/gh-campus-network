@@ -44,3 +44,13 @@ wan_probe_shared() {
 	_c=$(wan_probe_get "$1" "${3:-25}") && { printf '%s\n' "$_c"; return 0; }
 	wan_probe_run "$1" "${2:-6}"
 }
+
+# 缓存年龄（秒）。读方用它判断"写方还在转吗"——
+# 探测码只说明链路好坏，缓存年龄才说明 campus-guard 这个进程是不是卡死了。
+# 无缓存 / 格式不对时返回 1。
+wan_probe_age() {
+	[ -f "$WAN_PROBE_CACHE" ] || return 1
+	IFS='|' read -r _ts _ < "$WAN_PROBE_CACHE" 2>/dev/null || return 1
+	case "$_ts" in ''|*[!0-9]*) return 1 ;; esac
+	printf '%s\n' $(( $(date +%s) - _ts ))
+}

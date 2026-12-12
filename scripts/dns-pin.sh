@@ -5,38 +5,54 @@
 #       用本脚本把 DNS 的 A 记录改写到可用的边缘 IP。
 #       域名级（SNI）封锁无效——判定方法见 reference/dns-pin.md。
 #
-# 部署：
-#   cp dns-pin.sh /usr/libexec/dns-pin.sh && chmod 755 /usr/libexec/dns-pin.sh
-#   cp dns-pin.conf.example /etc/dns-pin.conf   # 按需改候选
-#   touch /etc/dns-pin.hosts
-#   uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/dns-pin.hosts'
-#   uci commit dhcp
-#   /etc/init.d/dnsmasq reload      # 生成新配置（文件内容的后续变更由本脚本 HUP 处理）
-#   echo '* * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root   # 脚本自己按 2–6 分钟抖动节流
-#   /etc/init.d/cron restart
+# 部署：见 SKILL.md 第 11 步。现场路径与默认值不同时，写 /etc/dns-pin.env 覆盖
+#       （DNS_PIN_CONF / DNS_PIN_STATE / DNS_PIN_HOSTS / DNS_PIN_POOL），
+#       不要直接改脚本里的默认值，否则下次同步会把改动冲掉。
 #
 # 手动跑一次看结果：DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh
 #
 # 面板联动：每跑完一轮写 /tmp/dns-pin.status（每行一个 JSON 对象，
 #           monitor-daemon 原样拼成 "pin":[...]）。没有这个文件时面板不显示该卡。
-#           字段：h=域名 st=pinned|unpinned ip=钉住的地址 ts=写入时刻
+#           字段：h=域名 st=pinned|failing|unpinned ip=当前地址 n=连续失败轮数 ts=时刻
 #
-# 只报状态，不报"几个候选可达"：那个分母要么逼着每轮把候选全探一遍（多花 3–4 次
-# 请求换一个没人据此决策的数字），要么因短路探测恒等于 1/1（看着像"只剩一个 IP
-# 可达"，实际是假信息）。要明细就手工探一轮，见 reference/dns-pin.md §4.10。
+# 三个状态：
+#   pinned   当前钉住的地址探测通过
+#   failing  全部候选都不通，但还没到「连续 FAIL_ROUNDS 轮」的阈值，仍钉着旧地址
+#   unpinned 已解除钉住，回落上游解析，并退避 BACKOFF 秒
+#
+# IP 池（奖惩机制）：/etc/dns-pin.pool 每行 `域名 ip ip ...`，首次见到域名时用
+#   conf 候选播种，之后由脚本自己长/缩：
+#     当前地址不通的轮次 → 从 DoH 发现的新地址里取 POOL_GROW 个进池，上限 POOL_MAX
+#     当前地址通的稳定轮次 → 删池尾（跳过当前地址）1 个，下限 POOL_MIN
+#     池满时不再增长，改为轮换（新地址替换池尾非当前项）——否则 8 个全死会卡住
+#
+# 只报状态，不报"几个候选可达"：那个分母要么逼着每轮把池子全探一遍，要么因短路
+# 探测恒等于 1/1（看着像"只剩一个 IP 可达"，实际是假信息）。见 reference/dns-pin.md §4.10。
 #
 # 影响面：只改列出的域名的 A 记录；不碰路由、防火墙、NAT。
 
-CONF="/etc/dns-pin.conf"
-HOSTS="/etc/dns-pin.hosts"
-STATE="/etc/dns-pin.state"
-STATUS="/tmp/dns-pin.status"
-LOG="/tmp/dns-pin.log"
-LOCK="/tmp/dns-pin.lock"
-SKIPDIR="/tmp/dns-pin-skip"
+[ -r /etc/dns-pin.env ] && . /etc/dns-pin.env
+
+CONF="${DNS_PIN_CONF:-/etc/dns-pin.conf}"
+HOSTS="${DNS_PIN_HOSTS:-/etc/dns-pin.hosts}"
+STATE="${DNS_PIN_STATE:-/etc/dns-pin.state}"
+POOL="${DNS_PIN_POOL:-/etc/dns-pin.pool}"
+STATUS="${DNS_PIN_STATUS:-/tmp/dns-pin.status}"
+LOG="${DNS_PIN_LOG:-/tmp/dns-pin.log}"
+LOCK="${DNS_PIN_LOCK:-/tmp/dns-pin.lock}"
+SCHED="${DNS_PIN_SCHED:-/tmp/dns-pin-sched}"
+SKIPDIR="${DNS_PIN_SKIPDIR:-/tmp/dns-pin-skip}"
+FAILDIR="${DNS_PIN_FAILDIR:-/tmp/dns-pin-fail}"
 DRY="${DNS_PIN_DRY:-0}"
 # 单次探测上限（秒）。线路上有限速时放宽到 12–20，避免把"慢"判成"死"。
 PROBE_TIMEOUT="${DNS_PIN_PROBE_TIMEOUT:-8}"
+# 奖惩机制的边界：池 2–8 个地址，失败轮 +2，稳定轮 -1
+POOL_MAX="${DNS_PIN_POOL_MAX:-8}"
+POOL_MIN="${DNS_PIN_POOL_MIN:-2}"
+POOL_GROW="${DNS_PIN_POOL_GROW:-2}"
+# 连续几轮全部不通才回落上游；退避多久再试
+FAIL_ROUNDS="${DNS_PIN_FAIL_ROUNDS:-3}"
+BACKOFF="${DNS_PIN_BACKOFF:-600}"
 
 log() {
 	echo "$(date '+%F %T') $*" >> "$LOG"
@@ -59,24 +75,23 @@ probe() {
 		--range 0-1023 --resolve "$1:443:$3" "$2" >/dev/null 2>&1
 }
 
-status_add() {
-	# 面板状态行：只有状态（pinned/unpinned）+ 当前地址，不报候选计数
-	# 域名只允许 [A-Za-z0-9._-]（见主循环的校验），写进 JSON 不用转义
-	if [ "$DRY" = 1 ]; then
-		echo "[DRY] status $1 $2 ${3:-}"
-		return
-	fi
-	# ip 是本轮钉住/待钉的地址，面板上直接显示，省得再去翻 hosts
-	printf '{"h":"%s","st":"%s","ip":"%s","ts":%s}\n' \
-		"$1" "$2" "${3:-}" "$(date +%s)" >> "$STATUS.tmp"
-}
-
 discover() {
 	# 可选：从 DoH 补充候选（不同解析器视角可能给出不同边缘节点）
 	curl -sS --max-time 6 -H 'accept: application/dns-json' \
 		"https://doh.pub/dns-query?name=$1&type=A" 2>/dev/null \
 		| grep -oE '"data":"[0-9]{1,3}(\.[0-9]{1,3}){3}"' \
 		| sed 's/.*"data":"//; s/"$//'
+}
+
+status_add() {
+	# $1 host $2 st $3 当前地址 $4 连续失败轮数
+	# 域名只允许 [A-Za-z0-9._-]（见主循环的校验），写进 JSON 不用转义
+	if [ "$DRY" = 1 ]; then
+		echo "[DRY] status $1 $2 ${3:-} ${4:-0}"
+		return
+	fi
+	printf '{"h":"%s","st":"%s","ip":"%s","n":%s,"ts":%s}\n' \
+		"$1" "$2" "${3:-}" "${4:-0}" "$(date +%s)" >> "$STATUS.tmp"
 }
 
 state_get() {
@@ -96,6 +111,124 @@ state_set() {
 
 state_del() {
 	awk -v h="$1" '$1 != h' "$STATE" > "$STATE.tmp" 2>/dev/null && mv "$STATE.tmp" "$STATE"
+}
+
+# ---- IP 池：每行 `域名 ip ip ...`，顺序即优先级 ----
+
+pool_get() {
+	awk -v h="$1" '$1 == h { $1 = ""; sub(/^ +/, ""); print; exit }' "$POOL" 2>/dev/null
+}
+
+pool_set() {
+	# $1 host $2 "ip ip ..."（空串 = 删掉该行）
+	if [ -z "$2" ]; then
+		awk -v h="$1" '$1 != h' "$POOL" 2>/dev/null > "$POOL.tmp" && mv "$POOL.tmp" "$POOL"
+		return
+	fi
+	{
+		awk -v h="$1" -v l="$2" '
+			BEGIN { done = 0 }
+			$1 == h { print h, l; done = 1; next }
+			NF { print }
+			END { if (!done) print h, l }
+		' "$POOL" 2>/dev/null
+	} > "$POOL.tmp" && mv "$POOL.tmp" "$POOL"
+}
+
+pool_count() {
+	n=0
+	for i in $1; do n=$((n + 1)); done
+	echo "$n"
+}
+
+pool_drop_last() {
+	# $1 list $2 cur → 去掉"最后一个不是 cur 的项"，保留顺序
+	awk -v l="$1" -v c="$2" '
+		BEGIN {
+			k = split(l, a, " ")
+			drop = 0
+			for (i = k; i >= 1; i--) if (a[i] != c) { drop = i; break }
+			out = ""
+			for (i = 1; i <= k; i++) {
+				if (i == drop) continue
+				out = (out == "" ? a[i] : out " " a[i])
+			}
+			print out
+		}'
+}
+
+pool_add() {
+	# $1 host $2 ip：去重追加
+	list="$(pool_get "$1")"
+	case " $list " in *" $2 "*) return 0 ;; esac
+	if [ -z "$list" ]; then
+		pool_set "$1" "$2"
+	else
+		pool_set "$1" "$list $2"
+	fi
+}
+
+pool_shrink() {
+	# 稳定轮：删池尾 1 个（跳过当前钉住的地址），下限 POOL_MIN
+	list="$(pool_get "$1")"
+	[ -z "$list" ] && return 0
+	[ "$(pool_count "$list")" -le "$POOL_MIN" ] && return 0
+	cur="$(state_get "$1")"
+	new="$(pool_drop_last "$list" "$cur")"
+	[ -n "$new" ] || return 0
+	pool_set "$1" "$new"
+	log "pool shrink $1 -> $new"
+}
+
+pool_expand() {
+	# 不通轮：补最多 POOL_GROW 个新地址，上限 POOL_MAX；满了就从池尾淘汰等量的旧地址。
+	# 淘汰和追加必须一次算完：分两步做的话，第二个新地址会把刚加进去的第一个挤掉。
+	# $1 host $2（可选）本轮已经拿到的 DoH 结果，避免重复请求
+	list="$(pool_get "$1")"
+	cur="$(state_get "$1")"
+	ips="$2"
+	[ -z "$ips" ] && ips="$(discover "$1")"
+	[ -z "$ips" ] && return 0
+
+	add=""
+	n=0
+	for ip in $ips; do
+		[ "$n" -ge "$POOL_GROW" ] && break
+		[ "$ip" = "$cur" ] && continue
+		case " $list " in *" $ip "*) continue ;; esac
+		case " $add " in *" $ip "*) continue ;; esac
+		add="${add:+$add }$ip"
+		n=$((n + 1))
+	done
+	[ -z "$add" ] && return 0
+
+	pool_set "$1" "$(awk -v l="$list" -v a="$add" -v c="$cur" -v max="$POOL_MAX" '
+		BEGIN {
+			k = split(l, L, " "); m = split(a, A, " ")
+			excess = k + m - max
+			if (excess < 0) excess = 0
+			# 从池尾往前淘汰，跳过当前钉住的地址
+			for (i = k; i >= 1 && excess > 0; i--)
+				if (L[i] != c) { drop[i] = 1; excess-- }
+			out = ""
+			for (i = 1; i <= k; i++) {
+				if (drop[i]) continue
+				out = (out == "" ? L[i] : out " " L[i])
+			}
+			for (i = 1; i <= m; i++) out = (out == "" ? A[i] : out " " A[i])
+			print out
+		}')"
+	log "pool expand $1 -> $(pool_get "$1") (+$n)"
+}
+
+# ---- 连续失败计数（tmpfs，重启归零，正好等于"重新开始数"）----
+
+fail_get() {
+	cat "$FAILDIR/$1" 2>/dev/null || echo 0
+}
+
+fail_set() {
+	echo "$2" > "$FAILDIR/$1" 2>/dev/null
 }
 
 reload_dns() {
@@ -153,7 +286,6 @@ esac
 
 # 抖动：跑完一轮后 2–6 分钟内不再运行。
 # cron 每分钟唤醒，靠这里判断是否到点，避免固定节拍被识别。
-SCHED=/tmp/dns-pin-sched
 mkdir -p "$SCHED" 2>/dev/null
 now="$(date +%s)"
 if [ -f "$SCHED/next" ] && [ "$now" -lt "$(cat "$SCHED/next" 2>/dev/null || echo 0)" ]; then
@@ -165,9 +297,10 @@ echo $((now + mins * 60)) > "$SCHED/next"
 
 [ -f "$CONF" ] || { log "missing $CONF"; exit 1; }
 [ -f "$STATE" ] || : > "$STATE"
-rm -f "$STATE.tmp" "$HOSTS.tmp" "$STATUS.tmp"
+[ -f "$POOL" ] || : > "$POOL"
+rm -f "$STATE.tmp" "$HOSTS.tmp" "$POOL.tmp" "$STATUS.tmp"
 : > "$STATUS.tmp"
-mkdir -p "$SKIPDIR" 2>/dev/null
+mkdir -p "$SKIPDIR" "$FAILDIR" 2>/dev/null
 
 dirty=0
 
@@ -178,51 +311,64 @@ while IFS='|' read -r host url cands; do
 		*[!A-Za-z0-9._-]*) log "skip invalid host: $host"; continue ;;
 	esac
 
-	# 缺探测 URL 或没有候选的行走不通，硬跑只会让面板显示一条永远"直连"的记录，直接跳过并记日志
+	# 缺探测 URL 或没有候选的行走不通，硬跑只会让面板显示一条永远"直连"的记录
 	if [ -z "$url" ] || [ -z "$cands" ]; then
 		log "skip bad conf line for $host (need probe url and candidates)"
 		continue
 	fi
 
-	# 全部候选都失败的域名退避 10 分钟，避免持续探测被封的目标。
-	# 退避期不探测，面板就保持「直连」——这正是退避的语义
+	# 首次见到该域名：用 conf 候选播种工作池（超过 POOL_MAX 只取前几个）
+	# 播种这一轮不算"稳定轮"，不缩池——否则种子刚灌进去就被削掉一个
+	seeded=0
+	pool="$(pool_get "$host")"
+	if [ -z "$pool" ]; then
+		pool="$(printf '%s\n' $cands | head -n "$POOL_MAX" | tr '\n' ' ')"
+		pool="${pool% }"
+		[ "$DRY" = 1 ] || pool_set "$host" "$pool"
+		log "pool seeded $host: $pool"
+		seeded=1
+	fi
+
+	# 退避期不探测：面板保持「直连」，这是退避的语义，不是此刻刚探过
 	skipfile="$SKIPDIR/$host"
 	if [ -f "$skipfile" ] && [ "$(date +%s)" -lt "$(cat "$skipfile" 2>/dev/null || echo 0)" ]; then
-		status_add "$host" unpinned ""
+		status_add "$host" unpinned "" 0
 		continue
 	fi
 
 	cur="$(state_get "$host")"
 
-	# 当前 IP 可用：保持不动，避免抖动。首探失败再确认一次才认账
+	# ① 当前地址通 → 稳定轮：计数清零，池缩 1
 	if [ -n "$cur" ] && { probe "$host" "$url" "$cur" || probe "$host" "$url" "$cur"; }; then
 		rm -f "$skipfile"
-		status_add "$host" pinned "$cur"
+		fail_set "$host" 0
+		status_add "$host" pinned "$cur" 0
+		[ "$DRY" = 1 ] || [ "$seeded" = 1 ] || pool_shrink "$host"
 		continue
 	fi
 
+	# ② 当前地址不通 → 在池里按序找替代（短路 + 二次确认）
 	[ -n "$cur" ] && log "$host: current $cur unreachable, discovering"
-
-	# 短路探测：按配置顺序找第一个能通的，找到就停。
-	# 以前为了在面板上显示 x/y 会把每个候选都探一遍，多花 3–4 次请求；
-	# 现在只探到能用的为止。选定的那个再确认一次，两次都通才换，避免单次抖动。
 	found=""
-	for ip in $cands; do
+	for ip in $pool; do
 		[ "$ip" = "$cur" ] && continue
 		probe "$host" "$url" "$ip" || continue
 		probe "$host" "$url" "$ip" && { found="$ip"; break; }
 	done
 
-	# 候选全废时才问 DoH：它给的是另一批边缘节点，日常不该为它多发请求
+	# 池全废才问 DoH：它给的是另一批边缘节点，顺带喂给奖惩机制
+	doh=""
 	if [ -z "$found" ]; then
-		for ip in $(discover "$host"); do
+		doh="$(discover "$host")"
+		for ip in $doh; do
+			case " $pool " in *" $ip "*) continue ;; esac
 			[ "$ip" = "$cur" ] && continue
-			case " $cands " in *" $ip "*) continue ;; esac
 			probe "$host" "$url" "$ip" || continue
 			probe "$host" "$url" "$ip" && { found="$ip"; break; }
 		done
 	fi
 
+	# ②-a 抖动轮：换地址 + 池扩 2
 	if [ -n "$found" ]; then
 		rm -f "$skipfile"
 		if [ "$DRY" = 1 ]; then
@@ -232,41 +378,64 @@ while IFS='|' read -r host url cands; do
 			dirty=1
 			log "pinned $host -> $found"
 		fi
-		status_add "$host" pinned "$found"
-	else
-		echo "[FAIL] $host: no candidate reachable"
+		fail_set "$host" 0
+		status_add "$host" pinned "$found" 0
+		[ "$DRY" = 1 ] || pool_expand "$host" "$doh"
+		continue
+	fi
+
+	# ②-b 全不通：连续 FAIL_ROUNDS 轮才回落上游，前几轮仍钉着旧地址
+	n=$(( $(fail_get "$host") + 1 ))
+	if [ "$n" -ge "$FAIL_ROUNDS" ]; then
+		echo "[FAIL] $host: no candidate reachable ($n rounds)"
 		if [ "$DRY" = 1 ]; then
 			echo "[DRY] unpin $host (all candidates failed)"
 		else
 			# 继续指着一个死 IP 比回落到上游更糟：解除该域名的钉住
 			state_del "$host"
 			dirty=1
-			log "ALL-FAIL $host: unpinned, fallback to upstream; back off 10m"
+			log "ALL-FAIL $host after $n rounds: unpinned, fallback to upstream; back off ${BACKOFF}s"
 		fi
-		echo $(( $(date +%s) + 600 )) > "$skipfile"
-		status_add "$host" unpinned ""
+		echo $(( $(date +%s) + BACKOFF )) > "$skipfile"
+		fail_set "$host" 0
+		status_add "$host" unpinned "" 0
+	else
+		# 还没到阈值：保持钉住不动，面板显示「异常」而不是「正常」
+		echo "[FAIL] $host: no candidate reachable ($n/$FAIL_ROUNDS)"
+		[ "$DRY" = 1 ] || fail_set "$host" "$n"
+		log "$host: all candidates failed ($n/$FAIL_ROUNDS), keep pinned $cur"
+		status_add "$host" failing "$cur" "$n"
 	fi
+	[ "$DRY" = 1 ] || pool_expand "$host" "$doh"
 done < "$CONF"
 
 # 只有完整跑完一轮才替换：脚本被中断（信号、OOM）时面板继续显示上一轮，而不是半截数据
 [ "$DRY" = 1 ] || mv "$STATUS.tmp" "$STATUS"
 
-# 清理配置里已删除的域名，避免残留钉住
-if [ -s "$STATE" ]; then
+# 清理 conf 里已删除的域名：state（避免残留钉住）、pool、失败计数
+if [ "$DRY" != 1 ] && [ -s "$STATE" ]; then
 	cp "$STATE" "$STATE.scan"
 	while read -r h ip; do
 		[ -z "$h" ] && continue
 		if ! grep -q "^$h|" "$CONF" 2>/dev/null; then
-			if [ "$DRY" = 1 ]; then
-				echo "[DRY] unpin $h"
-			else
-				state_del "$h"
-				dirty=1
-				log "unpinned $h (removed from conf)"
-			fi
+			state_del "$h"
+			dirty=1
+			log "unpinned $h (removed from conf)"
 		fi
 	done < "$STATE.scan"
 	rm -f "$STATE.scan"
+fi
+if [ "$DRY" != 1 ] && [ -s "$POOL" ]; then
+	cp "$POOL" "$POOL.scan"
+	while read -r h rest; do
+		[ -z "$h" ] && continue
+		if ! grep -q "^$h|" "$CONF" 2>/dev/null; then
+			pool_set "$h" ""
+			rm -f "$FAILDIR/$h" "$SKIPDIR/$h"
+			log "pool dropped $h (removed from conf)"
+		fi
+	done < "$POOL.scan"
+	rm -f "$POOL.scan"
 fi
 
 # hosts 与 state 不一致时重建（防止手工改文件造成漂移）

@@ -20,6 +20,10 @@ AUTH_DIR_DEFAULT=/overlay/wb-blackbox/auth
 AUTH_DIR_FALLBACK=/tmp/wb-blackbox-auth
 AUTH_KEEP=5
 
+# 出口探测结果共享（本脚本是"读方"：周期检查复用 campus-guard 的结果，
+# 只有登录后的确认和 once 模式才自己真探，见下面的 probe / probe_shared）
+. /usr/libexec/wan-probe.sh 2>/dev/null
+
 get() { uci -q get "$NAME.main.$1"; }
 
 load_creds() {
@@ -34,7 +38,13 @@ load_creds() {
     VLAN=$(get vlan);              VLAN=${VLAN:-}
     USERID=$(get user)
     PASSWORD=$(get password)
-    CHECK=$(get check_url);        CHECK=${CHECK:-http://connect.rom.miui.com/generate_204}
+    # 探测地址统一由 /etc/config/wan-probe 提供（主 + 备），见 wan-probe.sh。
+    # 旧选项 campus-drcom.main.check_url 已废弃：两个来源并存时，一旦值不一致，
+    # 缓存键就对不上，四个脚本的共享会静默失效 —— 所以只留一个来源。
+    if command -v wan_probe_urls >/dev/null 2>&1; then
+        CHECK_URLS=$(wan_probe_urls)
+    fi
+    [ -n "${CHECK_URLS:-}" ] || CHECK_URLS=http://connect.rom.miui.com/generate_204
     INTERVAL=$(get interval);      INTERVAL=${INTERVAL:-60}
     RETURN_URL=$(get return_url);  RETURN_URL=${RETURN_URL:-http://connect.rom.miui.com/}
     ENABLED=$(get enabled);        ENABLED=${ENABLED:-1}
@@ -86,7 +96,24 @@ iface_gw() {
 }
 
 probe() {
-    curl -s -m 8 -o /dev/null -w '%{http_code}' "$CHECK" 2>/dev/null
+    # 强制真探（主备顺序，见 wan-probe.sh）。登录后确认结果（login 里那句）必须用它：
+    # 那一刻要回答的是"我刚提交的登录生效了吗"，吃缓存会把 20s 前的 302 当答案。
+    if command -v wan_probe_run_fallback >/dev/null 2>&1; then
+        wan_probe_run_fallback "$CHECK_URLS" 8
+        return
+    fi
+    curl -s -m 8 -o /dev/null -w '%{http_code}' "${CHECK_URLS%% *}" 2>/dev/null
+}
+
+probe_shared() {
+    # 周期检查用。和 campus-guard 探的是同一个 URL、同一条默认路由，
+    # 20s 内的结果就是同一件事，没必要再发一次请求。
+    # 缓存过期（campus-guard 挂了，或它进了 FALLBACK 态不再写）时自动回落真探。
+    if command -v wan_probe_shared >/dev/null 2>&1; then
+        wan_probe_shared "$CHECK_URLS" 8 25
+        return
+    fi
+    probe
 }
 
 # 留档目录：优先 flash（跨重启、跨登录都在），写不进去就退回 tmpfs
@@ -227,7 +254,7 @@ while :; do
         continue
     fi
 
-    p=$(probe)
+    p=$(probe_shared)
     if [ "$p" = "204" ] && [ "$force" = "0" ]; then
         fails=0
         backoff=$INTERVAL

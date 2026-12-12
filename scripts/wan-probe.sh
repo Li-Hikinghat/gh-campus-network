@@ -1,16 +1,33 @@
 #!/bin/sh
-# wan-probe.sh — 出口探测结果共享，避免多个守护脚本重复探测同一目标
+# wan-probe.sh — 出口探测：地址来源 + 主备顺序探测 + 结果共享
 #
-# 背景：campus-guard(20s)、diag-log(30s)、wb-blackbox(60s) 各自探同一个
-#       http://connect.rom.miui.com/generate_204，合计 360 次/小时，
-#       而结果本来就该是同一个。这里把"探"和"用"拆开：
-#         写方（探针进程，通常是 campus-guard）用 wan_probe_run，每次都真探并写缓存；
-#         读方用 wan_probe_shared，缓存够新就直接复用，过期才自己探。
+# 三件事，分开说：
+#
+# 1) 地址从哪来（wan_probe_urls）
+#    主地址 + 备地址，存在 /etc/config/wan-probe（UCI）：
+#      uci get wan-probe.main.check_url           主
+#      uci get wan-probe.main.check_url_fallback  备（可空）
+#    读不到就回落下面的硬编码默认值 —— 这一步不能省：
+#    如果因为配置文件缺失导致地址为空，四个脚本会全部探不了，
+#    看门狗会把"探针坏了"当成"网断了"，直接把校园路由摘掉。
+#
+# 2) 怎么探（wan_probe_run / wan_probe_run_fallback）
+#    顺序试：主地址先探，**有结论就停**，主地址没结论才探备地址。
+#      204        -> 通
+#      302 / 200  -> 被门户劫持（有结论，不必再探备选：门户劫持所有 HTTP）
+#      其它(000/404/503/…) -> 这个端点本身有问题，试下一个
+#    任意一个给出结论就算有结论，两个都没结论才算不通。
+#
+# 3) 怎么共享（wan_probe_shared / wan_probe_get）
+#    写方（campus-guard）用 wan_probe_run*，每轮真探并写缓存；
+#    读方（diag-log / wb-blackbox / campus-drcom）用 wan_probe_shared，
+#    缓存够新直接复用，过期才自己探。缓存按**主地址**记键。
 #
 # 用法：
 #   . /usr/libexec/wan-probe.sh
-#   code=$(wan_probe_run    "http://host/path" 6)        # 强制探测 + 写缓存
-#   code=$(wan_probe_shared "http://host/path" 6 25)     # TTL 内复用，否则自己探
+#   urls=$(wan_probe_urls)                  # "主 备"
+#   code=$(wan_probe_run_fallback "$urls" 6)   # 强制探测 + 写缓存
+#   code=$(wan_probe_shared "$urls" 6 25)      # TTL 内复用，否则自己探
 #
 # 缓存：/tmp/wan-probe.cache   一行  ts|url|code
 #   - 按 URL 比对：不同 URL 不共享，避免把 A 的结果当成 B 的
@@ -18,6 +35,22 @@
 #   - 落 /tmp（tmpfs），不磨损闪存
 
 WAN_PROBE_CACHE="${WAN_PROBE_CACHE:-/tmp/wan-probe.cache}"
+
+# 兜底默认值。改地址请改 UCI，不要改这里（这里是"UCI 也读不到"时的最后一道）
+WAN_PROBE_DEFAULT="http://connect.rom.miui.com/generate_204"
+WAN_PROBE_DEFAULT_FALLBACK="http://connectivitycheck.platform.hicloud.com/generate_204"
+
+# 打印探测地址列表："主 备"，备为空时只有主
+wan_probe_urls() {
+	_p=$(uci -q get wan-probe.main.check_url 2>/dev/null)
+	_f=$(uci -q get wan-probe.main.check_url_fallback 2>/dev/null)
+	[ -n "$_p" ] || _p=$WAN_PROBE_DEFAULT
+	if [ -n "$_f" ]; then
+		printf '%s %s\n' "$_p" "$_f"
+	else
+		printf '%s\n' "$_p"
+	fi
+}
 
 # 只读缓存：命中打印 code 并返回 0；未命中 / URL 不符 / 过期返回 1
 wan_probe_get() {
@@ -30,19 +63,42 @@ wan_probe_get() {
 	printf '%s\n' "$_code"
 }
 
-# 强制探测并写缓存；始终打印 code（拿不到响应时为 000）
-wan_probe_run() {
-	_code=$(curl -s -m "${2:-6}" -o /dev/null -w '%{http_code}' "$1" 2>/dev/null)
-	_code=${_code:-000}
-	printf '%s|%s|%s\n' "$(date +%s)" "$1" "$_code" > "$WAN_PROBE_CACHE.$$" 2>/dev/null \
+# 主备顺序探测并写缓存；始终打印最终 code（全都拿不到响应时为 000）
+# $1 = 地址列表（空格分隔，"主 备"），$2 = 单次超时
+wan_probe_run_fallback() {
+	_urls=$1
+	_timeout=${2:-6}
+	_first=""
+	_last="000"
+
+	for _u in $_urls; do
+		[ -n "$_first" ] || _first=$_u
+		_c=$(curl -s -m "$_timeout" -o /dev/null -w '%{http_code}' "$_u" 2>/dev/null)
+		_c=${_c:-000}
+		case "$_c" in
+			204)    _last=204; break ;;
+			302|200) _last=$_c; break ;;
+		esac
+		# 没结论：记住这个码，继续试下一个
+		_last=$_c
+	done
+
+	[ -n "$_first" ] || return 1
+	printf '%s|%s|%s\n' "$(date +%s)" "$_first" "$_last" > "$WAN_PROBE_CACHE.$$" 2>/dev/null \
 		&& mv "$WAN_PROBE_CACHE.$$" "$WAN_PROBE_CACHE"
-	printf '%s\n' "$_code"
+	printf '%s\n' "$_last"
 }
 
-# 缓存够新就复用，否则自己探（第三个参数是 TTL 秒）
+# 单地址版本（兼容旧调用）
+wan_probe_run() {
+	wan_probe_run_fallback "$1" "${2:-6}"
+}
+
+# 缓存够新就复用，否则自己探（$2 超时，$3 TTL 秒）
 wan_probe_shared() {
-	_c=$(wan_probe_get "$1" "${3:-25}") && { printf '%s\n' "$_c"; return 0; }
-	wan_probe_run "$1" "${2:-6}"
+	_key=${1%% *}          # 缓存键 = 主地址（列表的第一个）
+	_c=$(wan_probe_get "$_key" "${3:-25}") && { printf '%s\n' "$_c"; return 0; }
+	wan_probe_run_fallback "$1" "${2:-6}"
 }
 
 # 缓存年龄（秒）。读方用它判断"写方还在转吗"——

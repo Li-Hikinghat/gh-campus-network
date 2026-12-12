@@ -54,7 +54,7 @@
 | 学校用什么认证            | **城市热点 Dr.COM（BOSS 版）**，门户 `http://1.1.1.1:8888/`，路径 `/webauth.do`       |
 | 能用深澜/ePortal 的工具吗 | **不能**。`/eportal/portal/login` 返回 404，`campus-auth-guardian` 这类插件在这没用   |
 | 运营商                    | **移动已实测通过**（账号就是手机号）；**电信未验证**，见 §6                           |
-| 认证怎么算成功            | 探测 `http://connect.rom.miui.com/generate_204`：**302 = 被门户劫持，204 = 真的通了** |
+| 认证怎么算成功            | 探测 `http://connect.rom.miui.com/generate_204`：**302 = 被门户劫持，204 = 真的通了**（地址可在 `/etc/config/wan-probe` 改，带备选） |
 | 核心组件                  | `campus-drcom`（认证保活）+ `campus-guard`（断线回退）+ `ua3f`（改 UA/TTL）           |
 | 最大的坑                  | 把校园口设成唯一默认出口、又没有回退机制 → 门户一挂就全网断（见 4.1）                 |
 | 第二大的坑                | UA3F 的 `l3_rewrite_tcpts` 依赖 NFQUEUE，而这固件内核没编 → 无限崩溃循环              |
@@ -255,6 +255,7 @@ uci commit campus-drcom
 | UA3F 下 `%{time_connect}` 只有 1–2ms                  | 不能用它判断目标可达，探针必须带 `--resolve` 发完整 HTTPS          |
 | 探针用首页 / `manifest.json`                          | 限速线路上"慢"会被判成"死"→ 每轮重钉 + dnsmasq HUP；改 HEAD + 1 KB |
 | procd 的 `respawn` 只认"进程退出"                     | 进程还在、循环卡死时它一无所知 → 每轮写心跳 + `probe-watchdog.sh` 兜底 |
+| 探测端点自己是单点                                    | `generate_204` 一旦返 404/503，"探针坏了"会被判成"断网"→ 摘路由 / 误回滚拓扑；改主备顺序探测 + UCI 配置 |
 
 ---
 

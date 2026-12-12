@@ -107,6 +107,26 @@ uci -q set campus-drcom.main.password="$PASSWD"
 uci -q commit campus-drcom
 echo "  user=$USERID  acip=$ACIP  acname=$ACNAME  vlan=$VLAN"
 
+say "写探测地址（/etc/config/wan-probe，主 + 备）"
+# 探测地址只在这一处：campus-guard / campus-drcom / wb-blackbox / netguard 都读它。
+# 以前是四个脚本各自硬编码，换地址要改代码；现在 uci set 一行就行。
+# 已存在就不覆盖 —— 重装时保留用户改过的地址。
+if [ ! -f /etc/config/wan-probe ]; then
+    # 必须先 touch：uci 对这个构建来说，"set 一个还不存在的配置"会报
+    # "Entry not found" 而不是自动建文件（campus-drcom 那边也是同样的写法）
+    touch /etc/config/wan-probe
+    uci -q set wan-probe.main=settings
+    uci -q set wan-probe.main.check_url='http://connect.rom.miui.com/generate_204'
+    uci -q set wan-probe.main.check_url_fallback='http://connectivitycheck.platform.hicloud.com/generate_204'
+    uci -q commit wan-probe
+    echo "  已写入默认：主 miui / 备 hicloud"
+else
+    echo "  已存在，保留原值："
+    uci -q show wan-probe | sed 's/^/    /'
+fi
+echo "  改地址：uci set wan-probe.main.check_url='http://…/generate_204'; uci commit wan-probe"
+echo "  改完要 /etc/init.d/campus-guard restart（长驻脚本启动时只读一次）"
+
 say "建 campus 接口（先 metric 10，不抢默认路由）"
 uci -q set network.campus=interface
 uci -q set network.campus.proto='dhcp'

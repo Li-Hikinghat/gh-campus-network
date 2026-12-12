@@ -21,8 +21,21 @@ LAST_AUTH=0
 log() { logger -t campus-guard "$*"; }
 
 # 出口探测结果共享：本脚本是"写方"，每轮真探并写缓存；
-# diag-log / wb-blackbox 是"读方"，直接复用，不再重复请求同一 URL。
+# diag-log / wb-blackbox / campus-drcom 是"读方"，直接复用，不再重复请求同一 URL。
 . /usr/libexec/wan-probe.sh 2>/dev/null
+
+# 探测地址来自 UCI（/etc/config/wan-probe），读不到就用库里的默认值。
+# 启动时解析一次 —— 改 UCI 后要 /etc/init.d/campus-guard restart 才生效。
+if command -v wan_probe_urls >/dev/null 2>&1; then
+    PROBE_URLS=$(wan_probe_urls)
+else
+    PROBE_URLS="http://$CHECK_HOST$CHECK_PATH"
+fi
+CHECK_URL=${PROBE_URLS%% *}
+CHECK_HOST=$(printf '%s' "$CHECK_URL" | sed 's|^[^:]*://||; s|/.*||')
+CHECK_PATH=$(printf '%s' "$CHECK_URL" | sed 's|^[^:]*://[^/]*||')
+[ -n "$CHECK_HOST" ] || CHECK_HOST=connect.rom.miui.com
+[ -n "$CHECK_PATH" ] || CHECK_PATH=/generate_204
 
 campus_gw() {
     ubus call network.interface.campus status 2>/dev/null \
@@ -30,12 +43,13 @@ campus_gw() {
 }
 
 probe_default() {
-    # 必须每轮真探（看门狗判据不能吃缓存），顺手把结果写给其它脚本
-    command -v wan_probe_run >/dev/null 2>&1 && {
-        wan_probe_run "http://$CHECK_HOST$CHECK_PATH" 6
+    # 必须每轮真探（看门狗判据不能吃缓存），顺手把结果写给其它脚本。
+    # 主地址没结论时才探备地址，见 wan-probe.sh 的 wan_probe_run_fallback。
+    command -v wan_probe_run_fallback >/dev/null 2>&1 && {
+        wan_probe_run_fallback "$PROBE_URLS" 6
         return
     }
-    curl -s -m 6 -o /dev/null -w '%{http_code}' "http://$CHECK_HOST$CHECK_PATH" 2>/dev/null
+    curl -s -m 6 -o /dev/null -w '%{http_code}' "$CHECK_URL" 2>/dev/null
 }
 
 # probe the campus port even when it is not the default route

@@ -29,12 +29,18 @@ INTERVAL=60
 TAIL_LINES=3000
 WARMUP=180
 SNAP_COOLDOWN=600
-PROBE_URL=http://connect.rom.miui.com/generate_204
 HEAL_FLAG=/etc/wb-blackbox.heal
 HB=/tmp/wb-blackbox.hb
 
 # 出口探测结果共享（只读方，见 wan-probe.sh）
 . /usr/libexec/wan-probe.sh 2>/dev/null
+
+# 探测地址来自 UCI（/etc/config/wan-probe）；读不到就用库里的默认值。
+# 这里是"主 备"列表，不是单个 URL —— 主地址没结论时才会用到备地址。
+if command -v wan_probe_urls >/dev/null 2>&1; then
+    PROBE_URL=$(wan_probe_urls)
+fi
+[ -n "${PROBE_URL:-}" ] || PROBE_URL=http://connect.rom.miui.com/generate_204
 
 # 大盘判定：容量 ≥ 100G（单位 KB），配额 = 该盘容量的 2%
 MIN_DISK_KB=$((100 * 1024 * 1024))
@@ -73,7 +79,7 @@ probe() {
         wan_probe_shared "$PROBE_URL" 6 25
         return
     }
-    curl -s -m 6 -o /dev/null -w '%{http_code}' "$PROBE_URL" 2>/dev/null
+    curl -s -m 6 -o /dev/null -w '%{http_code}' "${PROBE_URL%% *}" 2>/dev/null
 }
 ct_count() { wc -l < /proc/net/nf_conntrack 2>/dev/null || echo 0; }
 

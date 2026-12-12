@@ -252,6 +252,33 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 
 看门狗逻辑：默认出口探测连续 3 次非 204/302 → `ip route del` 掉 campus 默认路由（热点接管）→ 每 30s 用 pinned 路由探测校园口，恢复 204 后自动切回。
 
+**三个守护脚本共用一次探测**（`scripts/wan-probe.sh`）。`campus-guard`(20s)、`diag-log`(30s)、`wb-blackbox`(60s) 原本各探一次同一个 `generate_204`，合计 360 次/小时，而结果本来就该是同一个。现在把"探"和"用"拆开：
+
+```sh
+cp scripts/wan-probe.sh /usr/libexec/wan-probe.sh && chmod 755 /usr/libexec/wan-probe.sh
+```
+
+| 角色 | 谁                        | 调用                        | 行为                                    |
+| ---- | ------------------------- | --------------------------- | --------------------------------------- |
+| 写方 | `campus-guard`            | `wan_probe_run URL 6`       | **每轮真探**并写 `/tmp/wan-probe.cache` |
+| 读方 | `diag-log`、`wb-blackbox` | `wan_probe_shared URL 6 25` | 缓存 ≤25s 直接复用，过期才自己探        |
+
+- 缓存按 URL 比对，不同 URL 不共享（避免把 A 的结果当 B 的）
+- 写方挂了 → 缓存过期 → 读方自动回落到自己探，**不会静默失效**
+- 实测：缓存时间戳严格按 20s 步进（只有 guard 在写），diag/blackbox 不再发请求
+- **`campus-drcom` 的认证探针刻意不共享**：它是登录判据，必须每轮新鲜，且 URL 可由 `campus-drcom.main.check_url` 配置
+
+装完这一套后，路由器上"持续对外探测"的进程就是下面这些（排查异常流量时按这张表对）：
+
+| 进程               | 间隔                                      | 目标                                                           | 用途                   |
+| ------------------ | ----------------------------------------- | -------------------------------------------------------------- | ---------------------- |
+| `campus-guard.sh`  | 20s                                       | `generate_204`（失败后 pinned `202.69.4.32` 每 30s）           | 出口看门狗（**写方**） |
+| `diag-log.sh`      | 30s                                       | 复用缓存 + `202.69.4.32` 走校园口 + `nslookup baidu 223.5.5.5` | 诊断日志               |
+| `campus-drcom.sh`  | 60s（失败退避至 1800s）                   | `generate_204`                                                 | 认证保活               |
+| `wb-blackbox.sh`   | 60s                                       | 复用缓存                                                       | 故障取证触发           |
+| `wb-dns-pin-v3.sh` | cron 1min / 实跑 2–3min，00:00–07:59 静默 | 各域名 `https://<host>/robots.txt`（HEAD）                     | DNS 钉住               |
+| `ntpd`             | 64s→1024s 退避                            | 腾讯/阿里/国家授时 NTP                                         | 时钟                   |
+
 **看门狗只解决"现在能不能上网"，不解决"昨晚为什么断"。** 装个黑匣子：
 
 ```sh

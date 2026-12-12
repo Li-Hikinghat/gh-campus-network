@@ -15,8 +15,18 @@ start() {
             exit 0
         fi
 
-        p=$(curl -s -m 8 -o /dev/null -w '%{http_code}' \
-            http://connect.rom.miui.com/generate_204 2>/dev/null)
+        # 探测地址来自 UCI，读不到用库里的默认值；主备顺序探测。
+        # 这里必须走主备：探针端点自己挂了却判成"没网"，会把改好的拓扑误回滚。
+        . /usr/libexec/wan-probe.sh 2>/dev/null
+        if command -v wan_probe_urls >/dev/null 2>&1; then
+            urls=$(wan_probe_urls)
+        else
+            urls=http://connect.rom.miui.com/generate_204
+        fi
+
+        p=$(wan_probe_run_fallback "$urls" 8 2>/dev/null)
+        [ -n "$p" ] || p=$(curl -s -m 8 -o /dev/null -w '%{http_code}' \
+            "${urls%% *}" 2>/dev/null)
         if [ "$p" = "204" ]; then
             logger -t netguard "internet OK (204)"
             exit 0
@@ -38,8 +48,9 @@ start() {
         sleep 20
         /etc/init.d/campus-drcom restart >/dev/null 2>&1
         sleep 10
-        p2=$(curl -s -m 8 -o /dev/null -w '%{http_code}' \
-            http://connect.rom.miui.com/generate_204 2>/dev/null)
+        p2=$(wan_probe_run_fallback "$urls" 8 2>/dev/null)
+        [ -n "$p2" ] || p2=$(curl -s -m 8 -o /dev/null -w '%{http_code}' \
+            "${urls%% *}" 2>/dev/null)
         logger -t netguard "after revert: probe=$p2"
     ) &
 }

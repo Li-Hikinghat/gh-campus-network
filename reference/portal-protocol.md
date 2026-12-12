@@ -66,6 +66,33 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 > 为什么不用 `ping 1.1.1.1`：1.1.1.1 同时是 Cloudflare 的公网 DNS，从别处 ping 得通，
 > 与"本机所在校园网是否已认证"毫无关系。早期就是因为这个误判绕了半天。
 
+### 探针地址不是硬编码，也别让它成单点
+
+这个端点（小米 MIUI 的联网检测，`Server: MiFE`）哪天返回 404/503，整条判据链会一起失效：
+`netguard` 会把"探针坏了"当"没网"去回滚拓扑，`campus-guard` 会 3 次 strike 后摘掉校园默认路由。
+进程全都活着、日志全都正常，但判断依据本身没了——**进程健康不等于判据健康**。
+
+所以地址收在 `/etc/config/wan-probe`（UCI），主备两个，顺序短路：
+
+```sh
+uci set wan-probe.main.check_url='http://connect.rom.miui.com/generate_204'
+uci set wan-probe.main.check_url_fallback='http://connectivitycheck.platform.hicloud.com/generate_204'
+uci commit wan-probe
+```
+
+| 主地址返回 | 动作 |
+|---|---|
+| 204 | 通，不再探备 |
+| 302 / 200 | 被门户劫持，不再探备（门户劫持所有 HTTP，多探一次没有新信息） |
+| 其它 | 端点自己有问题 → 探备地址，用备地址的结论 |
+
+备选端点必须**也返回 204**。微软/苹果/火狐那类返 `200` 的（`msftconnecttest`、`captive.apple.com`、
+`detectportal.firefox.com`）不能用：现有逻辑把 `200` 当"被劫持"，换上去会不停触发登录。
+实测可用的只有 `connectivitycheck.platform.hicloud.com`（华为，openresty）和 `wifi.vivo.com.cn`；
+后者对任意路径都回 204，判别力弱，不作首选。`connectivitycheck.oppo.com` 在这里 DNS 直接不通。
+
+建配置前必须 `touch /etc/config/wan-probe`——这版 uci 对"set 一个还不存在的配置"报 `Entry not found`。
+
 ## 5. 为什么深澜/ePortal 类工具在这里无效
 
 实测：

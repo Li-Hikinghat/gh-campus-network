@@ -12,14 +12,18 @@
 #   uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/dns-pin.hosts'
 #   uci commit dhcp
 #   /etc/init.d/dnsmasq reload      # 生成新配置（文件内容的后续变更由本脚本 HUP 处理）
-#   echo '* * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root   # 脚本自己按 2–3 分钟抖动节流
+#   echo '* * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root   # 脚本自己按 2–6 分钟抖动节流
 #   /etc/init.d/cron restart
 #
 # 手动跑一次看结果：DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh
 #
 # 面板联动：每跑完一轮写 /tmp/dns-pin.status（每行一个 JSON 对象，
 #           monitor-daemon 原样拼成 "pin":[...]）。没有这个文件时面板不显示该卡。
-#           字段：h=域名 ok=可达候选数 tot=候选总数 st=pinned|unpinned ts=写入时刻
+#           字段：h=域名 st=pinned|unpinned ip=钉住的地址 ts=写入时刻
+#
+# 只报状态，不报"几个候选可达"：那个分母要么逼着每轮把候选全探一遍（多花 3–4 次
+# 请求换一个没人据此决策的数字），要么因短路探测恒等于 1/1（看着像"只剩一个 IP
+# 可达"，实际是假信息）。要明细就手工探一轮，见 reference/dns-pin.md §4.10。
 #
 # 影响面：只改列出的域名的 A 记录；不碰路由、防火墙、NAT。
 
@@ -56,14 +60,15 @@ probe() {
 }
 
 status_add() {
-	# 面板状态行。域名只允许 [A-Za-z0-9._-]（见主循环的校验），写进 JSON 不用转义
+	# 面板状态行：只有状态（pinned/unpinned）+ 当前地址，不报候选计数
+	# 域名只允许 [A-Za-z0-9._-]（见主循环的校验），写进 JSON 不用转义
 	if [ "$DRY" = 1 ]; then
-		echo "[DRY] status $1 $2/$3 $4 ${5:-}"
+		echo "[DRY] status $1 $2 ${3:-}"
 		return
 	fi
 	# ip 是本轮钉住/待钉的地址，面板上直接显示，省得再去翻 hosts
-	printf '{"h":"%s","ok":%s,"tot":%s,"st":"%s","ip":"%s","ts":%s}\n' \
-		"$1" "$2" "$3" "$4" "${5:-}" "$(date +%s)" >> "$STATUS.tmp"
+	printf '{"h":"%s","st":"%s","ip":"%s","ts":%s}\n' \
+		"$1" "$2" "${3:-}" "$(date +%s)" >> "$STATUS.tmp"
 }
 
 discover() {
@@ -146,7 +151,7 @@ case "$h" in
 	00|01|02|03|04|05|06|07) exit 0 ;;
 esac
 
-# 抖动：跑完一轮后 120–180 秒内不再运行。
+# 抖动：跑完一轮后 2–6 分钟内不再运行。
 # cron 每分钟唤醒，靠这里判断是否到点，避免固定节拍被识别。
 SCHED=/tmp/dns-pin-sched
 mkdir -p "$SCHED" 2>/dev/null
@@ -154,8 +159,8 @@ now="$(date +%s)"
 if [ -f "$SCHED/next" ] && [ "$now" -lt "$(cat "$SCHED/next" 2>/dev/null || echo 0)" ]; then
 	exit 0
 fi
-# 2 或 3 分钟随机（cron 每分钟唤醒，实际间隔 120–180 秒）
-mins="$(awk -v s="$now" 'BEGIN { srand(s); printf "%d", 2 + int(rand() * 2) }')"
+# 2–6 分钟随机（cron 每分钟唤醒，实际间隔 120–420 秒）
+mins="$(awk -v s="$now" 'BEGIN { srand(s); printf "%d", 2 + int(rand() * 5) }')"
 echo $((now + mins * 60)) > "$SCHED/next"
 
 [ -f "$CONF" ] || { log "missing $CONF"; exit 1; }
@@ -173,94 +178,61 @@ while IFS='|' read -r host url cands; do
 		*[!A-Za-z0-9._-]*) log "skip invalid host: $host"; continue ;;
 	esac
 
-	# 候选总数按配置行算；DoH 补出来的 IP 只做兜底，不计入面板的 x/y
-	tot=0
-	for ip in $cands; do tot=$((tot + 1)); done
-
-	# 缺探测 URL 或没有候选的行走不通，硬跑只会在面板上显示 0/0，直接跳过并记日志
-	if [ -z "$url" ] || [ "$tot" = 0 ]; then
+	# 缺探测 URL 或没有候选的行走不通，硬跑只会让面板显示一条永远"直连"的记录，直接跳过并记日志
+	if [ -z "$url" ] || [ -z "$cands" ]; then
 		log "skip bad conf line for $host (need probe url and candidates)"
 		continue
 	fi
 
 	# 全部候选都失败的域名退避 10 分钟，避免持续探测被封的目标。
-	# 退避期不探测，面板就保持「解绑*直连」——这正是退避的语义
+	# 退避期不探测，面板就保持「直连」——这正是退避的语义
 	skipfile="$SKIPDIR/$host"
 	if [ -f "$skipfile" ] && [ "$(date +%s)" -lt "$(cat "$skipfile" 2>/dev/null || echo 0)" ]; then
-		status_add "$host" 0 "$tot" unpinned
+		status_add "$host" unpinned ""
 		continue
 	fi
 
 	cur="$(state_get "$host")"
-	cur_seen=0
-	cur_ok=0
-	ok=0
-	good=""
 
-	# 全量探测：面板要显示 x/y，每个候选都必须试一次。
-	# 这里失败不重试（5 个死 IP 逐个重试能把一轮拖到 1 分钟），
-	# 真正决定是否切走的那次探测在下面单独确认。
-	for ip in $cands; do
-		[ -z "$ip" ] && continue
-		[ "$ip" = "$cur" ] && cur_seen=1
-		if probe "$host" "$url" "$ip"; then
-			ok=$((ok + 1))
-			good="$good $ip"
-			[ "$ip" = "$cur" ] && cur_ok=1
-		fi
-	done
-
-	# 钉住的 IP 可能来自 DoH（不在候选里）：单独探，失败再确认一次
-	if [ -n "$cur" ] && [ "$cur_seen" = 0 ]; then
-		{ probe "$host" "$url" "$cur" || probe "$host" "$url" "$cur"; } && cur_ok=1
-	fi
-	# 候选里的当前 IP 首探失败时再确认一次，避免单次抖动就切走
-	if [ -n "$cur" ] && [ "$cur_seen" = 1 ] && [ "$cur_ok" = 0 ] \
-		&& probe "$host" "$url" "$cur"; then
-		cur_ok=1
-		ok=$((ok + 1))
-	fi
-
-	# 当前 IP 可用：保持不动，避免抖动
-	if [ -n "$cur" ] && [ "$cur_ok" = 1 ]; then
+	# 当前 IP 可用：保持不动，避免抖动。首探失败再确认一次才认账
+	if [ -n "$cur" ] && { probe "$host" "$url" "$cur" || probe "$host" "$url" "$cur"; }; then
 		rm -f "$skipfile"
-		status_add "$host" "$ok" "$tot" pinned "$cur"
+		status_add "$host" pinned "$cur"
 		continue
 	fi
 
 	[ -n "$cur" ] && log "$host: current $cur unreachable, discovering"
 
-	# 切走前对探通过的候选再确认一次，只有两次都通才换
+	# 短路探测：按配置顺序找第一个能通的，找到就停。
+	# 以前为了在面板上显示 x/y 会把每个候选都探一遍，多花 3–4 次请求；
+	# 现在只探到能用的为止。选定的那个再确认一次，两次都通才换，避免单次抖动。
 	found=""
-	for ip in $good; do
+	for ip in $cands; do
 		[ "$ip" = "$cur" ] && continue
-		if probe "$host" "$url" "$ip"; then
-			found="$ip"
-			break
-		fi
+		probe "$host" "$url" "$ip" || continue
+		probe "$host" "$url" "$ip" && { found="$ip"; break; }
 	done
+
+	# 候选全废时才问 DoH：它给的是另一批边缘节点，日常不该为它多发请求
 	if [ -z "$found" ]; then
-		# 候选全废时才问 DoH：它给的是另一批边缘节点，日常不该为它多发请求
 		for ip in $(discover "$host"); do
 			[ "$ip" = "$cur" ] && continue
-			case " $good " in *" $ip "*) continue ;; esac
-			if probe "$host" "$url" "$ip"; then
-				found="$ip"
-				break
-			fi
+			case " $cands " in *" $ip "*) continue ;; esac
+			probe "$host" "$url" "$ip" || continue
+			probe "$host" "$url" "$ip" && { found="$ip"; break; }
 		done
 	fi
 
 	if [ -n "$found" ]; then
 		rm -f "$skipfile"
 		if [ "$DRY" = 1 ]; then
-			echo "[DRY] $host -> $found ($ok/$tot 可达)"
+			echo "[DRY] $host -> $found"
 		else
 			state_set "$host" "$found"
 			dirty=1
-			log "pinned $host -> $found ($ok/$tot reachable)"
+			log "pinned $host -> $found"
 		fi
-		status_add "$host" "$ok" "$tot" pinned "$found"
+		status_add "$host" pinned "$found"
 	else
 		echo "[FAIL] $host: no candidate reachable"
 		if [ "$DRY" = 1 ]; then
@@ -272,7 +244,7 @@ while IFS='|' read -r host url cands; do
 			log "ALL-FAIL $host: unpinned, fallback to upstream; back off 10m"
 		fi
 		echo $(( $(date +%s) + 600 )) > "$skipfile"
-		status_add "$host" 0 "$tot" unpinned
+		status_add "$host" unpinned ""
 	fi
 done < "$CONF"
 

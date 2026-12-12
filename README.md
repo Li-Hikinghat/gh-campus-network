@@ -379,7 +379,7 @@ gh-campus-network/
 │   ├── campus-drcom.sh / .init    # 认证保活（每轮重读配置，改密码无需重启）
 │   ├── campus-guard.sh / .init    # 出口看门狗（3 次失败回退热点，恢复后自动切回）
 │   ├── wb-blackbox.sh / .init     # 断网黑匣子（出错时抓现场，可归档到大盘）
-│   ├── dns-pin.sh                 # 域名钉到"当前可用"的边缘 IP，上报 x/y 可达性
+│   ├── dns-pin.sh                 # 域名钉到"当前可用"的边缘 IP，向面板上报钉住状态
 │   ├── dns-pin.conf.example       # 候选 IP 配置样例（host|探测URL|候选IP）
 │   ├── wifi24off.init             # 关 2.4G AP（等 ra0 出现再 down）
 │   ├── apbridge.init              # 开机把 ra0 挪进 br-campus（一次性任务）
@@ -426,6 +426,7 @@ gh-campus-network/
 - 2026-10-23 新增状态面板 `monitor/`：纯 shell 采集 + uhttpd CGI + 单文件页面，覆盖 CPU/温度/内存/存储/连接数/速率/eMMC 健康度，并记录四个坑。
 - 2026-10-23 新增透明 AP 模式：2.4G 桥接校园口、客户端各自认证，含多 MAC 前置验证、`apbridge`/`netguard` 与三个坑。
 - 2026-12-07 面板新增 DNS 钉住卡（issue #6）：`x/y 可达IP` 绿/黄、`解绑*直连` 红，超过 20 分钟标「已过时」。
+- 2026-12-12 DNS 钉住卡改为只显示状态（`正常`/`直连`），不再显示 `x/y`：短路探测下那个分母恒为 1，读起来像"只剩一个 IP 可达"，而实测同一时刻多数候选都是通的（详见 `reference/dns-pin.md` §4.10）。脚本随之去掉每轮全量探测，节拍统一为 2–6 分钟。
 - 2026-12-11 精简 README：部署命令、断网纪律与自检流程统一收进 `SKILL.md`，本文只保留原理与结论；补充「每天 00:00 全校踢下线，重登即可」及它与夜间静默的冲突。
 
 ---

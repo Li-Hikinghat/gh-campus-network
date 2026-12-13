@@ -567,7 +567,7 @@ gh-campus-network/
 - 2026-12-13 **口令从脚本 argv 里拿掉**：`campus-drcom.sh` 原先用 `--data-urlencode "passwd=$PASSWORD"`，口令会出现在 curl 的 command line 里，同机任意进程 `ps w` 可读（busybox ps 不遮挡）。现在改为把表单写成 curl 配置文件、`curl -K -` 从管道喂入——percent-encoding 仍由 curl 负责，argv 里只剩 URL。附带：日志里的账号打码为 `1341****964`；口令含换行时直接拒绝（换行会把 `-K` 配置切断，发出半截表单）。
 - 2026-12-13 **归档/导出不再带凭据**：`wb-blackbox.sh` 新增 `scrub_dir`，快照落 `$LAST` 前与打包前各擦一次 `passwd= / password= / pwd= / JSESSIONID=`（门户错误页会把登录表单原样回吐）；`install.sh` 对 `network.bak.*` 也设 600（`/etc/config/network` 可能含 PPPoE 账号）；文档明确 `/etc/config` 必然进 sysupgrade 备份与 LuCI 导出，`backup.tar.gz` 用完即删。
 - 2026-12-13 **凭据问题进面板但**不**混进"没网"横幅**：`monitor-health.sh` 多一个 `cred` 字段（`/etc/config/campus-drcom`、`/etc/config/campus-auth-guardian` 的权限/属主，用 `ls -l` 判、不依赖 `stat`），页面在顶部单出一行橙色提示；`campus-drcom` 每轮写 `/tmp/campus-drcom.fail`，未认证且连续失败 ≥3 次时横幅直接点明"先确认口令没被改、账号没被风控"。见 SKILL 第 12.5 步。
-
+- 2026-12-13 **钉住卡的"全不通"说清楚**：悬停文案从「连续 N 轮全部候选不可达，仍钉住旧地址」改成「新旧 N 个IP全不可达qwq」，N 是本轮**真正探过**的地址数（旧地址 + 池内 + DoH 新解析）。原句里的"候选"被读成"池里那几个旧的"，看起来像脚本偷懒没去解析；而实际顺序是旧地址 → 池内逐个 → DoH 新解析，三步全灭才计数。为此脚本新增状态字段 `c`（仅 `st=failing` 有值）。顺带修掉文档与实现的漂移：`stale` 文档写"悬停看 `n/3`"，但面板拿不到 `FAIL_ROUNDS`，实现一直只显示 `n`。见 `reference/dns-pin.md` §4.10。
 
 ---
 

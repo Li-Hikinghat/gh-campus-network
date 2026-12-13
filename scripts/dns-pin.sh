@@ -28,7 +28,8 @@
 #
 # 面板联动：每跑完一轮写 /tmp/dns-pin.status（每行一个 JSON 对象，
 #           monitor-daemon 原样拼成 "pin":[...]）。没有这个文件时面板不显示该卡。
-#           字段：h=域名 st=pinned|failing|unpinned ip=当前地址 n=连续失败轮数 ts=时刻
+#           字段：h=域名 st=pinned|failing|unpinned ip=当前地址 n=连续失败轮数
+#                 c=本轮实际探测过的地址数（只有 failing 有意义，其它状态为 0） ts=时刻
 #
 # 三个状态：
 #   pinned   当前钉住的地址探测通过
@@ -43,6 +44,8 @@
 #
 # 只报状态，不报"几个候选可达"：那个分母要么逼着每轮把池子全探一遍，要么因短路
 # 探测恒等于 1/1（看着像"只剩一个 IP 可达"，实际是假信息）。见 reference/dns-pin.md §4.10。
+# 例外只有一个：全不通那一轮必然把所有候选都探过（没有可短路的目标），此时计数是
+# 真实值，写成 c 供面板显示"新旧 N 个IP全不可达"。这是实探数，不是"可达分母"。
 #
 # 影响面：只改列出的域名的 A 记录；不碰路由、防火墙、NAT。
 
@@ -101,14 +104,14 @@ discover() {
 }
 
 status_add() {
-	# $1 host $2 st $3 当前地址 $4 连续失败轮数
+	# $1 host $2 st $3 当前地址 $4 连续失败轮数 $5 本轮实探地址数（仅 failing 有意义）
 	# 域名只允许 [A-Za-z0-9._-]（见主循环的校验），写进 JSON 不用转义
 	if [ "$DRY" = 1 ]; then
-		echo "[DRY] status $1 $2 ${3:-} ${4:-0}"
+		echo "[DRY] status $1 $2 ${3:-} ${4:-0} ${5:-0}"
 		return
 	fi
-	printf '{"h":"%s","st":"%s","ip":"%s","n":%s,"ts":%s}\n' \
-		"$1" "$2" "${3:-}" "${4:-0}" "$(date +%s)" >> "$STATUS.tmp"
+	printf '{"h":"%s","st":"%s","ip":"%s","n":%s,"c":%s,"ts":%s}\n' \
+		"$1" "$2" "${3:-}" "${4:-0}" "${5:-0}" "$(date +%s)" >> "$STATUS.tmp"
 }
 
 state_get() {
@@ -395,6 +398,10 @@ while IFS='|' read -r host url cands; do
 	fi
 
 	cur="$(state_get "$host")"
+	# 本轮实际探测过的地址数（去重，含旧地址）。全不通那一轮没有可短路的目标，
+	# 所以最终值就是"新旧一共试了几个 IP"，面板直接拿它当 N。
+	probed=0
+	[ -n "$cur" ] && probed=1
 
 	# ① 当前地址通 → 稳定轮：计数清零，池缩 1
 	if [ -n "$cur" ] && { probe "$host" "$url" "$cur" || probe "$host" "$url" "$cur"; }; then
@@ -410,6 +417,7 @@ while IFS='|' read -r host url cands; do
 	found=""
 	for ip in $pool; do
 		[ "$ip" = "$cur" ] && continue
+		probed=$((probed + 1))
 		probe "$host" "$url" "$ip" || continue
 		probe "$host" "$url" "$ip" && { found="$ip"; break; }
 	done
@@ -421,6 +429,7 @@ while IFS='|' read -r host url cands; do
 		for ip in $doh; do
 			case " $pool " in *" $ip "*) continue ;; esac
 			[ "$ip" = "$cur" ] && continue
+			probed=$((probed + 1))
 			probe "$host" "$url" "$ip" || continue
 			probe "$host" "$url" "$ip" && { found="$ip"; break; }
 		done
@@ -461,8 +470,8 @@ while IFS='|' read -r host url cands; do
 		# 还没到阈值：保持钉住不动，面板显示「异常」而不是「正常」
 		echo "[FAIL] $host: no candidate reachable ($n/$FAIL_ROUNDS)"
 		[ "$DRY" = 1 ] || fail_set "$host" "$n"
-		log "$host: all candidates failed ($n/$FAIL_ROUNDS), keep pinned $cur"
-		status_add "$host" failing "$cur" "$n"
+		log "$host: all candidates failed ($n/$FAIL_ROUNDS), keep pinned $cur (tried $probed ips)"
+		status_add "$host" failing "$cur" "$n" "$probed"
 	fi
 	[ "$DRY" = 1 ] || pool_expand "$host" "$doh"
 done < "$CONF"

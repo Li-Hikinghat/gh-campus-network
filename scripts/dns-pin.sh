@@ -5,9 +5,24 @@
 #       用本脚本把 DNS 的 A 记录改写到可用的边缘 IP。
 #       域名级（SNI）封锁无效——判定方法见 reference/dns-pin.md。
 #
+# 前置：只在"有网"时工作，判据走 /usr/libexec/net-state.sh（online 才继续）。
+#       无网 / 被门户劫持（captive）时直接跳过本轮，节拍会排到下一个周期；
+#       跳过时**不改 status**，面板靠"超过 20 分钟"标出数据已过时。
+#       临时关掉这道闸：DNS_PIN_REQUIRE_NET=0（不建议，断网时会白换地址）。
+#
 # 部署：见 SKILL.md 第 11 步。现场路径与默认值不同时，写 /etc/dns-pin.env 覆盖
 #       （DNS_PIN_CONF / DNS_PIN_STATE / DNS_PIN_HOSTS / DNS_PIN_POOL），
 #       不要直接改脚本里的默认值，否则下次同步会把改动冲掉。
+#
+# 落点与介质（别弄混，改 env 只改路径不改介质）：
+#   conf / state / hosts / pool → /etc（overlay 闪存）：必须跨重启保留。
+#     dnsmasq 的 addnhosts 指向 hosts，启动时该文件不存在就没有钉住记录；
+#     且重启后要等 2–6 分钟才有第一轮探测，这段窗口内所有域名都回落上游解析。
+#   status / log / lock / sched / skip / fail → /tmp（tmpfs）：重启即清，
+#     失败计数归零正好等于"重新开始数"，面板也不会读到隔夜的旧状态。
+#   写入量：变更轮约 1 KB（hosts ≈255 B + 必要时 state/pool），
+#     按现场节奏（1–2 次重建/小时）不足 50 KB/天，对 943 MB overlay 属噪声级。
+#     所以不要为了"省写入"把 state 迁到 /tmp——代价是重启后几十分钟的回落窗口。
 #
 # 手动跑一次看结果：DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh
 #
@@ -43,6 +58,8 @@ LOCK="${DNS_PIN_LOCK:-/tmp/dns-pin.lock}"
 SCHED="${DNS_PIN_SCHED:-/tmp/dns-pin-sched}"
 SKIPDIR="${DNS_PIN_SKIPDIR:-/tmp/dns-pin-skip}"
 FAILDIR="${DNS_PIN_FAILDIR:-/tmp/dns-pin-fail}"
+# 记住上一次判定到的网络状态，让"无网跳过"只在状态变化时记一行日志
+NET_LIFE="${DNS_PIN_NETSTATE:-/tmp/dns-pin.netstate}"
 DRY="${DNS_PIN_DRY:-0}"
 # 单次探测上限（秒）。线路上有限速时放宽到 12–20，避免把"慢"判成"死"。
 PROBE_TIMEOUT="${DNS_PIN_PROBE_TIMEOUT:-8}"
@@ -281,7 +298,9 @@ if [ -d "$LOCK" ]; then
 	[ "$age" -gt 600 ] && rm -rf "$LOCK" 2>/dev/null
 fi
 mkdir "$LOCK" 2>/dev/null && { date +%s > "$LOCK/ts" 2>/dev/null; } || exit 0
-trap 'rm -rf "$LOCK" 2>/dev/null' EXIT
+# 手工打断（Ctrl-C / kill）也要清锁：否则残留锁会让它在 600s 内一声不响地空转。
+# SIGPIPE 捕不到——所以过期判定（600s）仍然必须有，不能只靠这个 trap。
+trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM HUP
 
 # 夜间静默：00:00–07:59 不探测。此间失效就保持失效，08:00 后第一轮再修。
 h="$(date +%H)"
@@ -296,9 +315,43 @@ now="$(date +%s)"
 if [ -f "$SCHED/next" ] && [ "$now" -lt "$(cat "$SCHED/next" 2>/dev/null || echo 0)" ]; then
 	exit 0
 fi
-# 2–6 分钟随机（cron 每分钟唤醒，实际间隔 120–420 秒）
-mins="$(awk -v s="$now" 'BEGIN { srand(s); printf "%d", 2 + int(rand() * 5) }')"
-echo $((now + mins * 60)) > "$SCHED/next"
+# 2–6 分钟真随机（cron 每分钟唤醒，实际间隔 120–360 秒）。
+# 不能用 awk srand(时间)：种子可预测 = 序列可预测，"随机节拍"就失去意义。
+# 熵源与无偏采样见 /usr/libexec/urandom.sh；拿不到熵时退固定 180 s（不退回伪随机）。
+gap=""
+if [ -r /usr/libexec/urandom.sh ]; then
+	. /usr/libexec/urandom.sh
+	gap=$(urandom_range 120 360 2>/dev/null)
+fi
+case "$gap" in
+	''|*[!0-9]*)
+		gap=180
+		log "urandom unavailable, fixed 180s cadence"
+		;;
+esac
+echo $((now + gap)) > "$SCHED/next"
+
+# 前置：有网才干活（2026-12-13 新增）。
+# 断网 / 未认证时探测只会把"没网"记成"这些 IP 死了"：白换地址、白写闪存、
+# 白 HUP dnsmasq；连续 3 轮还会把所有域名一起解绑，等网回来再一轮轮钉回去。
+# 判据统一走 /usr/libexec/net-state.sh（四态：online/captive/offline/unknown），
+# 只有 online 才继续——captive（被门户劫持）和 offline 一样不能出网。
+# 跳过时**不动 status**：面板保持上一轮的真实结果，超 20 分钟会自己标"已过时"。
+if [ "${DNS_PIN_REQUIRE_NET:-1}" = 1 ] && [ -r /usr/libexec/net-state.sh ]; then
+	. /usr/libexec/net-state.sh
+	net_state >/dev/null 2>&1
+	if [ "$NET_STATE" != online ]; then
+		if [ "$(cat "$NET_LIFE" 2>/dev/null)" != "$NET_STATE" ]; then
+			log "skip round: network ${NET_STATE}${NET_CODE:+ (code=$NET_CODE)}; retry next cycle"
+			printf '%s\n' "$NET_STATE" > "$NET_LIFE" 2>/dev/null
+		fi
+		exit 0
+	fi
+	if [ -f "$NET_LIFE" ]; then
+		rm -f "$NET_LIFE" 2>/dev/null
+		log "resume: network online again, probing"
+	fi
+fi
 
 [ -f "$CONF" ] || { log "missing $CONF"; exit 1; }
 [ -f "$STATE" ] || : > "$STATE"

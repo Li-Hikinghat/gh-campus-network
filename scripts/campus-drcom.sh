@@ -61,6 +61,35 @@ log() {
     echo "$(date '+%F %T') $*"
 }
 
+# ---- 心跳（2026-12）------------------------------------------------------
+# 为什么现在才有：campus-guard / diag-log / wb-blackbox 早就写了 /tmp/<名字>.hb，
+# 由 probe-watchdog 每 5 分钟查一次；唯独"真正维持上网"的这个脚本没有心跳，
+# 于是它卡死在一次 curl/ubus 里时，procd 看不见（进程还在）、看门狗也看不见
+# （它不在名单里）。表现是"一切正常，直到 00:00 门户踢人，然后整夜断网"。
+#
+# 为什么用 nap 而不是直接 sleep：本脚本退避最长会到 1800s。
+# 如果只在循环顶部刷心跳，30 分钟退避期间心跳就会一直过期，看门狗每 5 分钟
+# 判一次"卡死"、每 10 分钟重启一次 —— 把好好的进程反复杀掉。
+# nap 把一次长睡眠切成 NAP_CHUNK 秒的片，每片刷一次心跳，
+# 于是心跳表达的是"循环还在推进"，而不是"循环刚好走完一轮"。
+HB=${CAMPUS_DRCOM_HB:-/tmp/$NAME.hb}
+NAP_CHUNK=${CAMPUS_DRCOM_NAP_CHUNK:-30}
+
+beat() { date +%s > "$HB" 2>/dev/null; }
+
+nap() {
+    _n=${1:-0}
+    case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+    beat
+    while [ "$_n" -gt 0 ]; do
+        if [ "$_n" -gt "$NAP_CHUNK" ]; then _s=$NAP_CHUNK; else _s=$_n; fi
+        sleep "$_s"
+        _n=$((_n - _s))
+        # 还有下一片才刷：最后一片后面紧接着就是循环顶部的 beat
+        [ "$_n" -gt 0 ] && beat
+    done
+}
+
 # "HHMM" -> minutes since midnight (avoids the 08 octal trap in ash)
 hhmm_min() {
     local hh mm
@@ -110,7 +139,7 @@ probe_shared() {
     # 20s 内的结果就是同一件事，没必要再发一次请求。
     # 缓存过期（campus-guard 挂了，或它进了 FALLBACK 态不再写）时自动回落真探。
     if command -v wan_probe_shared >/dev/null 2>&1; then
-        wan_probe_shared "$CHECK_URLS" 8 25
+        wan_probe_shared "$CHECK_URLS" 8 35
         return
     fi
     probe
@@ -271,7 +300,10 @@ if [ "$1" = "once" ]; then
         log "once: another login is in progress, skip"
         exit 0
     fi
-    trap 'lock_drop' EXIT INT TERM
+    # TERM 必须 exit：只放锁然后继续跑，procd 等 5 秒会发 SIGKILL，
+    # 期间旧实例可能还在等 curl，和新实例抢同一个门户会话。
+    trap 'lock_drop; exit 0' INT TERM
+    trap 'lock_drop' EXIT
     p=$(probe)
     log "once: probe ${p:-timeout}"
     login && exit 0
@@ -285,20 +317,22 @@ fails=0
 
 log "started: iface=$IFACE portal=$PORTAL acname=$ACNAME vlan=$VLAN interval=${INTERVAL}s"
 [ -n "$QUIET_START" ] && log "quiet hours: ${QUIET_START}-${QUIET_END} (no login attempts)"
+beat
 
 while :; do
     load_creds
+    beat
 
     if [ "$ENABLED" != "1" ]; then
         log "disabled in config, idling"
-        sleep 60
+        nap 60
         continue
     fi
 
     # 接口还没拿到地址（刚开机 / 刚换桥）时，短等重试，不要当成认证失败去退避
     if [ -z "$(iface_ip)" ]; then
         log "waiting for IPv4 on $IFACE (link not ready yet)"
-        sleep 10
+        nap 10
         continue
     fi
 
@@ -306,14 +340,14 @@ while :; do
     if [ "$p" = "204" ] && [ "$force" = "0" ]; then
         fails=0
         backoff=$INTERVAL
-        sleep "$INTERVAL"
+        nap "$INTERVAL"
         continue
     fi
 
     # 宵禁时段：只探测，不登录。校区恢复后下一轮就会正常认证。
     if [ "$force" = "0" ] && in_quiet_hours; then
         log "quiet hours ${QUIET_START}-${QUIET_END}, skip login (probe ${p:-timeout})"
-        sleep 300
+        nap 300
         continue
     fi
 
@@ -324,7 +358,7 @@ while :; do
         log "login skipped: another login is in progress (lock $LOCK)"
         [ "$backoff" -lt "$INTERVAL" ] && backoff=$INTERVAL
         force=0
-        sleep "$backoff"
+        nap "$backoff"
         continue
     fi
     if login; then
@@ -342,5 +376,5 @@ while :; do
     fi
     lock_drop
     force=0
-    sleep "$backoff"
+    nap "$backoff"
 done

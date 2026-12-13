@@ -56,6 +56,28 @@
     width:16px;height:16px;border-radius:50%;background:#fff;border:2px solid var(--blue);
   }
   .ticks{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);margin-top:4px}
+  /* ---- 断网横幅：只在异常时出现，正常时整块不占位 ---- */
+  .banner{display:flex;gap:16px;align-items:flex-start;margin:0 0 16px;padding:16px 18px;
+          border-radius:12px;background:#3a1416;border:2px solid var(--red)}
+  /* 必须有这条：作者样式里的 display:flex 会盖掉 [hidden] 的 display:none，
+     否则"隐藏"只剩一个空的红色框留在页面上（实测踩过）。 */
+  .banner[hidden]{display:none}
+  .banner.warn{background:#3a2a10;border-color:var(--orange)}
+  .banner-main{min-width:0;flex:1}
+  .banner-ttl{font-size:28px;font-weight:700;line-height:1.25;color:#ff9a9a;letter-spacing:.01em}
+  .banner.warn .banner-ttl{color:#ffc766}
+  .banner-det{margin-top:8px;font-size:14px;line-height:1.6;color:var(--fg)}
+  .banner-sub{margin-top:8px;font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums}
+  .banner-x{flex:none;width:38px;height:38px;border-radius:9px;cursor:pointer;padding:0;
+            border:1px solid var(--red);background:transparent;color:#ff9a9a;
+            font-size:24px;line-height:1}
+  .banner.warn .banner-x{border-color:var(--orange);color:#ffc766}
+  .banner-x:hover{background:rgba(255,93,93,.16)}
+  @media (max-width:640px){
+    .banner{padding:14px}
+    .banner-ttl{font-size:21px}
+    .banner-x{width:32px;height:32px;font-size:20px}
+  }
 </style>
 </head>
 <body>
@@ -66,6 +88,15 @@
   <span class="meta">刷新 <b id="ivhead">2.0</b> 秒</span>
   <span class="meta" id="clock"></span>
 </header>
+
+<div id="banner" class="banner" hidden>
+  <div class="banner-main">
+    <div class="banner-ttl" id="banner_ttl"></div>
+    <div class="banner-det" id="banner_det"></div>
+    <div class="banner-sub" id="banner_sub"></div>
+  </div>
+  <button class="banner-x" id="banner_x" type="button" aria-label="关闭提示" title="本次故障不再提示">&times;</button>
+</div>
 
 <div class="grid">
   <div class="card">
@@ -266,6 +297,52 @@ function renderPin(list, now) {
   pinAge.textContent = ageText(age) + (stale ? ' · 已过时' : '');
 }
 
+// ---- 断网横幅 ----
+// 判定全部在路由器上做（/usr/libexec/monitor-health.sh），页面只负责显示。
+// 这样"为什么没网"只有一处口径，面板、手工排查、以后加的告警都用同一句话。
+const bannerEl  = document.getElementById('banner');
+const bannerTtl = document.getElementById('banner_ttl');
+const bannerDet = document.getElementById('banner_det');
+const bannerSub = document.getElementById('banner_sub');
+let bannerKey = '';    // 当前横幅对应的 "since|title"
+let dismissed = '';    // 用户点 × 时对应的 key
+
+const fmtDur = s => {
+  s = Math.max(0, Math.floor(s || 0));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  if (h) return h + ' 小时 ' + m + ' 分';
+  if (m) return m + ' 分 ' + (s % 60) + ' 秒';
+  return s + ' 秒';
+};
+
+function renderHealth(h, now) {
+  if (!h || h.level === 'ok' || !h.title) {
+    bannerEl.hidden = true;
+    bannerKey = ''; dismissed = '';
+    return;
+  }
+  // 换了原因、或进入新一轮故障，就把 × 作废重新提示一次
+  const key = (h.since || 0) + '|' + h.title;
+  if (key !== bannerKey) { bannerKey = key; dismissed = ''; }
+  if (dismissed === key) { bannerEl.hidden = true; return; }
+
+  bannerEl.hidden = false;
+  bannerEl.className = 'banner' + (h.level === 'warn' ? ' warn' : '');
+  bannerTtl.textContent = h.title;
+  bannerDet.textContent = h.detail || '';
+  const bits = [];
+  if (h.since) bits.push('已持续 ' + fmtDur((now || 0) - h.since));
+  if (h.gate) bits.push('闸门 ' + h.gate);
+  bits.push('探测 ' + (h.code || h.net || '—'));
+  bits.push('守卫 ' + (h.guard || '正常'));
+  bannerSub.textContent = bits.join(' · ');
+}
+
+document.getElementById('banner_x').addEventListener('click', () => {
+  dismissed = bannerKey;      // 只关这一次；原因变了会再弹
+  bannerEl.hidden = true;
+});
+
 let busy = false;
 async function tick() {
   if (busy) return;
@@ -275,8 +352,10 @@ async function tick() {
     const d = await r.json();
     if (d.err) throw new Error(d.err);
 
-    document.getElementById('dot').className = 'dot ok';
-    document.getElementById('state').textContent = '实时';
+    const bad = !!(d.health && d.health.level && d.health.level !== 'ok');
+    document.getElementById('dot').className = bad ? 'dot' : 'dot ok';
+    document.getElementById('state').textContent =
+      bad ? (d.health.level === 'down' ? '断网' : '异常') : '实时';
     document.getElementById('clock').textContent = new Date().toLocaleTimeString('zh-CN');
 
     const cpu = d.cpu.usage;
@@ -346,6 +425,7 @@ async function tick() {
     document.getElementById('t_sess').textContent = '↓' + fmtB(d.net.s_rx) + '  ↑' + fmtB(d.net.s_tx);
 
     renderPin(d.pin || [], d.t || 0);
+    renderHealth(d.health, d.t || 0);
 
     H.cpu.push(cpu); H.mem.push(d.mem.pct); H.conn.push(d.conn.n);
     H.wanRx.push(wan.rx); H.wanTx.push(wan.tx);

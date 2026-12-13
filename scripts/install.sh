@@ -85,12 +85,21 @@ cp "$HERE/wb-blackbox.sh"    /usr/libexec/wb-blackbox.sh
 cp "$HERE/wb-blackbox.init"  /etc/init.d/wb-blackbox
 cp "$HERE/wan-probe.sh"      /usr/libexec/wan-probe.sh
 cp "$HERE/probe-watchdog.sh" /usr/libexec/probe-watchdog.sh
+cp "$HERE/probe-watchdog.init" /etc/init.d/probe-watchdog
 cp "$HERE/portal-block.dsh"  /etc/portal-block.dsh
+# 伪装闸门（fail-closed）：没有它，UA3F 失效时 LAN 的原始流量会直接出校园口
+cp "$HERE/disguise-gate.sh"   /usr/libexec/disguise-gate.sh
+cp "$HERE/disguise-gate.init" /etc/init.d/disguise-gate
+cp "$HERE/disguise-gate.dsh"  /etc/disguise-gate.dsh
+cp "$HERE/boot-order.sh"      /usr/libexec/boot-order.sh
 chmod 755 /usr/libexec/campus-drcom.sh /usr/libexec/campus-guard.sh \
           /usr/libexec/wb-blackbox.sh /usr/libexec/wan-probe.sh \
-          /usr/libexec/probe-watchdog.sh \
+          /usr/libexec/probe-watchdog.sh /usr/libexec/disguise-gate.sh \
+          /usr/libexec/boot-order.sh \
           /etc/init.d/campus-drcom /etc/init.d/campus-guard \
-          /etc/init.d/wb-blackbox /etc/portal-block.dsh
+          /etc/init.d/wb-blackbox /etc/init.d/probe-watchdog \
+          /etc/init.d/disguise-gate \
+          /etc/portal-block.dsh /etc/disguise-gate.dsh
 
 say "写入凭据（0600，明文）"
 touch /etc/config/campus-drcom
@@ -164,10 +173,40 @@ uci -q set firewall.portal_block=include
 uci -q set firewall.portal_block.type='script'
 uci -q set firewall.portal_block.path='/etc/portal-block.dsh'
 uci -q set firewall.portal_block.reload='1'
+# 伪装闸门也挂成 include：fw3 每次 reload 都会把自建链清掉，
+# 只靠开机建一次的话，reload 之后闸门就静默消失（fail-open）。
+uci -q set firewall.disguise_gate=include
+uci -q set firewall.disguise_gate.type='script'
+uci -q set firewall.disguise_gate.path='/etc/disguise-gate.dsh'
+uci -q set firewall.disguise_gate.reload='1'
 uci -q commit firewall
 echo "  LAN -> $ACIP:$PPORT  REJECT（含 UA3F 前置旁路）"
 echo "  想让内网设备自己认证（或要看门户）就关掉："
 echo "    uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload"
+
+say "关闭空转服务的开机自启"
+# 这些服务装了、也 enable 过，但开机拉起来立刻退出（或根本起不来）：
+# 每次开机都在尝试、每次都在失败；排障时还会被当成"已部署"，误导判断。
+# 只 disable（删 /etc/rc.d 的符号链接），不卸载、不动二进制。
+IDLE_SVCS='mosdns tailscale zerotier shadowsocks-libev miniupnpd msd_lite p910nd wechatpush nettest'
+DISABLED_LIST=""
+for s in $IDLE_SVCS; do
+    [ -x "/etc/init.d/$s" ] || continue
+    if ls /etc/rc.d/S[0-9]*"$s" >/dev/null 2>&1; then
+        if /etc/init.d/"$s" disable >/dev/null 2>&1; then
+            echo "  disabled $s"
+            DISABLED_LIST="$DISABLED_LIST $s"
+        else
+            echo "  !! 停用 $s 失败"
+        fi
+    else
+        echo "  skip     $s（本来就没启用）"
+    fi
+done
+if [ -n "$DISABLED_LIST" ]; then
+    echo "  要恢复其中某个：/etc/init.d/<名字> enable"
+    echo "  本次停用：$DISABLED_LIST"
+fi
 
 say "应用网络"
 nohup /etc/init.d/network reload >/tmp/install_net.log 2>&1 &
@@ -182,6 +221,20 @@ else
 fi
 if iptables -t mangle -S PREROUTING 2>/dev/null | grep -q -- "--dport $PPORT"; then
     echo "  门户旁路已在 PREROUTING（排在 UA3F 之前）"
+fi
+
+say "启动伪装闸门（fail-closed）"
+# 顺序：firewall reload（include 建链，链底 DROP）→ 闸门进程判一轮 → 证明通过才开闸
+/etc/init.d/disguise-gate enable >/dev/null 2>&1
+/etc/init.d/disguise-gate restart >/dev/null 2>&1
+sleep 3
+sh /usr/libexec/disguise-gate.sh status 2>/dev/null | sed 's/^/  /'
+if iptables -C DISGUISE_GATE -j ACCEPT 2>/dev/null; then
+    echo "  闸门已开：UA3F 三重证明通过，LAN 正常转发"
+else
+    echo "  !! 闸门处于关闭态 —— LAN 现在上不了校园网"
+    echo "     这不是故障，是「伪装不可证就不放行」的预期行为。查原因："
+    echo "     sh /usr/libexec/disguise-gate.sh status"
 fi
 
 say "启动认证保活"
@@ -199,15 +252,26 @@ sleep 2
 if pgrep -f wb-blackbox.sh >/dev/null; then echo "  wb-blackbox: running"; else echo "  wb-blackbox: NOT running"; fi
 echo "  看现场: sh /usr/libexec/wb-blackbox.sh report"
 
-say "装探针看门狗（cron 每 5 分钟）"
+say "装探针看门狗（cron 每 5 分钟 + 开机 75s 补一轮）"
 # procd 只认"进程退出"，认不出"进程还在、循环卡死"——这一块靠心跳文件补。
-CRON_LINE='*/5 * * * * /usr/libexec/probe-watchdog.sh'
-( crontab -l 2>/dev/null | grep -v 'probe-watchdog\.sh'; echo "$CRON_LINE" ) | crontab -
+#
+# 闸门额外挂一条每分钟的 once：闸门是 fail-closed 的，它自己的进程一旦死掉，
+# 链就停在最后状态（关着 = 全内网断），而 procd 对"退出码 0"是不 respawn 的。
+# 这条 cron 让"闸门状态"每分钟跟一次现实，进程死不死都不会把内网焊死。
+CRON_WD='*/5 * * * * /usr/libexec/probe-watchdog.sh'
+CRON_GATE='* * * * * /usr/libexec/disguise-gate.sh once'
+( crontab -l 2>/dev/null | grep -vE 'probe-watchdog\.sh|disguise-gate\.sh'
+  echo "$CRON_WD"
+  echo "$CRON_GATE" ) | crontab -
 if crontab -l 2>/dev/null | grep -q 'probe-watchdog\.sh'; then
-    echo "  已写入 crontab"
+    echo "  已写入 crontab（看门狗 5min / 闸门自检 1min）"
 else
     echo "  !! crontab 写入失败，看门狗不会自动跑"
 fi
+# 开机补一轮：cron 在 S50 才起，第一轮实际落在开机后 0–5 分钟的随机位置，
+# 最坏情况是"服务起不来，5 分钟后才被发现"。这个 init 在开机 75s 补判一次。
+/etc/init.d/probe-watchdog enable >/dev/null 2>&1
+echo "  看管对象：campus-guard / diag-log / wb-blackbox / campus-drcom / disguise-gate"
 echo "  手工查一轮: sh /usr/libexec/probe-watchdog.sh -v"
 
 say "认证结果"
@@ -250,7 +314,13 @@ else
     echo "    /etc/init.d/network reload"
 fi
 
+say "统一开机顺序"
+# 顺序散在 6 个 init 里，且 ua3f 是 opkg 装的 —— 一次升级就把 START=99 写回去，
+# 于是开机时 LAN 的原始流量会先于伪装出网。这里强制一遍（幂等，升级后可重跑）。
+sh /usr/libexec/boot-order.sh 2>/dev/null | sed 's/^/  /'
+
 say "完成"
-echo "  日志: logread | grep -E 'campus-drcom|campus-guard'"
+echo "  日志: logread | grep -E 'campus-drcom|campus-guard|disguise-gate'"
 echo "  回滚: uci set network.campus.metric='10'; uci commit network; /etc/init.d/network reload"
 echo "  门户屏蔽: uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload"
+echo "  闸门强制开（不推荐）: uci set firewall.disguise_gate=''; uci commit firewall; iptables -F DISGUISE_GATE; iptables -A DISGUISE_GATE -j ACCEPT"

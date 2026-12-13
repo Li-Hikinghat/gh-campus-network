@@ -76,7 +76,7 @@ probe() {
     # 读方：campus-guard 每 20s 会把结果写进共享缓存，这里 25s 内直接复用，
     # 免得三个守护脚本各探一次同一个 generate_204（见 wan-probe.sh）
     command -v wan_probe_shared >/dev/null 2>&1 && {
-        wan_probe_shared "$PROBE_URL" 6 25
+        wan_probe_shared "$PROBE_URL" 6 35
         return
     }
     curl -s -m 6 -o /dev/null -w '%{http_code}' "${PROBE_URL%% *}" 2>/dev/null

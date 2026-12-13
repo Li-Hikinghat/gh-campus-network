@@ -312,10 +312,11 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 真断了怎么办：查物理链路和 DHCP 租约（`ip -4 addr show br-campus`、`ip route show default`），链路回来后 netifd 自己会把默认路由放回去，脚本下一轮就记 `RECOVERED`。**不要**手工 `ip route add default` 硬顶——那是临时遮住症状。
 
 
-**四个守护脚本共用一次探测**（`scripts/wan-probe.sh`）。`campus-guard`(20s)、`diag-log`(30s)、`wb-blackbox`(60s)、`campus-drcom`(60s) 原本各探一次同一个 `generate_204`，合计 420 次/小时，而结果本来就该是同一个。现在把"探"和"用"拆开：
+**四个守护脚本共用一次探测**（`scripts/wan-probe.sh`）。`campus-guard`(12–28s 随机)、`diag-log`(30±10s 随机)、`wb-blackbox`(60s)、`campus-drcom`(60s) 原本各探一次同一个 `generate_204`，合计 420 次/小时，而结果本来就该是同一个。现在把"探"和"用"拆开：
 
 ```sh
 cp scripts/wan-probe.sh /usr/libexec/wan-probe.sh && chmod 755 /usr/libexec/wan-probe.sh
+cp scripts/urandom.sh /usr/libexec/urandom.sh && chmod 755 /usr/libexec/urandom.sh   # 真随机节拍
 ```
 
 | 角色 | 谁                                        | 调用                            | 行为                                                |
@@ -326,25 +327,56 @@ cp scripts/wan-probe.sh /usr/libexec/wan-probe.sh && chmod 755 /usr/libexec/wan-
 - 参数是**地址列表**不是单个 URL：`urls=$(wan_probe_urls)`，值形如 `"主 备"`（见第 2 步）
 - 缓存按**主地址**比对，不同主地址不共享（避免把 A 的结果当 B 的）
 - 写方挂了 → 缓存过期 → 读方自动回落到自己探，**不会静默失效**
-- 实测：缓存时间戳严格按 20s 步进（只有 guard 在写），三个读方都不再发请求
+- 实测：缓存时间戳在 **12–28 s 之间不规则跳动**（只有 guard 在写），三个读方都不再发请求
 - **`campus-drcom` 只让"周期检查"共享**。两处必须真探，吃缓存会答错题：
-  - `login()` 里那句 `p=$(probe)`：问的是"我刚提交的登录生效了吗"，缓存里是 20s 前的 302
+  - `login()` 里那句 `p=$(probe)`：问的是"我刚提交的登录生效了吗"，缓存里是上一轮的 302
   - `campus-drcom.sh once`：一次性判定，没有"上一轮"可复用
-  - 其余场景和 guard 探的是同一个 URL、同一条默认路由，20s 内的结果就是同一件事
-- 判定共享是否真生效：看缓存时间戳是否**严格 20s 步进**。若读方也在写，步进会变成 20/40/60 交替
+  - 其余场景和 guard 探的是同一个 URL、同一条默认路由，一轮之内的结果就是同一件事
+- 判定共享是否真生效：看缓存时间戳的步进是否都落在 guard 的随机区间里（12–28 s）。**出现 5–10 s 的密集段**说明 guard 正在连续失败重试；步进变成固定 20/40/60 的整齐交替，则说明某个读方也在写
+
+**"有网 / 没网"的判定收在一个文件里**（`scripts/net-state.sh`，2026-12-13 新增）。上面统一了"探一次"，但"码 → 结论"原先还是各写各的，历史上真出过两次事故：`netguard` 把 302 当断网去回滚拓扑、看门狗把"探针坏了"当"网断了"摘路由。现在把结论也收成一处，四个状态：
+
+| 状态 | 触发 | 含义 | 谁能拿它做判断 |
+|---|---|---|---|
+| `online` | `204` | 线路通、已认证 | 任何"必须出网"的事 |
+| `captive` | `302` / `200` | 线路通、被门户劫持 | **不能**出网，要催登录 |
+| `offline` | `000`/超时/无默认路由/guard 已标 degraded | 真不通 | 只能报障 |
+| `unknown` | 探测库缺失、无探测地址 | 判不了 | **什么推断都不要做** |
+
+```sh
+cp scripts/net-state.sh /usr/libexec/net-state.sh && chmod 755 /usr/libexec/net-state.sh
+/usr/libexec/net-state.sh -g        # online / captive / offline / unknown（退 0/2/1/3）
+/usr/libexec/net-state.sh -j        # {"state":"online","code":"204","age":"3","source":"cache"}
+```
+
+```sh
+. /usr/libexec/net-state.sh
+net_state                                # 刷新；之后读 $NET_STATE / $NET_CODE / $NET_SOURCE
+net_is_online && do_it                   # 只认 online
+net_wait online 120 || echo "还没网"      # 等，超时 124
+```
+
+- **不要自己 `curl generate_204`**：多一个探测器就多一份"探针坏了"，而且会和 `campus-guard` 的结论打架——打架时没法判断谁对。
+- 判据顺序是"先便宜后贵"：无默认路由直接判 → 缓存 ≤40s 直接用 → 过期才自己探（原子写回缓存）。
+- `unknown` 不触发任何动作。它持续出现说明 UCI 探测地址或 `wan-probe.sh` 坏了，要单独修，别让下游各自兜底。
+- 完整契约（四态理由、变量表、新增模块写法、已知边界）见 `reference/net-state.md`。
+- **节拍为什么要随机**、以及一台真实小米设备实测下来"根本不做周期探测"的证据，见 `reference/probe-cadence.md`。
+- 已接入的模块：`dns-pin.sh`（非 `online` 直接跳过本轮，面板保持上一轮数据）。
 
 装完这一套后，路由器上"持续对外探测"的进程就是下面这些（排查异常流量时按这张表对）：
 
 | 进程               | 间隔                                      | 目标                                                                           | 用途                   |
 | ------------------ | ----------------------------------------- | ------------------------------------------------------------------------------ | ---------------------- |
-| `campus-guard.sh`  | 20s                                       | `generate_204`（主备顺序，主挂才探备）                                         | 出口看门狗（**写方**） |
-| `diag-log.sh`      | 30s                                       | 复用缓存 + `nslookup www.baidu.com 223.5.5.5`                                  | 诊断日志（可选）       |
+| `campus-guard.sh`  | 12–28s 真随机（失败 5–10s，degraded 20–40s） | `generate_204`（主备顺序，主挂才探备）                                         | 出口看门狗（**写方**） |
+| `diag-log.sh`      | 30±10s 真随机                              | 复用缓存 + `nslookup www.baidu.com 223.5.5.5`                                  | 诊断日志（可选）       |
 | `campus-drcom.sh`  | 60s（失败退避至 1800s）                   | 复用缓存（登录后确认、`once` 才真探）                                          | 认证保活               |
 | `wb-blackbox.sh`   | 60s                                       | 复用缓存                                                                       | 故障取证触发           |
-| `dns-pin.sh`       | cron 1min / 实跑 2–6min，00:00–07:59 静默 | 各域名 `https://<host>/robots.txt`（HEAD）                     | DNS 钉住               |
+| `dns-pin.sh`       | cron 1min / 实跑 2–6min，00:00–07:59 静默 | 各域名 `https://<host>/robots.txt`（HEAD）；**无网时 0 次**                     | DNS 钉住               |
 | `ntpd`             | 64s→1024s 退避                            | 腾讯/阿里/国家授时 NTP                                                         | 时钟                   |
 
-合计仍是约 540 次/小时（guard 180 + diag 120 + dns-pin 60–180 + ntpd 15）。
+合计约 540 次/小时（guard 180 + diag 120 + dns-pin 60–180 + ntpd 15）；**断网期间 dns-pin 这一档归零**。
+
+`net-state.sh` 自身不发周期性请求：缓存 ≤40s 直接用，只有写方卡死时才会补一次（≤1 次/轮）。
 
 > **已删除：校园口独立探测（`p_cam` / `/tmp/campus-probe.ip` / `wan_probe_campus`）。**
 > 那套东西存在的唯一理由是"回退态下默认路由不在校园口，必须把探测 IP 钉成 `/32` 才能从校园口发出去"。
@@ -360,7 +392,7 @@ cp scripts/wan-probe.sh /usr/libexec/wan-probe.sh && chmod 755 /usr/libexec/wan-
 | 进程**退出**                                           | procd `respawn`     | 秒级                 | 崩溃后没人管                                                                   |
 | 崩溃**够多次**后 procd 放手                            | `probe-watchdog.sh` | ≤5 分钟              | 服务永久躺着，网络"看着正常"直到下次断网                                       |
 | 进程还在但**循环卡死**                                 | `probe-watchdog.sh` | ≤5 分钟              | 门户一踢人就没救，且日志里毫无异常                                             |
-| **探测端点本身挂了**（`connect.rom.miui.com` 404/503） | 主备顺序探测        | ≤20s（下一轮就切备） | 探针坏被判成"断网"：记假 strike、keeper 反复重登录白刷门户风控 |
+| **探测端点本身挂了**（`connect.rom.miui.com` 404/503） | 主备顺序探测        | ≤28s（下一轮就切备） | 探针坏被判成"断网"：记假 strike、keeper 反复重登录白刷门户风控 |
 
 最后一条最阴：进程全活着、日志全正常，但判断依据本身失效了。**进程健康不等于判据健康**——这也是为什么探测地址必须有备选，且地址要能从 UCI 改（见第 2 步）。
 
@@ -368,10 +400,12 @@ cp scripts/wan-probe.sh /usr/libexec/wan-probe.sh && chmod 755 /usr/libexec/wan-
 
 ```sh
 cp scripts/probe-watchdog.sh /usr/libexec/probe-watchdog.sh
-chmod 755 /usr/libexec/probe-watchdog.sh
+cp scripts/probe-watchdog.init /etc/init.d/probe-watchdog
+chmod 755 /usr/libexec/probe-watchdog.sh /etc/init.d/probe-watchdog
 ( crontab -l 2>/dev/null | grep -v 'probe-watchdog\.sh'
   echo '*/5 * * * * /usr/libexec/probe-watchdog.sh' ) | crontab -
-sh /usr/libexec/probe-watchdog.sh -v      # 手工查一轮
+/etc/init.d/probe-watchdog enable          # 开机 75s 补一轮（cron 要等开机后 0–5 分钟）
+sh /usr/libexec/probe-watchdog.sh -v        # 手工查一轮
 ```
 
 判据是**心跳**不是"进程在不在"——每个长驻探针每轮无条件刷新 `/tmp/<名字>.hb`（epoch 秒），`diag` 日志里 `pcage=` 就是共享缓存的年龄，用来从读方视角看写方还活着没：
@@ -379,7 +413,9 @@ sh /usr/libexec/probe-watchdog.sh -v      # 手工查一轮
 - `pcage` ≤25 → 复用了缓存，写方正常
 - `pcage` 明显更大 → 这行是自己探的，写方可能卡住了
 
-默认监视 `campus-guard`(max 180s)、`diag-log`(180s)、`wb-blackbox`(420s)；要改就写 `/etc/probe-watchdog.conf`，每行 `服务名 心跳文件 最大年龄秒`。三条保护：**没 `enable` 的服务不管**（那是人主动停的）、**同一服务 10 分钟内只重启一次**（防抖动放大成风暴）、**心跳文件还没出现先等 3 轮**（刚启动的正常现象，不然会和 procd 抢着重启）。
+默认监视五个：`campus-guard`(max 180s)、`diag-log`(180s)、`wb-blackbox`(420s)、**`campus-drcom`(120s)**、**`disguise-gate`(180s)**；要改就写 `/etc/probe-watchdog.conf`，每行 `服务名 心跳文件 最大年龄秒`。三条保护：**没 `enable` 的服务不管**（那是人主动停的）、**同一服务 10 分钟内只重启一次**（防抖动放大成风暴）、**心跳文件还没出现先等 3 轮**（刚启动的正常现象，不然会和 procd 抢着重启）。
+
+> `campus-drcom` 是 2026-12 补进来的：它才是真正维持上网的进程，此前既没心跳也不在名单里——它卡死时 procd 看不见（进程还在）、看门狗也看不见，表现是"一切正常，直到门户踢人，然后整夜断网"。它退避最长 1800s，所以**不能直接 `sleep`**（心跳会一直过期，被 10 分钟节流反复误杀），脚本里改用 `nap` 分片睡眠，每 30s 刷一次心跳——心跳表达的是"循环还在推进"，而不是"循环刚好走完一轮"。
 
 **看门狗只解决"现在能不能上网"，不解决"昨晚为什么断"。** 装个黑匣子：
 
@@ -492,6 +528,97 @@ uci commit firewall && /etc/init.d/firewall reload
 
 验证：`tcpdump -i <wan> -c 5 -nn -vv 'tcp[tcpflags]&tcp-syn!=0'` 里不应出现 `timestamp`，且 TTL=64。
 IPID 无法改写（内核无 `xt_IPID`/`NET_ACT_PEDIT`），实测每条流随机，与普通手机一致，可接受。
+
+## 第 6.5 步：伪装闸门（UA3F 失效就断网，别让原始指纹出门）
+
+第 6 步解决"改得够不够像"，这一步解决**"没改成的时候会不会漏"**。
+
+UA3F 失效有两类结局，只有一类会付代价：
+
+| 失效形态 | 后果 |
+| --- | --- |
+| 规则在、进程没了 | 包转到没人听的 `:1080`，黑洞化，**不漏** |
+| **规则不在了** | LAN 原始 TCP 直接出校园口 → 多设备指纹 → **封号 5 分钟** |
+
+第二类有三个真实窗口：开机时 ua3f 起得比转发晚、`/etc/init.d/ua3f restart` 的规则重建、`mangle` 被 flush / `firewall reload` 之后的空档。
+
+```sh
+cp scripts/disguise-gate.sh   /usr/libexec/disguise-gate.sh
+cp scripts/disguise-gate.init /etc/init.d/disguise-gate
+cp scripts/disguise-gate.dsh  /etc/disguise-gate.dsh
+chmod 755 /usr/libexec/disguise-gate.sh /etc/init.d/disguise-gate /etc/disguise-gate.dsh
+
+# 挂成 fw3 include：每次 reload 重建链（自建链会被 fw3 清掉）+ 立即判一轮
+uci set firewall.disguise_gate=include
+uci set firewall.disguise_gate.type='script'
+uci set firewall.disguise_gate.path='/etc/disguise-gate.dsh'
+uci set firewall.disguise_gate.reload='1'
+uci commit firewall
+
+/etc/init.d/firewall reload                  # include 建链（链底 DROP = 默认关）
+/etc/init.d/disguise-gate enable
+/etc/init.d/disguise-gate restart
+sleep 3
+sh /usr/libexec/disguise-gate.sh status      # 五条证明 + 闸门开/关
+```
+
+正常时应看到 `probe: proc=1 pre=1 out=1 tproxy=1 port=1` 且 `gate: open`。看到 `gate: closed` 不是故障，是"证不出来就不放行"——先看 `reason:`。
+
+五条证明缺一不可，都只看本地表，不发包：
+
+1. `pidof ua3f`
+2. `mangle PREROUTING` 有 `-j UA3F`（锚定行尾，不会把 `UA3F_OUTPUT` 算进来）
+3. `mangle OUTPUT` 有 `-j UA3F_OUTPUT`（本机出站也要改写，否则露 Linux 指纹）
+4. 存在 `--on-port 1080` 的 TPROXY 规则
+5. `:1080` 在 `LISTEN`（读 `/proc/net/tcp*`）
+
+**极性是默认关**：链底恒 `DROP`，健康才在链首插 `ACCEPT`。所以任何 reload/重启窗口都是 fail-closed。
+
+**两道保险，缺一不可**（都是 2026-12-13 一次真实断网换来的）：
+
+```bash
+# ① 规则快照自愈：UA3F 的链整体消失、但进程还在 -> 按快照补回去，不重启 ua3f
+ls -la /etc/ua3f.mangle.snapshot        # 健康时自动生成，29 行
+# ② cron 每分钟自检：闸门进程死了也不会把内网焊死（procd 对"退出码 0"不 respawn）
+crontab -l | grep disguise-gate          # 应有 * * * * * /usr/libexec/disguise-gate.sh once
+```
+
+当天踩的坑：闸门守护进程静默退出 → 链停在 `DROP` → 内网黑了 9 分钟，`gate: closed` 但 `reason: 全部通过`。**看到"证不出来却关着"或"全通过却关着"，先看进程在不在**：`pidof -s` 没有就 `/etc/init.d/disguise-gate restart`。
+
+三条要记住的：
+
+- **关闸不影响认证**：`campus-guard`/`campus-drcom` 走 `OUTPUT`，不经过 `FORWARD`。闸门关着时认证照常、日志照常，只是内网设备上不了网。
+- **绝不自动重启 ua3f**：那会连带掉认证 4–6 分钟。修一个"规则丢了"不值得制造一次真实掉线。
+- **管不到透明 AP**（`ra0` 二层桥进 `br-campus`，`bridge-nf-call-iptables=0`），也**管不到 UDP/QUIC**（UA3F 只终结 TCP）。原文 §5.5 有完整边界清单。
+
+回滚：
+
+```sh
+uci delete firewall.disguise_gate; uci commit firewall
+/etc/init.d/disguise-gate disable; /etc/init.d/disguise-gate stop
+iptables -D FORWARD -i br-lan -o br-campus -j DISGUISE_GATE 2>/dev/null
+iptables -F DISGUISE_GATE; iptables -X DISGUISE_GATE
+```
+
+## 第 6.6 步：开机顺序（一处定义，升级后重跑）
+
+顺序不统一会出两个真问题：**ua3f 起得比转发晚**（开机那几秒原始流量出网）、**看门狗比被看管的进程起得晚**（起不来时要等 5 分钟）。
+
+```sh
+cp scripts/boot-order.sh /usr/libexec/boot-order.sh && chmod 755 /usr/libexec/boot-order.sh
+sh /usr/libexec/boot-order.sh --dry-run     # 先看会改什么
+sh /usr/libexec/boot-order.sh               # 执行
+```
+
+目标顺序：`disguise-gate(40) → diag-log(93) → probe-watchdog(94) → campus-guard(95) → campus-drcom(96) → ua3f(99)`。
+
+**ua3f 必须留在 99，不要提前。** 2026-12-13 实测：把它提到 39 之后，开机 20 分钟内网全断——不是 fw3 reload 冲掉了规则（单独验证过 reload 不清 UA3F 链），而是 **ua3f 在 S39 太早、自己没把规则建出来**（开机 +7 s 时 1080 还没监听，之后进程起来了但 mangle 里始终没有它的链）。S99 排在那次 `ifup of campus` 触发的 reload 之后，规则能活下来。
+
+真要让 ua3f 更早，前提是闸门已经具备按快照重放规则的能力（`/etc/ua3f.mangle.snapshot`，见第 6.5 步），并且要接受"规则缺失时闸门会把内网一起关掉"这个后果。
+
+**UA3F 是 opkg 装的，一次 `opkg upgrade` 就把 `START=99` 写回去**，于是 LAN 的原始流量会先于伪装出网。升级 UA3F 之后**必须重跑一次**这个脚本。它幂等，只改 `START` 并重建 `rc.d` 符号链接；`--dry-run` 可以先看。
+
+脚本只动"本来就 enable 着"的服务——改顺序不会顺手把一个 disabled 的服务打开。
 
 ## 第 7 步：WiFi（MTK 原厂驱动才有这些问题）
 
@@ -649,6 +776,29 @@ sh monitor/install.sh
 LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量；有 eMMC/U 盘时再加硬盘卡（读写速率、容量、健康度）。
 装了 DNS 钉住（第 11 步）时还会多一张 **DNS 钉住** 卡：每域名一行（域名 · 当前地址），右侧只有状态——`正常` 绿、`直连` 红，超过 20 分钟没更新标「已过时」。
 
+### 断网原因横幅（2026-12-13 加）
+
+页面顶部有一条**只在异常时出现**的横幅：大字号写"为什么上不了网"，下面一行是判据细节，右下角带"已持续 X 分 · 闸门 open/closed · 探测 204 · 守卫 normal"。恢复正常后**自动消失**，也可以点右侧 `×` 手动关掉（只关这一次；原因变了或进入新一轮故障会再弹）。
+
+判定不在前端做，全部在 `/usr/libexec/monitor-health.sh` 里，页面只负责显示。**这样"为什么没网"只有一处口径**——面板、`sh /usr/libexec/monitor-health.sh` 手工排查、以后要加的告警，看到的都是同一句话。
+
+判定顺序（先命中先返回，因为下面几件事经常同时成立，用户最需要的是最上游那个）：
+
+| 优先级 | 条件 | 横幅 |
+| --- | --- | --- |
+| 1 | 闸门 `gate=closed` | 伪装层没在工作 / 伪装失效，**内网已被主动切断**（`detail` 里带五条证据缺了哪条） |
+| 2 | 探针 `offline` | 校园网断线（带 code 与结论年龄） |
+| 3 | 探针 `captive` | 校园网未认证，campus-drcom 正在退避重试 |
+| 4 | `campus-guard` 有 degraded 标记 | 出口连续 3 次探测失败 |
+| 5 | 都正常 | 不显示 |
+
+第 1 条排最前是有原因的：闸门关着时**路由器自己是有网的**（探测走 OUTPUT），只有客户端上不了，最容易被人当成"路由器坏了"。横幅会直接说明是"主动切断"，而不是让人去查网线。
+
+两个实现细节，改的时候别踩：
+
+- **必须显式写 `.banner[hidden]{display:none}`**。`.banner{display:flex}` 是作者样式，会盖掉 `[hidden]` 的默认 `display:none`，否则"隐藏"之后页面上留一个空的红色框（实测踩过，截图里一眼就能看出来）。
+- **`net-state` 要在后台刷**：它在缓存过期时会自己 curl 一次，直接在 1 秒循环里调会把整个采集卡住（现象：`up` 字段不动、页面全变"—"）。做法是 `( sh net-state.sh -j > tmp && mv ... ) &`，健康判定只读上一次的结果。
+
 **六个必踩的坑**：
 
 1. **不要用亚秒 sleep**：busybox 的 `sleep` 不认小数，`usleep` 往往没编进去，`timeout 0.3` 也只认整秒。
@@ -728,7 +878,7 @@ printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' 
 4. 开了 UA3F 时本机所有 TCP 都被它终结，`%{time_connect}` 只有 1–2 ms（到路由器的距离），**不能用它判断目标可达**；探针必须带 `--resolve` 发完整 HTTPS。
 5. **探针必须小**：`GET 首页` / `manifest.json` 在被限速的线路上（实测 40–50 KB/s）会在超时内跑不完，被误判成"不可达"，于是每轮重钉一次 + 一次 dnsmasq HUP，形成抖动。`probe()` 现在是**先 HEAD、失败再 GET 前 1 KB**，只判可达性不看状态码；超时用 `DNS_PIN_PROBE_TIMEOUT`（默认 8 s）调。同一 IP 实测：`HEAD /robots.txt` 0.18 s，`GET /manifest.json` 6 s 超时。
 
-**节拍**：cron 每分钟唤醒，脚本内部随机 2–6 分钟跑一轮（固定节拍比流量本身更容易被识别）；**00:00–07:59 静默**，夜间失效不修，08:00 第一轮再管；锁超过 10 分钟视为残留自动清理。
+**节拍**：cron 每分钟唤醒，脚本内部用 **真随机 120–360 s**（`/usr/libexec/urandom.sh`，不是 `awk srand(时间)`——种子可预测等于没有随机）门控，到点才真正探测，没到点直接退出（一次 `date` 的开销）；**00:00–07:59 静默**，夜间失效不修，08:00 第一轮再管；锁超过 10 分钟视为残留自动清理。
 
 **连续失败才回落**：一轮全不通就解绑，会让 `github.com` 这类站点在抖动时反复「解绑 → 回落上游 → 再钉回」（实测同一 IP 在 17:05 被解绑、17:19 又钉回去）。现在要求**连续 3 轮**全部候选不可达才 `state_del` + 退避 600 秒；前两轮保持钉住旧地址不动，面板显示「异常」而不是「正常」。代价是阈值内该域名仍指向死 IP（本来也不通），换来的是不为了上游那点概率把好地址扔掉。阈值用 `DNS_PIN_FAIL_ROUNDS` 调。
 
@@ -775,6 +925,22 @@ ubus call service list '{}' | grep -E '^\s{1,8}"[a-z0-9_-]+": \{$'
 
 `ubus` 里只剩一个名字、`instances` 是空对象的，就是"开机跑一遍就退"的。要么 `disable`、要么查为什么起不来——**别让它们留着冒充"已部署"**。
 
+一次收掉（只删 `rc.d` 符号链接，不卸载、不动二进制；想恢复 `enable` 一条就行）：
+
+```sh
+for s in mosdns tailscale zerotier shadowsocks-libev miniupnpd msd_lite p910nd wechatpush nettest; do
+    [ -x /etc/init.d/$s ] || continue
+    if ls /etc/rc.d/S[0-9]*$s >/dev/null 2>&1; then
+        /etc/init.d/$s disable >/dev/null 2>&1 && echo "disabled $s"
+    else
+        echo "skip     $s（本来就没启用）"
+    fi
+done
+ls -1 /etc/rc.d/ | sed 's/^[SK][0-9]*//' | sort -u | head -40   # 复查还剩哪些 S 链接
+```
+
+`install.sh` 里也是同一个列表（`IDLE_SVCS`），装的时候就顺手停掉。这条清单来自一台真实设备的 `ubus call service list` + `ps` 交叉比对，**不是照着包名猜的**——`miniupnpd` 停了之后 `zone_wan_input` 里那条 `-j MINIUPNPD` 会指向空链，无害。
+
 **② `appfilter` / `oafd`：关着的功能还在吃资源**
 
 ```sh
@@ -802,7 +968,14 @@ ls -la /usr/libexec/*dns-pin*                   # 谁还在
 rm -f /usr/libexec/wb-dns-pin.sh /usr/libexec/wb-dns-pin-v3.sh
 ```
 
-同理，`/etc/dns-pin.env` 把状态文件指到 `/etc/wb-pin.*` 时，**注释里"落 /tmp 不磨闪存"的说法就不成立了**——那四个文件都在闪存上，每次改钉住都会写盘。知道就行，不必改（写频率很低）。
+同理，`/etc/dns-pin.env` 改写路径时注意**介质不是一回事**：`state` / `hosts` / `pool` 从默认的 `/etc/dns-pin.*` 换成 `/etc/wb-pin.*` 只是**改名，仍在 overlay（闪存）**，这是刻意的——`dnsmasq` 的 `addnhosts` 指向 `hosts` 文件，启动时文件不存在要么告警要么就没有任何钉住记录；且重启后要等 2–6 分钟才有第一轮探测，这段窗口内所有域名都回落上游解析。
+
+真正落在 tmpfs 的只有运行期文件：`status` / `log` / `lock` / `sched` / `skip` / `fail`（脚本第 40–45 行的默认值），重启即清，失败计数归零正好等于"重新开始数"。
+
+写入量实测（2026-12 现场，6 个域名）：1.8 次重建/小时、单次约 1 KB（`hosts` ≈255 B + 必要时 `state`/`pool`）→ **约 45 次/天、50 KB/天以内**，对 943 MB overlay 属噪声级。**不必为了省写入把 `state` 迁到 `/tmp`**，代价是重启后几十分钟的回落窗口。
+
+> "落 `/tmp` 不磨闪存"这句话只适用于 panel 的 JSON 和上面那 6 个运行期文件。别把它写成"dns-pin 的 state 在 /tmp"——2026-12-12 的审计报告就是这么误引的（脚本第 36–39 行默认值本来就是 `/etc`）。
+
 
 **④ 抓包与临时文件：最占内存的往往是 `/tmp` 里忘了删的 pcap**
 

@@ -8,6 +8,10 @@
 # 但备用出口一旦不存在（没连热点 / 热点关了），这条 ip route del 删掉的就是
 # **唯一的默认路由**——不是"接管"，是全网断。现在只标记状态 + 记日志：
 # 链路回来时 netifd/DHCP 自己会把路由恢复，脚本负责如实报告，不负责改路由。
+#
+# 2026-12-13 节拍：固定 20 s 改成真随机三段式（稳态 12–28 / 疑似断网 5–10 /
+# degraded 20–40），依据是对真实小米设备的实测——它的探测是事件驱动的，
+# 空闲时不发；路由器没有事件可等，只能取"不规则 + 失败收紧"这个形状。
 
 CHECK_HOST=connect.rom.miui.com
 CHECK_PATH=/generate_204
@@ -15,7 +19,22 @@ CAMPUS_IF=eth0.2          # 每轮会被 netifd 的实际 l3_device 覆盖
 STATE=/tmp/campus-guard.state   # 存在 = degraded（纯标记，不影响路由）
 # 心跳：每轮无条件刷新，probe-watchdog.sh 靠它区分"活着"和"活着但卡死"
 HB=/tmp/campus-guard.hb
-INTERVAL=20
+# 节拍：2026-12-13 起不再固定 20 s，改成"手机式"——稳态慢而散、疑似断网时收紧。
+# 依据是一台真实小米设备（REDMI，MIUI）在本内网的实测：5 分钟内对
+# connect.rom.miui.com 零请求，只有业务流量；它的连通性探测是**事件驱动**
+# （联网/亮屏/换网时探），在"已验证"状态下不做固定周期复检。
+# 路由器不能真做成事件驱动（没人给它发事件），所以取其"形状"：
+#   稳态       12–28 s 真随机（均值约 20，与原来检测延迟相当，但不再是精确步进）
+#   连续失败 1–2 次   5–10 s 紧探（手机在疑似断网时也是重试变密）
+#   已标 degraded    20–40 s 慢观察（继续盯，但不必密集）
+# 想更接近手机（例如稳态 10–30 分钟）也能改：改下面三个区间即可，但必须先提高
+# 四个读方的缓存 TTL，否则它们会各自回落到自探，净请求反而变多、结论还可能打架。
+GUARD_OK_MIN=${GUARD_OK_MIN:-12}
+GUARD_OK_MAX=${GUARD_OK_MAX:-28}
+GUARD_FAST_MIN=${GUARD_FAST_MIN:-5}
+GUARD_FAST_MAX=${GUARD_FAST_MAX:-10}
+GUARD_DEG_MIN=${GUARD_DEG_MIN:-20}
+GUARD_DEG_MAX=${GUARD_DEG_MAX:-40}
 DEAD_LIMIT=3
 AUTH_COOLDOWN=180
 
@@ -27,6 +46,28 @@ log() { logger -t campus-guard "$*"; }
 # 出口探测结果共享：本脚本是"写方"，每轮真探并写缓存；
 # diag-log / wb-blackbox / campus-drcom 是"读方"，直接复用，不再重复请求同一 URL。
 . /usr/libexec/wan-probe.sh 2>/dev/null
+
+# 真随机节拍：熵源 /dev/urandom（见 urandom.sh）。
+# 拿不到熵就退固定 20 s，**绝不退回 $RANDOM / srand(时间)**——那种"随机"是周期序列。
+. /usr/libexec/urandom.sh 2>/dev/null
+
+# 按状态取下一个间隔：degraded 慢、有失败未降级紧、其余稳态
+next_gap() {
+    _min=$GUARD_OK_MIN; _max=$GUARD_OK_MAX
+    if [ "$DEGRADED" = 1 ]; then
+        _min=$GUARD_DEG_MIN; _max=$GUARD_DEG_MAX
+    elif [ "$dead" -gt 0 ]; then
+        _min=$GUARD_FAST_MIN; _max=$GUARD_FAST_MAX
+    fi
+    _g=""
+    if command -v urandom_range >/dev/null 2>&1; then
+        _g=$(urandom_range "$_min" "$_max" 2>/dev/null)
+    fi
+    case "$_g" in
+        ''|*[!0-9]*) _g=$GUARD_OK_MIN ;;
+    esac
+    printf '%s\n' "$_g"
+}
 
 # 探测地址来自 UCI（/etc/config/wan-probe），读不到就用库里的默认值。
 # 启动时解析一次 —— 改 UCI 后要 /etc/init.d/campus-guard restart 才生效。
@@ -69,7 +110,7 @@ attempt_auth() {
 }
 
 dead=0
-log "started on $(l3dev):${CAMPUS_IF} (interval ${INTERVAL}s, degraded after ${DEAD_LIMIT} strikes, route changes disabled)"
+log "started on $(l3dev):${CAMPUS_IF} (gap ${GUARD_OK_MIN}-${GUARD_OK_MAX}s random, ${GUARD_FAST_MIN}-${GUARD_FAST_MAX}s while failing, ${GUARD_DEG_MIN}-${GUARD_DEG_MAX}s when degraded; ${DEAD_LIMIT} strikes -> DEGRADED, route changes disabled)"
 if [ -f "$STATE" ]; then
     DEGRADED=1
     log "started in DEGRADED state (stale $STATE from before restart), will keep probing"
@@ -113,5 +154,5 @@ while :; do
             ;;
     esac
 
-    sleep "$INTERVAL"
+    sleep "$(next_gap)"
 done

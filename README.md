@@ -112,7 +112,7 @@ curl -s -b /tmp/ck \
    ┌────┴─────────────────────────────────────────┐
    │  UA3F (TPROXY :1080)                         │  ← 终结全部 TCP，改 UA、TTL=64、无 TS
    │  campus-drcom  (每 60s 探测，掉线自动重登)    │
-   │  campus-guard  (每 20s 探测，只标记不改路由)  │
+   │  campus-guard  (12–28s 随机探测，只标记不改路由)  │
    └────┬───────────────────────────────────────────┘
         │ eth0.2 (campus)
    校园网 10.x.x
@@ -152,7 +152,7 @@ curl -s -b /tmp/ck \
 | ----------------------- | ------------------------------------------------------------ | ------------------------------------------------------ |
 | **透明 AP**（2.4G 桥到校园口） | 校园 WiFi 慢到没法用，让同学各自认证、不共享账号          | 需端口允许多 MAC；客户端不受 UA3F 保护                 |
 | **状态面板**（`monitor/`）     | 软件源死了装不了 `luci-app-statistics`，但要实时 CPU/温度/网速 | 常驻 RSS ≈ 1.8MB，CPU ≈ 0%，JSON 落 `/tmp` 不磨闪存    |
-| **DNS 钉住**（`dns-pin.sh`）   | 站点时通时不通，实为解析到的多个边缘 IP 只有部分被黑洞      | 只对 **IP 级封锁**有效，SNI 封锁无效                   |
+| **DNS 钉住**（`dns-pin.sh`）   | 站点时通时不通，实为解析到的多个边缘 IP 只有部分被黑洞      | 只对 **IP 级封锁**有效，SNI 封锁无效；`state/hosts/pool` 在 `/etc`（跨重启保留），`status/log/lock/sched/skip/fail` 在 `/tmp` |
 | **断网黑匣子**（`wb-blackbox`）| 看门狗只管"现在能不能上"，不管"昨晚为什么断"                | 平时不写盘，出错才抓现场；有 ≥100G 分区才归档          |
 | **收敛暴露面**（§5.2）         | 一次 nmap 就能看出这是台 `ImmortalWrt` 路由器               | 改完 LuCI 只能从 LAN 访问                              |
 
@@ -244,7 +244,7 @@ uci commit campus-drcom
 
 该时段只探测（约每 5 分钟一次）、不登录，07:00 后第一轮自动恢复；留空即关闭。**代价**：如果学校其实只是零点踢下线、夜里网络可用，开了静默就会让你整夜掉线——所以先观察一晚再决定。
 
-组件在真宵禁期间的行为：`campus-guard` 连续 3 次探测失败（约 60s）标 `degraded` 并记一条日志，之后继续每 20s 探测、不再动路由；`campus-drcom` 退避 10s→600s，连续失败 8 次后拉长到 1800s。
+组件在真宵禁期间的行为：`campus-guard` 连续 3 次探测失败（12–28s 一轮，约 40–90s）标 `degraded` 并记一条日志，之后继续按 20–40s 随机探测、不再动路由；`campus-drcom` 退避 10s→600s，连续失败 8 次后拉长到 1800s。
 
 两个补充：
 
@@ -354,6 +354,89 @@ sh tools/distrust-ca.sh emSign --apply  # 执行（自动备份，可重复执�
 
 > 处置原则：**先确认锚点是谁**，能删的删，删不得的明确记为已知风险，别为了看起来干净去删一个承担半个互联网的根。
 
+### 5.5 伪装闸门：UA3F 一旦不可证，就不放行
+
+§5 和 §5.1 讲的是"伪装能改多少"。这一节讲**伪装失效的那几秒钟会发生什么** —— 那才是真正会付出代价的地方。
+
+#### 失效的两种结局，只有一种致命
+
+| 失效形态 | 现象 | 后果 |
+| --- | --- | --- |
+| TPROXY 规则还在、ua3f 进程没了 | 包被转到没人监听的 `:1080` | 连接黑洞化，**不漏**——校园口什么都看不到 |
+| **TPROXY 规则不在了** | LAN 原始 TCP 直接出校园口 | 同一 IP 上同时出现 Windows / Linux / 手机指纹 = 多设备 → **封号 5 分钟** |
+
+第二种才是要防的。它有三个真实的发生窗口：**开机时 ua3f 起得比转发晚**、**`/etc/init.d/ua3f restart` 的规则重建窗口**、**`mangle` 被 flush 或 firewall reload 之后的空档**。
+
+#### 做法：不猜，去证
+
+`disguise-gate.sh` 每 15 s 做一次**三重证明**，五条全过才算"伪装生效"：
+
+1. `pidof ua3f` —— 进程在
+2. `mangle PREROUTING` 有 `-j UA3F`（精确锚定行尾，不会把 `UA3F_OUTPUT` 算进来）
+3. `mangle OUTPUT` 有 `-j UA3F_OUTPUT`（路由器自己的出站也要改写，否则本机 TCP 露出 Linux 指纹）
+4. `mangle` 里有 `--on-port 1080` 的 TPROXY 规则（规则在、但端口写错，等于没在）
+5. `:1080` 在 `LISTEN`（读 `/proc/net/tcp*`，不起子进程）
+
+任一条不成立 → 在 `FORWARD` 的独立链 `DISGUISE_GATE` 里落 `DROP`，`br-lan → br-campus` 的转发全丢。
+
+**为什么用 DROP 而不是 REJECT**：DROP 让内网设备立刻表现为"连不上"，REJECT 会让浏览器卡在等待；反正都不通，DROP 更省事，也少一类 ICMP 指纹。
+
+#### 三个刻意的设计
+
+**① 极性是"默认关"。** 链底恒为 `DROP`，只有证明通过才在链首插一条 `ACCEPT`。于是 `firewall reload`（自建链会被 fw3 清掉）之后的窗口是 fail-closed —— 少漏一个包，就少一次封号。`disguise-gate.dsh` 挂成 fw3 include（`reload=1`），每次 reload 重建链并**立刻**判一轮，健康就直接开闸，避免 reload 后 LAN 白断 15 秒。
+
+**② 关闸不影响认证。** `campus-guard` / `campus-drcom` 的探测与登录走 `OUTPUT`，不经过 `FORWARD` 上的闸门。所以闸门关着的时候，认证照常进行、日志照常记录，只是内网设备上不了网 —— 这正是想要的状态：**先保证不封号，再谈恢复**。
+
+**③ 不自动重启 ua3f。** `/etc/init.d/ua3f restart` 会连带掉认证 4–6 分钟（实测，见 §4.1）。为了修一个"规则丢了"而去制造一次真实掉线，不划算。闸门只负责不漏，修复交给人；procd 的 `respawn` 负责"进程死了拉起来"。
+
+#### 边界（诚实清单）
+
+- **管不到透明 AP。** `ra0` 是二层桥进 `br-campus`，而 `bridge-nf-call-iptables=0`，那里的帧根本不进 netfilter。按 §3 的设计，2.4G 的客户端是「各自认证、不受 UA3F 保护」——它们既不经过闸门，也不经过 UA3F。要让它们也走闸门，只有把 `apbridge` 改成路由模式一条路，代价是全部客户端改成 NAT 后共享一个 IP。
+- **管不到 UDP/QUIC。** UA3F 只终结 TCP，闸门也只是"TCP 有没有被接管"的证明。UDP 是 §5.1 的第 1 号破绽，这个问题本闸门不解决。
+- **"接管了"≠"改写了"。** 三重证明回答的是"内核会不会把 LAN 的包送进 ua3f"。"送进去之后有没有真的改写"只能抓包验证。想要一个外网回显兜底：`uci set disguise-gate.main.func='1'` 并重启服务（默认关，因为它依赖 `ua-check.stagoh.com` 的文案，文案一变就会误判成失效而断网）。
+
+#### 操作
+
+```bash
+sh /usr/libexec/disguise-gate.sh status   # 看五条证明各自的通过情况 + 闸门开/关
+sh /usr/libexec/disguise-gate.sh once     # 手工判一轮并落闸（fw3 include 用同一入口）
+logread | grep disguise-gate              # 状态翻转才会记日志，不复读
+
+# 临时放行（不推荐，等于接受封号风险）
+iptables -I DISGUISE_GATE 1 -j ACCEPT
+# 恢复默认判定
+iptables -D DISGUISE_GATE -j ACCEPT
+
+# 彻底摘掉闸门
+uci delete firewall.disguise_gate; uci commit firewall
+/etc/init.d/disguise-gate disable; /etc/init.d/disguise-gate stop
+iptables -D FORWARD -i br-lan -o br-campus -j DISGUISE_GATE 2>/dev/null
+iptables -F DISGUISE_GATE; iptables -X DISGUISE_GATE
+```
+
+#### 怎么在真机上安全地验证"关闸"真的会关
+
+**别拿真的 UA3F 去试**——删一条 TPROXY 规则的这十几秒，漏出去的正是要防的包。
+
+链名和 LAN 口都能用环境变量换掉，用一个**不存在的接口**（`br-test`）跑一遍，钩子永不命中真实流量，但建链/开闸/关闸的代码路径全都会真跑：
+
+```bash
+# 伪装端口写错 -> 应关闸（只剩 DROP）
+DISGUISE_GATE_CHAIN=DG_TEST DISGUISE_GATE_LAN_IF=br-test DISGUISE_GATE_PORT=1081 \
+  /usr/libexec/disguise-gate.sh once; echo "rc=$? (期望 1)"
+iptables -S DG_TEST
+
+# 端口正确 -> 应开闸（ACCEPT 在链首，DROP 在链底）
+DISGUISE_GATE_CHAIN=DG_TEST DISGUISE_GATE_LAN_IF=br-test DISGUISE_GATE_PORT=1080 \
+  /usr/libexec/disguise-gate.sh once; echo "rc=$? (期望 0)"
+
+# 清理
+while iptables -D FORWARD -i br-test -o br-campus -j DG_TEST 2>/dev/null; do :; done
+iptables -F DG_TEST; iptables -X DG_TEST
+```
+
+本机实测输出：`A` 只有 `-A DG_TEST -j DROP` 且 `rc=1`；`B` 变成 `ACCEPT`+`DROP` 且 `rc=0`；再跑 `A` 的入参，`ACCEPT` 被摘掉、`rc=1`。三段的判定与落闸都是同一条代码路径。
+
 ---
 
 ## 6. 已知限制 / 未验证
@@ -391,7 +474,13 @@ gh-campus-network/
 │   ├── campus-guard.sh / .init    # 出口看门狗（只读：探测/标 degraded，不改路由）
 │   ├── wb-blackbox.sh / .init     # 断网黑匣子（出错时抓现场，可归档到大盘）
 │   ├── wan-probe.sh               # 出口探测库：地址来源、主备顺序、结果共享
-│   ├── diag-log.sh / .init        # 可选：断网取证采样器（30s 一行，定位完就停）
+│   ├── net-state.sh               # "有网/没网"四态判定（online/captive/offline/unknown），所有模块共用
+│   ├── disguise-gate.sh / .init   # 伪装闸门：UA3F 不可证就阻断 LAN→校园（fail-closed）
+│   ├── disguise-gate.dsh          # fw3 include：每次 reload 重建闸门链并立即判一轮
+│   ├── probe-watchdog.init        # 开机 75s 补一轮看门狗（cron 要等开机后 0–5 分钟）
+│   ├── boot-order.sh              # 开机顺序唯一出处（幂等，UA3F 升级后重跑）
+│   ├── diag-log.sh / .init        # 可选：断网取证采样器（30±10s 一行，定位完就停）
+│   ├── urandom.sh                 # 真随机节拍（/dev/urandom + 拒绝采样，无取模偏置）
 │   ├── dns-pin.sh                 # 域名钉到"当前可用"的边缘 IP，向面板上报钉住状态
 │   ├── dns-pin.conf.example       # 候选 IP 配置样例（host|探测URL|候选IP）
 │   ├── wifi24off.init             # 关 2.4G AP（等 ra0 出现再 down）
@@ -402,8 +491,11 @@ gh-campus-network/
 │   └── install.sh                 # 一键安装（默认不切换出口）
 ├── monitor/                       # 状态面板（纯 shell + uhttpd CGI，无外部依赖）
 │   ├── monitor-daemon / monitor.init / cgi-monitor / index.html / install.sh
+│   └── monitor-health.sh          # "为什么没网"的唯一判定处（面板横幅 + 手工排查共用）
 ├── reference/
 │   ├── portal-protocol.md         # 门户协议与抓包证据
+│   ├── net-state.md               # "有网/没网"的口径：四态理由、判据顺序、新增模块怎么写
+│   ├── probe-cadence.md           # 探测节拍实测：路由器各脚本的真实间隔 + 小米设备的行为
 │   └── dns-pin.md                 # DNS 钉住的客户端侧坑、故障注入与回滚
 └── tools/
     ├── privacy-audit.py           # 发布前自检：手机号/MAC/内网IP/口令/令牌/私钥/身份证/本地路径
@@ -459,6 +551,20 @@ gh-campus-network/
   - `diag-log` 去掉两个从来没生效的字段：`wan=`（`network.wan` 已删，恒为 down）与 `wifi24/wifi5`（驱动对 `operstate` 恒回 `unknown`）。
   - `.gitignore` 增加 API key / 令牌类规则（`*api-key*`、`*apikey*`、`*token*`、`*secret*`、`config.local.*` 等）：调试密钥不进仓库。
   - **实测教训：重启 `ua3f` 会连带掉认证**（不只是断几秒）。透明代理重启 → LAN 长连接全断 → AC 侧会话被清 → `204` 变 `302`；而重新登录常撞门户频率限制（`http=200` 但仍 302），借退避把故障拖成 4–6 分钟。已在 SKILL 第 5 步与纪律表里写清：挑没人用网时改、重启后立刻 `campus-drcom.sh once` 补登录、`http=200 + 302` 两次就停手等窗口。
+- 2026-12-13 **新增 `net-state.sh`：把"有网/没网"变成标准接口**，四态 `online` / `captive`（门户劫持，能修不是断网）/ `offline` / `unknown`（判不了就不做推断）。判据"先便宜后贵"：无默认路由 → 40s 内缓存 → 过期自己探（原子写回，不与写方抢）→ 门狗已标 degraded 且码非 204 则认它的结论。库调用 `net_state` / `net_is_online` / `net_wait`，命令行 `-g` / `-r` / `-j` / `-w`。**`dns-pin` 已接上这道闸**：非 `online` 直接跳过本轮、不改 status，避免断网期间把候选全判死再解绑。见 `reference/net-state.md`。
+- 2026-12-13 **探测节拍去指纹**：新增 `urandom.sh`（`/dev/urandom` + 拒绝采样，本固件没有 `od` 时走 `hexdump`）；`campus-guard` 从固定 20 s 改为真随机三段式（稳态 12–28 s、疑似断网 5–10 s、degraded 20–40 s），`diag-log` 30±10 s，`dns-pin` 的 2–6 分钟由 `awk srand(时间)` 换成 120–360 s 真随机；读方 TTL 25→35 s 跟随。依据是对本网一台真实 REDMI 的实测：19 分钟内对 `connect.rom.miui.com` **零请求**，探测是事件驱动的，所以只取"不规则 + 失败收紧"这个形状，不照抄其稀疏频率（照抄会让四个读方各自回探、净请求反增）。见 `reference/probe-cadence.md`。
+- 2026-12-13 **DNS 钉住接上前置闸并部署**：`dns-pin.sh` 在节流后判 `net-state.sh`，非 `online` 跳过本轮、不动 `status`；`trap` 扩到 `EXIT INT TERM HUP`（Ctrl-C 不再留锁）。现场已部署 `urandom.sh` / `net-state.sh` / 新版 `dns-pin.sh`。
+- 2026-12-13 **澄清 DNS 钉住的落点与介质**（此前 SKILL 第 12 步的表述会把人带偏）：`state/hosts/pool/conf` 在 `/etc`（overlay）是**刻意设计**，不是疏漏——`addnhosts` 指向 `hosts`，启动时文件不存在就没有钉住记录，且重启后要等 2–6 分钟才有首轮探测；真正在 tmpfs 的只有 `status/log/lock/sched/skip/fail` 六个运行期文件。"落 `/tmp` 不磨闪存"只适用于 monitor 的 JSON 和这六个文件。实测写入 1.8 次重建/小时、单次约 1 KB（<50 KB/天），**不建议**把 state 迁到 `/tmp`。脚本头部、`reference/dns-pin.md` §4.12、SKILL 第 12 步同步修订。
+- 2026-12-13 **伪装闸门（fail-closed）**：新增 `disguise-gate.sh/.init/.dsh`。起因是一次只读健壮性审计算出来：UA3F 失效有两类结局，只有"TPROXY 规则不在了"这一类会造成封号（原始指纹直接出网），而它在开机、`ua3f restart`、`firewall reload` 三个窗口都真实存在。闸门每 15 s 做三重证明（进程 / `mangle` 三条规则 / `:1080` 监听），证不出来就在 `FORWARD` 的 `DISGUISE_GATE` 链落 `DROP`，`br-lan → br-campus` 全断。链底恒 `DROP`、健康才插 `ACCEPT`，所以 reload 窗口是 fail-closed。**认证不受影响**（走 `OUTPUT`），也**不自动重启 ua3f**（那会连带掉认证 4–6 分钟）。见 §5.5。
+- 2026-12-13 **`campus-drcom` 补心跳并进看门狗**：它是真正维持上网的进程，此前既无 `.hb` 也不在 `probe-watchdog` 名单里——卡死即静默失效（procd 只认"进程退出"）。现在主循环每 30 s 刷 `/tmp/campus-drcom.hb`，watchdog 阈值 120 s。长退避不能直接 `sleep`（最长 1800 s 会让心跳一直过期、被反复误杀），改用 `nap` 分片睡眠，心跳表达的是"循环还在推进"。
+- 2026-12-13 **开机顺序收成一处**：`scripts/boot-order.sh` 幂等、`--dry-run` 可预演，目标顺序 `disguise-gate(40) → diag-log(93) → probe-watchdog(94) → campus-guard(95) → campus-drcom(96) → ua3f(99)`。配套 `probe-watchdog.init` 在开机 75 s 补判一轮，把"服务起不来"的最坏发现时间从 5 分钟压到 75 秒。
+- 2026-12-13 **踩坑：把 ua3f 提前到 S39 会断网（当日实测，已回滚到 S99）**。动机是"伪装层应先于任何出网流量"，实际结果是开机后 20 分钟内网全断。原因不在 fw3 reload——事后专门验证过，`/etc/init.d/firewall reload` **不会**清掉 UA3F 的链；真正的原因是 **ua3f 在 S39 太早，自己没把规则建出来**：开机 +7 s 时 1080 还没监听，之后进程起来了但 mangle 里始终没有它的链。留在 S99 则排在那次 `ifup of campus` 触发的 reload 之后，规则能活下来（已稳定运行数周）。**这个数字别动**，除非先接受"闸门会因规则缺失把内网一起关掉"。
+- 2026-12-13 **闸门补上"规则快照 / 自愈"**：UA3F 的 mangle 链一旦整体消失而 ua3f 进程还在，闸门按 `/etc/ua3f.mangle.snapshot` 逐条重放补回，不重启 ua3f（避免掉认证 4–6 分钟）。快照只在"证明通过"时写，恢复前校验 ipset 存在、且 ua3f 已运行 ≥20 s（避免和它自己建规则撞车），60 s 内只尝试一次。实测：手工删掉三条链 + 两个跳转后跑一轮 `once`，**1 秒重建完毕、闸门保持 open**。
+- 2026-12-13 **闸门加 cron 自检兜底**：`* * * * * /usr/libexec/disguise-gate.sh once`。闸门是 fail-closed，进程一旦死掉链就停在最后状态（关着 = 全内网断），而 **procd 对"退出码 0"是不 respawn 的**——当日就踩到了：守护进程静默退出，内网黑了 9 分钟没人管。这条 cron 让闸门状态每分钟跟一次现实，进程死不死都不会把内网焊死；`EXIT` trap 里也补了一行日志，下次退出至少留痕。
+- 2026-12-13 **看门狗修掉"时钟步进假阳性"**：开机后 sysntpd 会把 RTC 步进（本机 +11 分钟），所有"步进前"写下的心跳会在同一瞬间一起变老 11 分钟，于是看门狗把四个刚起来的服务全部重启一遍（日志实证：`RESTART campus-guard：心跳 700s`×4，发生在开机后 40 秒）。现在用**进程自己活了多久**（`/proc/<pid>/stat` 第 22 字段 + uptime，不受 NTP 影响）做交叉校验：进程比心跳年轻得多 → 判为时钟步进，刷新心跳、不重启。
+- 2026-12-13 **面板加"断网原因"大字横幅**：新增 `monitor/monitor-health.sh`，把"为什么上不了网"收成一处判定（闸门关 > 链路断 > 未认证 > 降级标记），`monitor-daemon` 每 10 秒把结论拼进 `/tmp/monitor.json` 的 `health` 字段，页面异常时在顶部显示大字号横幅、恢复后自动消失，也可点 `×` 只关这一次。判定排第一的是**闸门关着**——那种情况下路由器自己有网、只有客户端上不了，最容易被误判成"路由器坏了"，横幅会直接写明是"主动切断"。
+- 2026-12-13 **停用 9 个空转服务的开机自启**：`mosdns / tailscale / zerotier / shadowsocks-libev / miniupnpd / msd_lite / p910nd / wechatpush / nettest` —— 装了就 enable、开机拉起立刻退出或根本起不来，排障时会伪装成"已部署"。只 `disable`（删 `rc.d` 符号链接），不卸载；`install.sh` 会先把当前启用状态列出来再动手。
+
 
 ---
 

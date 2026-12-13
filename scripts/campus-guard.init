@@ -1,6 +1,9 @@
 #!/bin/sh /etc/rc.common
 # procd wrapper for the campus uplink guard
-START=96
+#
+# START=95：看门狗要比它兜底的 campus-drcom(96) 先起来。
+# 顺序唯一出处见 scripts/boot-order.sh。
+START=95
 STOP=10
 USE_PROCD=1
 

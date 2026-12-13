@@ -1,0 +1,29 @@
+#!/bin/sh /etc/rc.common
+# 开机补一轮看门狗
+#
+# 为什么需要它：probe-watchdog 平时靠 cron 每 5 分钟跑，而 cron 在 S50 才起，
+# 第一轮实际落在开机后 0–5 分钟的随机位置。最坏情况是"服务 6:00 起不来，
+# 6:05 才被发现"，中间 5 分钟没人认证。
+#
+# 这里不改 cron 的节奏（那套 5 分钟×MISS_LIMIT 的语义是对的），
+# 只在开机后 75s 补判一轮，把最坏发现时间从 5 分钟压到 75 秒。
+#
+# 75s 的由来：ua3f(39) / disguise-gate(40) / diag-log(93) / campus-guard(95) /
+# campus-drcom(96) 全部起来之后，各自第一轮心跳早就写了；再留出 netifd
+# 拿 DHCP 的余量。真没起来也不会误杀 —— MISS_LIMIT=3 保证单轮缺心跳不重启。
+#
+# START=94：看门狗比它看管的三个服务"先武装、后开火"。
+# 一次性任务，不用 procd（用 procd respawn 会因为它秒退而判定 crash loop，
+# 与 apbridge 是同一个坑）。
+START=94
+STOP=01
+
+start() {
+    (
+        sleep 75
+        logger -t probe-watchdog "boot check (75s after boot)"
+        /usr/libexec/probe-watchdog.sh
+    ) &
+}
+
+stop() { :; }

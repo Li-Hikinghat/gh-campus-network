@@ -87,6 +87,25 @@ git push --force --all && git push --force --tags
 
 > 出处：2026-12 这个仓库把真实挂载名、楼栋 VLAN、校园网关、芯片型号、整机型号一起推到了公开仓库，最终靠 19 个提交全量重写才清掉。
 
+## 合规说明（本仓库所有模块通用）
+
+所有模块只做一件事：让**自己的设备**和已有的合法网络服务正常通信。出站请求全部使用常规公开协议（HTTP/HTTPS、DNS，以及 DHCP/PPPoE/802.11 这类标准链路协议），目的地只有下表这几类，没有第三方中转、代理池、境外跳板，也没有来源不明的"加速服务"。
+
+| 目的地 | 用途 | 协议 | 出现位置 |
+| --- | --- | --- | --- |
+| 腾讯云 DNSPod `doh.pub` | 取真实 A 记录做候选（绕开本地投毒） | DoH（RFC 8484，HTTPS 443） | `dns-pin.sh` |
+| 阿里云公共 DNS `223.5.5.5` | 判本地 DNS 是否被投毒 / 线路是否断 | DNS（UDP 53） | `diag-log.sh` |
+| 校内门户 `http://1.1.1.1:8888/` | 用**自己的**账号做认证 | HTTP | `campus-drcom.sh` |
+| `connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com` 的 `generate_204` | 判认证是否真的通了（只认 204） | HTTP | `campus-drcom.sh`、`campus-guard.sh`、`wan-probe.sh`、`probe-watchdog.sh`、`diag-log.sh` |
+| 自己在 `dns-pin.conf` 里列出的目标站点 | 只判可达性 | HTTPS HEAD，必要时前 1 KB | `dns-pin.sh` |
+| `ua-check.stagoh.com`（UA3F 项目自带的检测页，可改 `DISGUISE_GATE_FUNC_URL`） | 确认 UA 改写真的生效 | HTTP | `disguise-gate.sh` |
+
+**明确不做**：不做端口扫描 / 爆破 / 漏洞利用 / DoS；不下载、不解析、不存储业务内容（探测只取响应头，必要时前 1 KB）；不采集、不上传任何用户数据（诊断只落本机 `/tmp` 与 `/www/monitor/`，不出网）；不绕过计费策略；不涉及任何第三方非法连接与请求。
+
+**自查方式**（都是只读）：`sh /usr/libexec/wb-blackbox.sh report` 看真实出站连接与失败原因；`nft list ruleset` 看有没有预期外的放行；`/www/monitor/` 面板看流量走向。表里每一行都可以在这三处对上，不用凭文档相信。
+
+> 一句话：**常规合法协议 + 大陆境内合法 DNS 服务商（腾讯云 / 阿里云）+ 目标站点本身，不涉及任何第三方非法连接与请求。**
+
 ## 第 0 步（最重要）：先确认这台设备"配不配"
 
 **在动手之前先跑这一组检查。任何一项不满足，后面的步骤都会白做——要么 UA3F 装不上，要么一启动就崩，要么反检测形同虚设。**

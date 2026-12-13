@@ -1,6 +1,6 @@
 ---
 name: guanghang-campus-network
-description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园网做自动认证与防共享检测（Dr.COM webauth + UA3F）。当用户提到广航校园网、Dr.COM 认证、UA3F 崩溃、路由器认证后断网，或内网设备能打开 1.1.1.1:8888 门户页/被人抢认证时使用。
+description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园网做自动认证与防共享检测（Dr.COM webauth + UA3F）。当用户提到广航校园网、Dr.COM 认证、UA3F 崩溃、路由器认证后断网、内网设备能打开 1.1.1.1:8888 门户页/被人抢认证、或路由器自己有网而所有客户端上不了网（伪装闸门 fail-closed 关闸）时使用。
 ---
 
 # 广航校园网自动认证（OpenWrt）
@@ -67,6 +67,23 @@ chmod +x .git/hooks/pre-commit
 ```
 
 **已经提交了才发现**：不要只改文件再提交一次（旧值还在历史里）。用 `git filter-branch -f --tree-filter '<替换脚本>' -- --all`，然后依次 `git update-ref -d refs/original/*` → `git reflog expire --expire=now --all` → `git gc --prune=now`，最后 `git push --force`。少任何一步，`git log --all -p | grep` 都还能搜到。
+
+更省事的等价做法（2026-12-13 实际用过）：装 `pip install git-filter-repo`（国内加 `-i https://mirrors.huaweicloud.com/repository/pypi/simple`），把替换规则写成文件后一次跑完，它会连带清 `refs/original` 和不可达对象：
+
+```sh
+# 规则文件：一行一条 old==>new，长值在前（避免被短值先吃掉）
+/mnt/<真实盘名>/<子目录>==>/mnt/disk/share
+<真实芯片型号>==><soc>
+<校园网关IP>==><探测地址>
+
+git bundle create ~/pre-rewrite.bundle --all        # 先备份，重写不可逆
+git filter-repo --force --replace-text replace.txt  # 会移除 origin，跑完重新 add
+git remote add origin <url>
+git log --all -p | grep -icE '<黑名单用 | 拼起来>'   # 必须为 0
+git push --force --all && git push --force --tags
+```
+
+**远端不会立刻干净**：force push 只换了分支指向，旧提交仍能按 SHA 取到（GitHub 的 PR 引用 `refs/pull/*`、缓存页面、以及别人本地的旧 clone 都算）。真要抹干净还得：删掉/重建那些未合并的 PR 分支 → 向 GitHub Support 发请求清理缓存对象（或直接删库重建）。**在这之前，那个口令/值必须视为已泄露，先轮换。**
 
 > 出处：2026-12 这个仓库把真实挂载名、楼栋 VLAN、校园网关、芯片型号、整机型号一起推到了公开仓库，最终靠 19 个提交全量重写才清掉。
 
@@ -1010,6 +1027,40 @@ rm -f /usr/libexec/*.bak /usr/libexec/*.bak.*
 
 **不要**顺手删 `/etc/config/*.bak*`——那是配置的唯一本地回滚点（尤其 `network.bak.*`、`network.good`）；`firewall.bak.*` 这种时间戳备份留最近一两份即可。
 
+## 第 12.5 步：凭据卫生（口令是明文，但可以只停留在内存里）
+
+外部审计报过一条"校园网账号口令明文存放"（`/etc/config/campus-*` 里的 `user` + `password`）。**这条不能靠哈希解决**：Dr.COM 是挑战应答，网关每次校验都要可逆口令。能修的是暴露面，分四处：
+
+| 面 | 现状 / 做法 |
+| --- | --- |
+| **进程 argv** | `--data-urlencode "passwd=$PASSWORD"` 会让口令出现在 curl 的 command line 里，同机任意进程 `ps w` 可见（busybox ps 不遮挡）。现在改成把表单写成 curl 配置文件、`curl -K -` 从**管道**喂：仍由 curl 做 percent-encoding，argv 只剩 URL |
+| **磁盘 / /tmp** | 配置文件走管道，不落盘；`/tmp/$NAME.last`、`.hdr` 只有门户应答，没有请求体 |
+| **日志** | 账号打码（`1341****964`），完整学号不进 syslog；门户回显的 `passwd=` 在留档前擦掉 |
+| **备份 / 归档** | `/etc/config` 必然进 sysupgrade 备份、`backup.tar.gz`、LuCI 导出；`wb-blackbox` 归档到共享盘 = 全内网可读。所以归档前 `scrub_dir` 擦 `passwd/password/pwd/JSESSIONID`，导出的 `backup.tar.gz` 用完即删 |
+
+```sh
+# 权限：必须在 uci commit 之后设，commit 会重写文件、可能带回默认值
+uci commit campus-drcom && chmod 600 /etc/config/campus-drcom
+ls -l /etc/config/campus-drcom        # 期望 -rw------- root root
+
+# 证伪一：argv 里不该再出现口令（长驻进程跑过一轮后查）
+ps w | grep -c 'passwd='              # 期望 0
+# 证伪二：面板不该报凭据问题
+sh /usr/libexec/monitor-health.sh | sed -n 's/.*"cred":"\([^"]*\)".*/\1/p'   # 期望空
+# 证伪三：最近一次登录日志里账号已打码
+logread | grep 'login attempt' | tail -3
+```
+
+**面板上多一行"凭据"提示**（`monitor-health.sh` 的 `cred` 字段，与"为什么没网"的横幅**分开**）：`/etc/config/campus-drcom` 或 `/etc/config/campus-auth-guardian` 的权限不是 `-rw-------`、或属主不是 root 就显示。用 `ls -l` 判，不依赖 `stat`（见上一条坑）。**只报不改**——改权限会牵动认证，由人决定。
+
+**连续登录失败会点明原因**：`campus-drcom` 每轮把 `fails=` 写进 `/tmp/campus-drcom.fail`，未认证时若 ≥3 次且是 30 分钟内，横幅直接写"登录连续失败 N 次（先确认口令没被改、账号没被风控）"，而不是笼统的"未认证"。
+
+三条边界，别越界承诺：
+
+- **root 能读，这是协议决定的**。本步只保证"除 root 之外的进程、日志、备份、共享盘"拿不到。
+- **口令里不能有换行**。换行会把 `-K` 配置切成两行、发出半截表单；脚本现在直接拒绝并记 `password contains a newline`，看到这行就是口令里混了换行/粘贴带出的 `\r`。
+- **第三方插件同名风险**：审计里的 `/etc/config/campus-auth-guardian` 属于深澜 ePortal 插件，广航是 Dr.COM（`/eportal/portal/login` 404）。先确认它有没有在跑（`ps w | grep -i guardian`）；**没跑就卸掉**——比加固一个永不成功的配置彻底，但口令照样要换。
+
 ## 第 13 步（可选）：2.4G 做备用出口（手机热点 / 另一台 AP 当备份上行）
 
 **默认不要做。** 第 4 步已经把"没有备用出口"定成常态，因为一份实机审计证明了：一个"名义上存在、实际上从没连上过"的备用出口，比没有更危险——它会诱使看门狗去删唯一默认路由。这一章讲的是**真要做的话，怎么做到不出事**。
@@ -1187,6 +1238,7 @@ sed -i 's/^ApCliEnable=.*/ApCliEnable=0/' "$DAT" && wifi reload
 - [ ] **已向用户说明剩余破绽**（UDP / HTTPS SNI / IPv6 / TLS 指纹 / 并发规模，见 `README.md` §5.1），不要让用户误以为已经"隐身"
 - [ ] 若做了 AP 模式：`l3_device=br-campus`、成员含 `eth0.2 ra0`、桥后 macvlan 能拿到校园 IP、**`netguard` 不存在**（`ls /etc/init.d/netguard` 应报 No such file）
 - [ ] 若装了监控：`/cgi-bin/monitor` 返回 200 且 JSON 里 `up` 在变化，`monitor-daemon` 的 CPU 时间不疯涨（没空转）
+- [ ] **凭据**：`ls -l /etc/config/campus-drcom` 是 `-rw------- root root`（`uci commit` 之后再确认一次）；`ps w | grep -c 'passwd='` 为 0；`monitor-health.sh` 的 `cred` 为空（第 12.5 步）
 - [ ] 若装了监控：**方向核对过**——播放视频时"无线 5G 下行"和"WAN 下行"应同时上涨，而不是只有"上行"涨
 - [ ] 若做了 DNS 钉住：`nslookup <host> 127.0.0.1` 只返回钉住的那个 IP，客户端查同一域名结果一致
 - [ ] 若做了 DNS 钉住：`/monitor/` 的 DNS 钉住卡与 `cat /tmp/dns-pin.status` 一致；断网域名显示红色 `直连` 而不是继续装成绿

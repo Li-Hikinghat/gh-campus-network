@@ -564,6 +564,9 @@ gh-campus-network/
 - 2026-12-13 **看门狗修掉"时钟步进假阳性"**：开机后 sysntpd 会把 RTC 步进（本机 +11 分钟），所有"步进前"写下的心跳会在同一瞬间一起变老 11 分钟，于是看门狗把四个刚起来的服务全部重启一遍（日志实证：`RESTART campus-guard：心跳 700s`×4，发生在开机后 40 秒）。现在用**进程自己活了多久**（`/proc/<pid>/stat` 第 22 字段 + uptime，不受 NTP 影响）做交叉校验：进程比心跳年轻得多 → 判为时钟步进，刷新心跳、不重启。
 - 2026-12-13 **面板加"断网原因"大字横幅**：新增 `monitor/monitor-health.sh`，把"为什么上不了网"收成一处判定（闸门关 > 链路断 > 未认证 > 降级标记），`monitor-daemon` 每 10 秒把结论拼进 `/tmp/monitor.json` 的 `health` 字段，页面异常时在顶部显示大字号横幅、恢复后自动消失，也可点 `×` 只关这一次。判定排第一的是**闸门关着**——那种情况下路由器自己有网、只有客户端上不了，最容易被误判成"路由器坏了"，横幅会直接写明是"主动切断"。
 - 2026-12-13 **停用 9 个空转服务的开机自启**：`mosdns / tailscale / zerotier / shadowsocks-libev / miniupnpd / msd_lite / p910nd / wechatpush / nettest` —— 装了就 enable、开机拉起立刻退出或根本起不来，排障时会伪装成"已部署"。只 `disable`（删 `rc.d` 符号链接），不卸载；`install.sh` 会先把当前启用状态列出来再动手。
+- 2026-12-13 **口令从脚本 argv 里拿掉**：`campus-drcom.sh` 原先用 `--data-urlencode "passwd=$PASSWORD"`，口令会出现在 curl 的 command line 里，同机任意进程 `ps w` 可读（busybox ps 不遮挡）。现在改为把表单写成 curl 配置文件、`curl -K -` 从管道喂入——percent-encoding 仍由 curl 负责，argv 里只剩 URL。附带：日志里的账号打码为 `1341****964`；口令含换行时直接拒绝（换行会把 `-K` 配置切断，发出半截表单）。
+- 2026-12-13 **归档/导出不再带凭据**：`wb-blackbox.sh` 新增 `scrub_dir`，快照落 `$LAST` 前与打包前各擦一次 `passwd= / password= / pwd= / JSESSIONID=`（门户错误页会把登录表单原样回吐）；`install.sh` 对 `network.bak.*` 也设 600（`/etc/config/network` 可能含 PPPoE 账号）；文档明确 `/etc/config` 必然进 sysupgrade 备份与 LuCI 导出，`backup.tar.gz` 用完即删。
+- 2026-12-13 **凭据问题进面板但**不**混进"没网"横幅**：`monitor-health.sh` 多一个 `cred` 字段（`/etc/config/campus-drcom`、`/etc/config/campus-auth-guardian` 的权限/属主，用 `ls -l` 判、不依赖 `stat`），页面在顶部单出一行橙色提示；`campus-drcom` 每轮写 `/tmp/campus-drcom.fail`，未认证且连续失败 ≥3 次时横幅直接点明"先确认口令没被改、账号没被风控"。见 SKILL 第 12.5 步。
 
 
 ---

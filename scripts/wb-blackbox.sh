@@ -186,6 +186,8 @@ archive() {
     out="$adir/wb-blackbox-$ts-$reason.$ext"
     tmp="$adir/.tmp.$$"
 
+    # 旧版本留下的 $LAST 可能还带着未擦除的凭据字段：打包前再擦一次（幂等）
+    scrub_dir "$LAST"
     tar -C "$LAST" -cf - . 2>/dev/null | $comp > "$tmp" 2>/dev/null
     if [ ! -s "$tmp" ]; then
         rm -f "$tmp"
@@ -208,6 +210,25 @@ archive() {
     log "ARCHIVED $reason -> $out ($(wc -c < "$out") bytes)"
     enforce_quota "$adir" "$total_kb"
     return 0
+}
+
+# ---- 归档前擦除（2026-12-13）-----------------------------------------------
+# 归档盘通常是 SMB / SSHFS 共享，写到那儿等于给全内网留一份可读副本。而现场快照里
+# 有两类东西不适合出门：门户错误页回显的 passwd 字段，以及登录会话的 JSESSIONID。
+# 所以落 $LAST 之前统一擦一遍（只动文本文件），归档时再擦一次兜住旧快照。
+scrub_dir() {
+    local _d _f
+    _d=$1
+    [ -d "$_d" ] || return 0
+    for _f in "$_d"/meta.txt "$_d"/net.txt "$_d"/fw.txt "$_d"/ubus.txt \
+              "$_d"/proc.txt "$_d"/dmesg.txt "$_d"/syslog.tail "$_d"/auth.tail \
+              "$_d"/auth/*.body "$_d"/auth/*.hdr; do
+        [ -s "$_f" ] || continue
+        sed -i -e 's/passwd=[^&"'"'"' ]*/passwd=***/g' \
+               -e 's/password=[^&"'"'"' ]*/password=***/g' \
+               -e 's/pwd=[^&"'"'"' ]*/pwd=***/g' \
+               -e 's/JSESSIONID[=:][^;"'"'"' ]*/JSESSIONID=***/g' "$_f" 2>/dev/null
+    done
 }
 
 # ---------------- 现场快照（本地覆盖式）----------------
@@ -270,6 +291,7 @@ snapshot() {
     [ -d "$tmp/auth" ] && [ -z "$(ls -A "$tmp/auth" 2>/dev/null)" ] && rmdir "$tmp/auth" 2>/dev/null
 
     rm -rf "$LAST"
+    scrub_dir "$tmp"
     mv "$tmp" "$LAST"
     log "SNAPSHOT $reason -> $LAST"
 

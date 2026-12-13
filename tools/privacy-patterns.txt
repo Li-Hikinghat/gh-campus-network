@@ -1,0 +1,30 @@
+# 泛化模式：用来在**历史**里找"疑似未脱敏"的痕迹，可以随仓库公开。
+#
+# 铁律
+#   1. 这里一个真实值都不能有。真实值只住在本地 .privacy-terms（gitignore）
+#      和 pre-commit 钩子里；这个文件是给 CI 用的，日志公开。
+#   2. 宁可少抓，不可误报。误报会让检查被"反正总红"绕过。
+#   3. **用之前必须先滤掉注释行和空行**：空模式会匹配所有行（实测 1.6 万行全命中）。
+#
+#   PAT=$(mktemp)
+#   grep -vE '^[[:space:]]*(#|$)' tools/privacy-patterns.txt > "$PAT"
+#   git log --all -p | grep -icEf "$PAT"      # 只要计数，不要回显原文
+#
+# 真实芯片型号（如本机那颗）不在本文件里：MT79xx 是通用型号，
+# 文档里写"如 mt7622、mt7986"属于正当举例，不该被判红。
+# 具体型号由本地 .privacy-terms 拦，CI 不承担这一项。
+
+# SMB / SSHFS 共享盘名字（形如 /<共享名>share）；挂载点本身 /mnt/disk 不算
+/[a-z0-9]{2,16}share\b
+
+# 中国大陆手机号（\b 保证不会从长数字串里截一段）
+\b1[3-9][0-9]{9}\b
+
+# 身份证号
+\b[0-9]{17}[0-9Xx]\b
+
+# GitHub / OpenAI / AWS 令牌
+\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b
+
+# 私钥块
+-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----

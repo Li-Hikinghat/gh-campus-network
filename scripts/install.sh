@@ -73,8 +73,11 @@ command -v uci >/dev/null || die "缺少 uci"
 [ -d "/sys/class/net/$IFACE" ] || die "接口 $IFACE 不存在，请用 --iface 指定物理 WAN 口（board.json 里 wan.device）"
 
 say "备份 /etc/config/network"
-cp /etc/config/network "/etc/config/network.bak.$TS"
-echo "  -> /etc/config/network.bak.$TS"
+cp -p /etc/config/network "/etc/config/network.bak.$TS"
+# network 里可能有 PPPoE 账号口令；备份留在 /etc/config 就会跟着 sysupgrade
+# 和"配置导出"一起走，所以副本也按凭据文件对待，确认没问题后删掉。
+chmod 600 "/etc/config/network.bak.$TS"
+echo "  -> /etc/config/network.bak.$TS（600，确认无误后删除）"
 
 say "安装脚本"
 cp "$HERE/campus-drcom.sh"   /usr/libexec/campus-drcom.sh
@@ -114,6 +117,9 @@ uci -q set campus-drcom.main.vlan="$VLAN"
 uci -q set campus-drcom.main.user="$USERID"
 uci -q set campus-drcom.main.password="$PASSWD"
 uci -q commit campus-drcom
+# commit 之后必须再设一次：uci 落盘是重写文件，权限可能被带回默认值。
+# 这就是"明明 chmod 过、审计还是报明文可读"的常见原因。
+chmod 600 /etc/config/campus-drcom
 echo "  user=$USERID  acip=$ACIP  acname=$ACNAME  vlan=$VLAN"
 
 say "写探测地址（/etc/config/wan-probe，主 + 备）"

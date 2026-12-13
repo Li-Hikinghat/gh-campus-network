@@ -8,9 +8,13 @@
 #   1. 伪装闸门关着     -> 内网被主动切断。**最反直觉的一种**：路由器自己有网
 #                          （探测走 OUTPUT），客户端全上不了，看起来像"网络坏了"。
 #   2. 探针 offline    -> 校园网链路断
-#   3. 探针 captive    -> 未认证，门户在劫持
+#   3. 探针 captive    -> 未认证，门户在劫持（连续失败 3 次以上会点明"口令被改/风控"）
 #   4. campus-guard 的 degraded 标记 -> 连续 3 次探测失败
 #   5. 都正常          -> level=ok，页面不显示任何横幅
+#
+# **额外输出 `cred`（与上面五条独立）**：凭据文件权限/属主不合格时的说明。
+# 它不进"为什么没网"的横幅 —— 把安全问题混进"上不了网"会让口径变糊。页面在
+# 顶部单出一行小提示；为空则不显示。
 #
 # 只读三个小文件，**不发任何网络请求**：net-state 的结论由 daemon 在后台刷新后
 # 落到 NET_JSON，这里只读。放在 1 秒循环里也不会被 curl 阻塞。
@@ -19,6 +23,25 @@ GATE_STATE=${GATE_STATE:-/tmp/disguise-gate.state}
 GUARD_STATE=${GUARD_STATE:-/tmp/campus-guard.state}
 NET_JSON=${NET_JSON:-/tmp/monitor.ns.json}
 SINCE_FILE=${SINCE_FILE:-/tmp/monitor.bad_since}
+FAIL_FILE=${FAIL_FILE:-/tmp/campus-drcom.fail}
+
+# 凭据类配置：口径是"审计看得到的就是这里"，所以列为显式清单而不是扫 /etc/config。
+# 用 `ls -l` 而不是 stat —— 这台固件的 busybox 没有 stat（见 campus-drcom 锁注释）。
+CRED_FILES=${CRED_FILES:-/etc/config/campus-drcom /etc/config/campus-auth-guardian}
+
+# 输出"哪一条不合格"，合格就输出空。只报，不改 —— 改权限会牵动认证，由人来动。
+cred_problem() {
+    local f perm owner
+    for f in $CRED_FILES; do
+        [ -f "$f" ] || continue
+        perm=$(ls -l "$f" 2>/dev/null | cut -c1-10)
+        owner=$(ls -l "$f" 2>/dev/null | awk '{print $3}')
+        case "$perm" in
+        -rw-------) [ "$owner" = root ] || echo "$f 属主 $owner（应 root）" ;;
+        *) echo "$f 权限 $perm（应 -rw-------）" ;;
+        esac
+    done
+}
 
 # JSON 字符串转义：反斜杠、双引号、换行
 _jesc() {
@@ -44,6 +67,19 @@ health_json() {
     guard=""
     [ -f "$GUARD_STATE" ] && guard=degraded
 
+    # 登录连续失败：口令被改、账号被门户风控、或密码里混进了换行/引号，
+    # 都会表现成"未认证"而不是"断网"。把这个计数接进 detail，省得去翻日志。
+    fails=0; fage=""
+    if [ -s "$FAIL_FILE" ]; then
+        fails=$(sed -n 's/^fails=\([0-9]*\).*/\1/p' "$FAIL_FILE" | head -1)
+        fts=$(sed -n 's/.*ts=\([0-9]*\).*/\1/p' "$FAIL_FILE" | head -1)
+        case "$fails" in ''|*[!0-9]*) fails=0 ;; esac
+        case "$fts" in ''|*[!0-9]*) fts=0 ;; esac
+        [ "$fts" -gt 0 ] && fage=$(( $(date +%s) - fts ))
+    fi
+
+    cred=$(cred_problem)
+
     level=ok; title=""; detail=""
     if [ "$gate" = closed ]; then
         level=down
@@ -61,8 +97,13 @@ health_json() {
         detail="出口探测没有回应（code=${code:-000}，${age:-?} 秒前的结论）。先查网线与端口。"
     elif [ "$net" = captive ]; then
         level=warn
-        title="校园网未认证（被门户拦截）"
-        detail="探测返回 ${code:-302}。campus-drcom 正在按退避节奏重试登录，通常 1–2 分钟恢复。"
+        if [ "$fails" -ge 3 ] && [ -n "$fage" ] && [ "$fage" -lt 1800 ]; then
+            title="校园网未认证，登录连续失败"
+            detail="探测返回 ${code:-302}，campus-drcom 已连续失败 ${fails} 次（最近一次 ${fage} 秒前）。先确认口令没被改、账号没被门户风控；口令里的换行/引号也会让表单发不出去（日志有 'refusing to build' 就是这种）。"
+        else
+            title="校园网未认证（被门户拦截）"
+            detail="探测返回 ${code:-302}。campus-drcom 正在按退避节奏重试登录，通常 1–2 分钟恢复。"
+        fi
     elif [ "$guard" = degraded ]; then
         level=warn
         title="校园出口连续探测失败（已标记降级）"
@@ -83,9 +124,9 @@ health_json() {
         fi
     fi
 
-    printf '{"level":"%s","title":"%s","detail":"%s","net":"%s","code":"%s","gate":"%s","gate_reason":"%s","guard":"%s","since":%s}' \
+    printf '{"level":"%s","title":"%s","detail":"%s","net":"%s","code":"%s","gate":"%s","gate_reason":"%s","guard":"%s","cred":"%s","since":%s}' \
         "$level" "$(_jesc "$title")" "$(_jesc "$detail")" \
-        "$net" "$code" "$gate" "$(_jesc "$gate_reason")" "$guard" "$since"
+        "$net" "$code" "$gate" "$(_jesc "$gate_reason")" "$guard" "$(_jesc "$cred")" "$since"
 }
 
 health_json

@@ -73,6 +73,12 @@
             font-size:24px;line-height:1}
   .banner.warn .banner-x{border-color:var(--orange);color:#ffc766}
   .banner-x:hover{background:rgba(255,93,93,.16)}
+  /* ---- 凭据提示：与"没网"横幅分开，不抢主判定 ---- */
+  .secnote{display:flex;gap:8px;align-items:center;margin:0 0 14px;padding:10px 14px;
+           border-radius:10px;border:1px solid var(--orange);background:rgba(255,159,28,.10);
+           color:#ffc766;font-size:13px;line-height:1.5}
+  .secnote[hidden]{display:none}
+  .secnote b{color:#ffd79a;font-weight:600;flex:none}
   @media (max-width:640px){
     .banner{padding:14px}
     .banner-ttl{font-size:21px}
@@ -88,6 +94,8 @@
   <span class="meta">刷新 <b id="ivhead">2.0</b> 秒</span>
   <span class="meta" id="clock"></span>
 </header>
+
+<div id="secnote" class="secnote" hidden><b>凭据</b><span id="secnote_txt"></span></div>
 
 <div id="banner" class="banner" hidden>
   <div class="banner-main">
@@ -357,6 +365,17 @@ async function tick() {
     document.getElementById('state').textContent =
       bad ? (d.health.level === 'down' ? '断网' : '异常') : '实时';
     document.getElementById('clock').textContent = new Date().toLocaleTimeString('zh-CN');
+
+    // 凭据文件权限/属主不合格：单独一行提示，不混进"为什么没网"的横幅。
+    // 判定在路由器上（monitor-health.sh 的 cred 字段），这里只用 textContent 显示。
+    const secnote = document.getElementById('secnote');
+    const cred = d.health && d.health.cred;
+    if (cred) {
+      secnote.hidden = false;
+      document.getElementById('secnote_txt').textContent = cred;
+    } else {
+      secnote.hidden = true;
+    }
 
     const cpu = d.cpu.usage;
     document.getElementById('cpu').textContent = cpu.toFixed(1);

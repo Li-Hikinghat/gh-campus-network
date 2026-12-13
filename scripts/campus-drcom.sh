@@ -38,6 +38,10 @@ load_creds() {
     VLAN=$(get vlan);              VLAN=${VLAN:-}
     USERID=$(get user)
     PASSWORD=$(get password)
+    # Windows 粘贴带出的 CR 会成为口令的一部分（编码成 %0D），门户只回"登录失败"，
+    # 而日志里看起来一切正常 —— 静默且极难查，所以这里直接去掉。
+    USERID=$(printf '%s' "$USERID" | tr -d '\r')
+    PASSWORD=$(printf '%s' "$PASSWORD" | tr -d '\r')
     # 探测地址统一由 /etc/config/wan-probe 提供（主 + 备），见 wan-probe.sh。
     # 旧选项 campus-drcom.main.check_url 已废弃：两个来源并存时，一旦值不一致，
     # 缓存键就对不上，四个脚本的共享会静默失效 —— 所以只留一个来源。
@@ -59,6 +63,60 @@ load_creds() {
 log() {
     logger -t "$NAME" "$*"
     echo "$(date '+%F %T') $*"
+}
+
+# ---- 凭据卫生（2026-12-13）-------------------------------------------------
+# 这份脚本是设备上唯一持有校园网口令的地方，口令只允许存在于本进程内存里：
+#
+#   · **不进 argv**：`--data-urlencode "passwd=$PASSWORD"` 会让口令出现在 curl
+#     的 command line 里，同机任意进程 `ps w` 都能读到（busybox ps 不遮挡 argv）。
+#     现在改成把表单字段写成 curl 的**配置文件**，用 `-K -` 从管道喂进去：
+#     curl 仍然负责 percent-encoding（与 --data-urlencode 同一语义），
+#     而 argv 里只剩 URL 和不含凭据的选项。
+#   · **不落 /tmp**：配置文件走管道，不生成临时文件；/tmp 里的 .last/.hdr 只有
+#     门户的应答，没有请求体。
+#   · **不进日志**：syslog 里的账号打码（1341****964），完整学号不再留痕。
+#
+# 代价：curl 必须支持 `-K -`（7.16+ 一直有）。若哪天真不支持，症状是登录失败、
+# http=none —— 那是显式失败，不会把口令退回 argv 悄悄泄露。
+mask_id() {
+    local _s _n
+    _s=$1
+    _n=${#_s}
+    if [ "$_n" -lt 8 ]; then
+        printf '***'
+    else
+        printf '%s****%s' "$(printf '%s' "$_s" | cut -c1-4)" \
+                          "$(printf '%s' "$_s" | cut -c$((_n - 2))-"$_n")"
+    fi
+}
+
+# curl -K 的引号内转义：反斜杠与双引号
+cfg_val() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+# 表单：只写进管道，不落盘、不进 argv。参数显式传，不依赖调用者的 local。
+post_config() {
+    local _ip=$1 _mac=$2
+    printf 'data-urlencode = "userId=%s"\n'      "$(cfg_val "$USERID")"
+    printf 'data-urlencode = "passwd=%s"\n'      "$(cfg_val "$PASSWORD")"
+    printf 'data-urlencode = "wlanuserip=%s"\n'  "$(cfg_val "$_ip")"
+    printf 'data-urlencode = "wlanacname=%s"\n'  "$(cfg_val "$ACNAME")"
+    printf 'data-urlencode = "wlanacip=%s"\n'    "$(cfg_val "$ACIP")"
+    printf 'data-urlencode = "mac=%s"\n'         "$(cfg_val "$_mac")"
+    printf 'data-urlencode = "vlan=%s"\n'        "$(cfg_val "$VLAN")"
+    printf 'data-urlencode = "pageid=-1"\n'
+    printf 'data-urlencode = "url=%s"\n'         "$(cfg_val "$RETURN_URL")"
+}
+
+# 留档时擦掉可能被门户回显的凭据字段（有的门户把登录表单原样回吐在错误页里）
+redact_secrets() {
+    local _f=$1
+    [ -s "$_f" ] || return 0
+    sed -i -e 's/passwd=[^&"'"'"' ]*/passwd=***/g' \
+           -e 's/password=[^&"'"'"' ]*/password=***/g' \
+           -e 's/pwd=[^&"'"'"' ]*/pwd=***/g' "$_f" 2>/dev/null
 }
 
 # ---- 心跳（2026-12）------------------------------------------------------
@@ -169,9 +227,12 @@ keep_auth_evidence() {
     if [ -f "/tmp/$NAME.last" ]; then
         bytes=$(wc -c < "/tmp/$NAME.last" 2>/dev/null)
         [ -s "/tmp/$NAME.last" ] && cp "/tmp/$NAME.last" "$base.body" 2>/dev/null
+        # 有的门户把登录表单原样回吐在错误页里：留档前先擦掉 passwd/password/pwd
+        redact_secrets "$base.body"
     fi
     if [ -s "/tmp/$NAME.hdr" ]; then
         cp "/tmp/$NAME.hdr" "$base.hdr" 2>/dev/null
+        redact_secrets "$base.hdr"
         loc=$(sed -n 's/^[Ll]ocation:[[:space:]]*//p' "/tmp/$NAME.hdr" 2>/dev/null | tr -d '\r' | head -1)
         [ -n "$loc" ] || loc=none
     fi
@@ -234,19 +295,17 @@ login() {
         log "WARN: no JSESSIONID in cookie jar ($ck), posting to plain webauth.do"
     fi
 
-    code=$(curl -s -m 15 -b "$ck" -D /tmp/$NAME.hdr -o /tmp/$NAME.last -w '%{http_code}' \
-        --data-urlencode "userId=$USERID" \
-        --data-urlencode "passwd=$PASSWORD" \
-        --data-urlencode "wlanuserip=$ip" \
-        --data-urlencode "wlanacname=$ACNAME" \
-        --data-urlencode "wlanacip=$ACIP" \
-        --data-urlencode "mac=$mac" \
-        --data-urlencode "vlan=$VLAN" \
-        --data-urlencode "pageid=-1" \
-        --data-urlencode "url=$RETURN_URL" \
-        "$url_session" 2>/dev/null)
+    # 口令里若有换行，-K 配置会被切成两行、发出去的是半截表单。
+    # 宁可明确失败，也不要把半个请求送到门户（那会记成"登录失败"污染退避）。
+    if [ "$(printf '%s' "$PASSWORD" | wc -l)" -gt 0 ]; then
+        log "password contains a newline; refusing to build the login form"
+        return 1
+    fi
 
-    log "login attempt: user=$USERID ip=$ip http=${code:-none}"
+    code=$(post_config "$ip" "$mac" | curl -s -m 15 -b "$ck" -D /tmp/$NAME.hdr -o /tmp/$NAME.last \
+        -w '%{http_code}' -K - "$url_session" 2>/dev/null)
+
+    log "login attempt: user=$(mask_id "$USERID") ip=$ip http=${code:-none}"
     sleep 3
     p=$(probe)
     if [ "$p" = "204" ]; then
@@ -374,6 +433,9 @@ while :; do
         fi
         log "next retry in ${backoff}s (consecutive failures: $fails)"
     fi
+    # 失败计数给面板看（/tmp 是 tmpfs，重启归零正合适）。
+    # 用途：连续失败是"口令被改 / 被门户风控"的第一现象，比"未认证"具体得多。
+    printf 'fails=%s ts=%s\n' "$fails" "$(date +%s)" > "/tmp/$NAME.fail" 2>/dev/null
     lock_drop
     force=0
     nap "$backoff"

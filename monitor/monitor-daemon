@@ -17,7 +17,7 @@ NAP="sleep 1"
 # "为什么没网"的判定库。取不到就当没有 —— 面板主功能不能因为一段可选 UI 挂掉。
 . /usr/libexec/monitor-health.sh 2>/dev/null
 
-health='{"level":"ok","title":"","detail":"","net":"unknown","code":"","gate":"","gate_reason":"","guard":"","since":0}'
+health='{"level":"ok","title":"","detail":"","net":"unknown","code":"","gate":"","gate_reason":"","guard":"","cred":"","since":0}'
 
 s_rx=0
 s_tx=0

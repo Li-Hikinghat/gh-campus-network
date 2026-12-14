@@ -9,7 +9,7 @@
 #      uci get wan-probe.main.check_url_fallback  备（可空）
 #    读不到就回落下面的硬编码默认值 —— 这一步不能省：
 #    如果因为配置文件缺失导致地址为空，四个脚本会全部探不了，
-#    看门狗会把"探针坏了"当成"网断了"，直接把校园路由摘掉。
+#    看门狗就无法续期 LAN 认证许可。它不会改动默认路由。
 #
 # 2) 怎么探（wan_probe_run / wan_probe_run_fallback）
 #    顺序试：主地址先探，**有结论就停**，主地址没结论才探备地址。
@@ -64,7 +64,7 @@ wan_probe_get() {
 }
 
 # 主备顺序探测并写缓存；始终打印最终 code（全都拿不到响应时为 000）
-# $1 = 地址列表（空格分隔，"主 备"），$2 = 单次超时
+# $1 = 地址列表（空格分隔，"主 备"），$2 = 单次超时，$3 = 可选的 IPv4 出口设备
 wan_probe_run_fallback() {
 	_urls=$1
 	_timeout=${2:-6}
@@ -73,7 +73,12 @@ wan_probe_run_fallback() {
 
 	for _u in $_urls; do
 		[ -n "$_first" ] || _first=$_u
-		_c=$(curl -s -m "$_timeout" -o /dev/null -w '%{http_code}' "$_u" 2>/dev/null)
+		if [ -n "${3:-}" ]; then
+			# 授权探测只走指定接口，不读 curlrc、不走环境代理、不跟随门户重定向。
+			_c=$(curl -q -4 --interface "$3" --noproxy '*' -s -m "$_timeout" -o /dev/null -w '%{http_code}' "$_u" 2>/dev/null) || _c=000
+		else
+			_c=$(curl -s -m "$_timeout" -o /dev/null -w '%{http_code}' "$_u" 2>/dev/null) || _c=000
+		fi
 		_c=${_c:-000}
 		case "$_c" in
 			204)    _last=204; break ;;

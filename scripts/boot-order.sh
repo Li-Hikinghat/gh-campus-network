@@ -44,7 +44,7 @@ set_start() {
     _cur=$(sed -n 's/^START=//p' "$_f" 2>/dev/null | head -1)
 
     # 只动"本来就开着"的服务：改 START 不该顺手把一个 disabled 的服务打开。
-    # （campus-guard 是否启用是 install.sh 带不带 --switch 决定的，不归这里管）
+    # （campus-guard 随主程序安装启用，未验证校园口时不签发许可）
     _enabled=0
     ls /etc/rc.d/S[0-9]*"$_name" >/dev/null 2>&1 && _enabled=1
 

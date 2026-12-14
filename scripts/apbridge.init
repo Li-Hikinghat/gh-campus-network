@@ -4,21 +4,40 @@
 START=99
 STOP=01
 
+apbridge_attach() {
+    local detached=0
+    [ -d /sys/class/net/br-campus/bridge ] || return 1
+    iwinfo ra0 info 2>/dev/null | grep -q "Mode: Master" || return 1
+
+    # 已在目标桥就只需拉起接口。只允许从 br-lan 迁出，不抢其他 master。
+    [ -d /sys/class/net/br-campus/brif/ra0 ] && return 0
+    if [ -d /sys/class/net/br-lan/brif/ra0 ]; then
+        brctl delif br-lan ra0 2>/dev/null || return 1
+        detached=1
+    elif [ -L /sys/class/net/ra0/master ] || [ -e /sys/class/net/ra0/master ] || [ -d /sys/class/net/ra0/brport ]; then
+        return 1
+    fi
+
+    brctl addif br-campus ra0 2>/dev/null && return 0
+    if [ "$detached" -eq 1 ]; then
+        brctl addif br-lan ra0 2>/dev/null || logger -t apbridge "failed to restore ra0 to br-lan"
+    fi
+    return 1
+}
+
 start() {
     (
         i=0
         while [ $i -lt 40 ]; do
-            if iwinfo ra0 info 2>/dev/null | grep -q "Mode: Master"; then
-                brctl delif br-lan ra0 2>/dev/null
-                brctl addif br-campus ra0 2>/dev/null && \
-                    logger -t apbridge "ra0 -> br-campus ok"
-                ifconfig ra0 up 2>/dev/null
+            if apbridge_attach && ifconfig ra0 up 2>/dev/null; then
+                logger -t apbridge "ra0 -> br-campus ok"
                 exit 0
             fi
             i=$((i+1))
             sleep 3
         done
-        logger -t apbridge "ra0 not found after 120s"
+        logger -t apbridge "ra0 -> br-campus failed after 120s"
+        exit 1
     ) &
 }
 

@@ -10,15 +10,16 @@ description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园�
 
 ## 操作纪律（先读：违反一次就可能让人当场断网）
 
+- **未认证时的流量阻断**。开机、重载、正在登录、登录失败、认证未确认或过期时，必须默认丢弃路由型 LAN 的外发流量，禁止改走备用 WAN。保留路由器本机认证、探测及 LAN 管理。唯一的浏览器引导例外是把普通 HTTP 就地转向可用的本机 `/monitor/`。面板未安装、停用或检查失败时丢弃，不跳转。禁止为引导放通外网或拦截 TLS。恢复转发须同时确认校园口在线和本机处理服务正常，详见第 6.5 步。
 - **任何会中断转发/认证的动作，执行前必须先告知用户并取得同意**，并说清三件事：会断多久、为什么必须现在做、怎么回退。
-- **能不停机验证的，别用重启验证**：改完只 `firewall reload` → 看规则计数（`iptables -L <链> -v -n`）→ 从客户端 `curl` 一次，足够证明生效；"重启后是否保持"这类问题等用户离开或明确同意再做。
+- **优先只读验证**。先查看 `sh /usr/libexec/disguise-gate.sh status` 和规则计数。防火墙重载会撤销许可，恢复转发要等校园口重新验证和本机处理服务检查通过。重载或重启前都要征得同意。
 - 用户正在用网时（在跟你对话、在下载、在上课）默认不动；先约时间。
 
 | 动作                                             | 会断多久                 | 要求                                                                      |
 | ------------------------------------------------ | ------------------------ | ------------------------------------------------------------------------- |
 | `/etc/init.d/ua3f restart`                       | 数秒断流，**且通常会连带掉认证（实测 4–6 分钟）**；重建失败就一直断 | 先问"现在能断吗"，得到明确同意再动；重启后要主动补一次登录（见第 5 步） |
 | `/etc/init.d/network reload`、改 `network`、改桥 | 5–15 秒，可能丢默认路由  | 同上；改前先 `cp /etc/config/network /etc/config/network.bak.$(date +%s)` |
-| `/etc/init.d/firewall reload`                    | 通常 <1 秒，规则写错就断 | 同上；改前 `uci show firewall > /tmp/fw.bak`                              |
+| `/etc/init.d/firewall reload`                    | LAN 暂停至重新验证通过，可能持续数十秒或更久 | 同上，改前 `uci show firewall > /tmp/fw.bak` |
 | 改 WiFi `.dat`、重启 WiFi、重启/断电路由器       | 30 秒–2 分钟             | 确认用户不在下载/开会/考试                                                |
 
 **真断了怎么办**：立刻给可粘贴的恢复命令（先 `firewall reload`、UA3F 没跑才拉起、再 `curl` 验证），并说明是自己哪一步导致的；不要等用户来问。
@@ -238,6 +239,10 @@ uci commit wan-probe
 ## 第 3 步：装认证保活
 
 ```sh
+mkdir -p /usr/libexec
+cp scripts/wan-probe.sh scripts/urandom.sh scripts/net-state.sh scripts/lan-gate.sh /usr/libexec/ || exit 1
+chmod 755 /usr/libexec/wan-probe.sh /usr/libexec/urandom.sh /usr/libexec/net-state.sh /usr/libexec/lan-gate.sh || exit 1
+# 手动部署时先完成第 6.5 步的阻断规则，再启动认证、接入校园口或变更默认路由。
 cp scripts/campus-drcom.sh /usr/libexec/campus-drcom.sh
 cp scripts/campus-drcom.init /etc/init.d/campus-drcom
 chmod 755 /usr/libexec/campus-drcom.sh /etc/init.d/campus-drcom
@@ -303,11 +308,13 @@ uci set firewall.portal_block.reload='1'
 uci commit firewall && /etc/init.d/firewall reload
 ```
 
-验证（三条一起看才算对）：路由器上 `curl -s -o /dev/null -w '%{http_code}\n' http://1.1.1.1:8888/webauth.do` 仍有 200/302；内网设备打开 `http://1.1.1.1:8888/` **立即**失败（不是转圈到超时）；`iptables -t mangle -S PREROUTING | head -3` 第一条是 `-d 1.1.1.1 ... --dport 8888 -j RETURN`。
+在闸门已开时验证门户屏蔽。路由器访问门户仍能收到 200 或 302，内网设备访问同一地址应被拒绝。检查 `iptables -t mangle -S PREROUTING` 时，门户端口的 `RETURN` 应排在透明代理入口之前。面板的 HTTP 引导规则可以排在它前面。未认证时，客户端访问门户端口会被直接丢弃，可能等到超时。
 关掉：`uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload`（会把 mangle 旁路一起撤掉）。彻底撤销：删 `firewall.block_portal_lan` 与 `firewall.portal_block` 两段、`rm /etc/portal-block.dsh`、删掉 `mangle PREROUTING` 里那条 8888 RETURN，再重载防火墙。
 注意三点：只影响经路由器 NAT 的流量，第 9 步的透明 AP（二层桥）客户端不受影响；AC 地址/端口换了要同步 `dest_ip`/`dest_port`（`campus-drcom.main.acip` 一起改）；没有 UA3F 的机器上 include 仍然无害（RETURN 之后照常 REJECT）。
 
 ## 第 4 步：单出口看门狗（顺序强制）
+
+使用 `scripts/install.sh` 时，新建接口默认设置 `defaultroute=0`，已有接口保留原配置。传入 `--switch` 才会试切并验证出口。以下为手动部署示例，请按实际设备调整接口名，已有桥接配置时保留原设备。
 
 ```sh
 cp scripts/campus-guard.sh /usr/libexec/campus-guard.sh
@@ -318,6 +325,7 @@ chmod 755 /usr/libexec/campus-guard.sh /etc/init.d/campus-guard
 uci set network.campus=interface
 uci set network.campus.proto='dhcp'
 uci set network.campus.device='eth0.2'
+uci set network.campus.defaultroute='1'    # 允许 campus 接收默认路由
 uci set network.campus.metric='0'          # 唯一默认出口
 uci commit network
 uci add_list firewall.@zone[1].network='campus'; uci commit firewall
@@ -335,7 +343,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 - 而旧版看门狗在"连续 3 次探测失败"时会 `ip route del` 掉校园默认路由，赌"metric 20 的热点接管"。备用出口不在时，这一刀删掉的就是**唯一的默认路由**——不是接管，是全网断，而且要等 `campus-guard` 下一轮探测恢复（≥30 秒）才能自己爬回来；
 - 换句话说，那个"双出口"从来没真正双过，只是给断网多准备了一条路径。
 
-现在的看门狗是**只读观察者**：探测、写缓存、刷心跳、标状态，**一行路由都不改**。
+看门狗不改路由。它负责更新认证许可，另写缓存、心跳和故障标记。**本轮未确认在线就撤销许可**，无需等到第 3 次失败。只有本轮绑定校园口并返回 `204` 才能续期。
 
 | 探测结果 | 看门狗动作 |
 | --- | --- |
@@ -349,11 +357,6 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 
 
 **四个守护脚本共用一次探测**（`scripts/wan-probe.sh`）。`campus-guard`(12–28s 随机)、`diag-log`(30±10s 随机)、`wb-blackbox`(60s)、`campus-drcom`(60s) 原本各探一次同一个 `generate_204`，合计 420 次/小时，而结果本来就该是同一个。现在把"探"和"用"拆开：
-
-```sh
-cp scripts/wan-probe.sh /usr/libexec/wan-probe.sh && chmod 755 /usr/libexec/wan-probe.sh
-cp scripts/urandom.sh /usr/libexec/urandom.sh && chmod 755 /usr/libexec/urandom.sh   # 真随机节拍
-```
 
 | 角色 | 谁                                        | 调用                            | 行为                                                |
 | ---- | ----------------------------------------- | ------------------------------- | --------------------------------------------------- |
@@ -380,7 +383,6 @@ cp scripts/urandom.sh /usr/libexec/urandom.sh && chmod 755 /usr/libexec/urandom.
 | `unknown` | 探测库缺失、无探测地址 | 判不了 | **什么推断都不要做** |
 
 ```sh
-cp scripts/net-state.sh /usr/libexec/net-state.sh && chmod 755 /usr/libexec/net-state.sh
 /usr/libexec/net-state.sh -g        # online / captive / offline / unknown（退 0/2/1/3）
 /usr/libexec/net-state.sh -j        # {"state":"online","code":"204","age":"3","source":"cache"}
 ```
@@ -474,7 +476,7 @@ chmod 755 /usr/libexec/wb-blackbox.sh /etc/init.d/wb-blackbox
 
 1. **`ARCHIVE_BASE` 指到共享根下的子目录**，而不是挂载点本身。例：硬盘挂在 `/mnt/disk`，但电脑上浏览的是共享里的 `disk` 文件夹 → 写 `/etc/wb-blackbox.conf`：`ARCHIVE_BASE=/mnt/disk/share`（现场就是这个情形，写成 `/mnt/disk` 会落在共享根，PC 侧看不到）。验证方式不是猜，是 `sh /usr/libexec/wb-blackbox.sh disk` 看它到底往哪写，再去 PC 上对一遍。
 2. **盘没挂上时必须拒绝写。** 路径不存在时 `mkdir -p` 会在 overlay 上建出一个同名目录，归档"成功"但写进了 943MB 的闪存。判据用 `df -P` 的挂载点：`[ "$(df -P "$ARCHIVE_BASE"|awk 'NR==2{print $6}')" = "$(df -P /|awk 'NR==2{print $6}')" ]` 就说明退化了，本次不归档并记一条日志。（**别用 `stat -c %d` 比设备号**——这台设备的 busybox 根本没有 `stat`。）
-3. **在归档目录放一份 `latest.txt`**：纯文本写着最近一次事故的 `meta`（reason/时间/默认出口/网关/conntrack/ua3f pid）加一句解包命令。这样打开硬盘就能看，不用先解压。
+3. **查看归档目录中的 `latest.txt`**。它记录最近一次成功归档的文件名、大小、现场摘要和解包命令。归档时 `/tmp` 需能容纳一份未压缩的 tar，并需有 `mktemp`、`sha256sum` 和相应的解压工具。脚本回读压缩包，比对解压前后两份 tar 的 SHA-256，读取包内 `meta.txt`，发布归档和摘要后才记录 `ARCHIVED`。若只更新摘要失败，已校验的归档仍在，旧摘要保留，日志中会写明新文件名。
 
 **暖机判据要用"系统运行时长"，不是"本进程启动时长"。** `WARMUP=180` 本意是躲开开机时 DHCP 没完成的误报，但如果写成 `now - boot_ts`，出故障时有人（看门狗或你自己）把黑匣子重启一次，它就重新数 180 秒——正好把眼前这次事故挡在门外。2026-12-12 实测踩到：20:23 重启，20:24–20:30 那次掉认证全程落在它自己的暖机期里，一份现场都没抓到。改成 `[ "$(cut -d. -f1 /proc/uptime)" -ge "$WARMUP" ]` 即可，系统早就跑够了就直接判。
 
@@ -571,25 +573,23 @@ IPID 无法改写（内核无 `xt_IPID`/`NET_ACT_PEDIT`），实测每条流随�
 
 ## 第 6.5 步：伪装闸门（UA3F 失效就断网，别让原始指纹出门）
 
-第 6 步解决"改得够不够像"，这一步解决**"没改成的时候会不会漏"**。
+主安装脚本在变更网络之前先阻断 LAN。手动部署请在第 3 步复制探测库后先完成本节，升级时同步更新认证服务、看门狗和闸门。保留有线管理通道。无论是否传入 `--switch`，只要校园口没有成为默认出口，路由型 LAN 就无法出网。
 
-UA3F 失效有两类结局，只有一类会付代价：
-
-| 失效形态 | 后果 |
-| --- | --- |
-| 规则在、进程没了 | 包转到没人听的 `:1080`，黑洞化，**不漏** |
-| **规则不在了** | LAN 原始 TCP 直接出校园口 → 多设备指纹 → **封号 5 分钟** |
-
-第二类有三个真实窗口：开机时 ua3f 起得比转发晚、`/etc/init.d/ua3f restart` 的规则重建、`mangle` 被 flush / `firewall reload` 之后的空档。
+仅支持单个 `lan` 接口的主 IPv4 网段和 `fw3`。需要 `ipset` 的 `hash:net` 超时支持，以及 `iptables` 的 `raw`、`addrtype`、`set` 和 `comment` 模块。系统启用 IPv6 时还需要 `ip6tables`。安装前确认没有绕过防火墙的流量分载或 HNAT。脚本检测到已启用的分载配置或 HNAT 开关会中止，但检测范围不覆盖所有厂商固件。
 
 ```sh
+mkdir -p /usr/libexec/gh-monitor-jump
+cp scripts/monitor-jump.sh /usr/libexec/gh-monitor-jump/jump || exit 1
+chmod 755 /usr/libexec/gh-monitor-jump/jump
 cp scripts/disguise-gate.sh   /usr/libexec/disguise-gate.sh
 cp scripts/disguise-gate.init /etc/init.d/disguise-gate
 cp scripts/disguise-gate.dsh  /etc/disguise-gate.dsh
 chmod 755 /usr/libexec/disguise-gate.sh /etc/init.d/disguise-gate /etc/disguise-gate.dsh
 
-# 挂成 fw3 include：每次 reload 重建链（自建链会被 fw3 清掉）+ 立即判一轮
+# 先建立阻断规则，再注册重载钩子。重载后要重新验证，不能沿用旧许可。
+/usr/libexec/disguise-gate.sh arm || exit 1
 uci set firewall.disguise_gate=include
+uci set firewall.disguise_gate.enabled='1'
 uci set firewall.disguise_gate.type='script'
 uci set firewall.disguise_gate.path='/etc/disguise-gate.dsh'
 uci set firewall.disguise_gate.reload='1'
@@ -602,7 +602,9 @@ sleep 3
 sh /usr/libexec/disguise-gate.sh status      # 五条证明 + 闸门开/关
 ```
 
-正常时应看到 `probe: proc=1 pre=1 out=1 tproxy=1 port=1` 且 `gate: open`。看到 `gate: closed` 不是故障，是"证不出来就不放行"——先看 `reason:`。
+用 `status` 看最近一次判定 `last decision` 和当前许可。`rules: missing` 表示无法确认阻断，应先断开校园出口再排查。`auth: unconfirmed` 或 `gate: closed` 表示暂不放行。正常转发需要 `rules: ok`、`auth: online` 和 `gate: open` 同时成立。
+
+`campus-guard` 绑定当前校园口探测。只有出口、地址和登录状态在本轮内保持一致，且 `generate_204` 返回 `204`，才给主 LAN 网段续期 40 秒。这个结果是联网判据，无法证明门户上登录的账号身份。`disguise-gate` 对本机处理服务的检查另行续期 25 秒。两项都通过才交回原有防火墙处理。探测有间隔，真实掉线到阻断之间可能有延迟。
 
 五条证明缺一不可，都只看本地表，不发包：
 
@@ -612,7 +614,11 @@ sh /usr/libexec/disguise-gate.sh status      # 五条证明 + 闸门开/关
 4. 存在 `--on-port 1080` 的 TPROXY 规则
 5. `:1080` 在 `LISTEN`（读 `/proc/net/tcp*`）
 
-**极性是默认关**：链底恒 `DROP`，健康才在链首插 `ACCEPT`。所以任何 reload/重启窗口都是 fail-closed。
+**未认证时的流量阻断**由 `lan-gate.sh` 管理。`raw PREROUTING` 在透明代理前检查 LAN 外发，`FORWARD` 和 `INPUT` 补拦。当两个许可都有效时，规则返回原防火墙继续处理。重载后清空旧许可。路由器本机的认证和管理流量仍可用。
+
+未确认认证时，闸门检查本机 `/monitor/`、`/cgi-bin/monitor`、采集时间和独立跳转站点。仅检查通过后，才把 LAN 发往外部的 TCP 80 引到 LAN 地址的 `18081` 端口。独立的 uhttpd 只提供跳转 CGI，GET 和 HEAD 返回 `302`，目标固定为 `http://<LAN 地址>/monitor/`，不带原网址。跳转依赖 `REDIRECT` 模块。面板未装、数据超过 10 秒未更新或自检失败时，撤销引导并丢弃外发。引导许可最长 25 秒。
+
+手机或电脑发出普通 HTTP 联网探测时，系统可能弹出面板。HTTPS、QUIC、仅使用加密探测或无法解析域名的设备无法靠这个机制自动跳转，可直接访问 LAN 地址。
 
 **两道保险，缺一不可**（都是 2026-12-13 一次真实断网换来的）：
 
@@ -629,16 +635,9 @@ crontab -l | grep disguise-gate          # 应有 * * * * * /usr/libexec/disguis
 
 - **关闸不影响认证**：`campus-guard`/`campus-drcom` 走 `OUTPUT`，不经过 `FORWARD`。闸门关着时认证照常、日志照常，只是内网设备上不了网。
 - **绝不自动重启 ua3f**：那会连带掉认证 4–6 分钟。修一个"规则丢了"不值得制造一次真实掉线。
-- **管不到透明 AP**（`ra0` 二层桥进 `br-campus`，`bridge-nf-call-iptables=0`），也**管不到 UDP/QUIC**（UA3F 只终结 TCP）。原文 §5.5 有完整边界清单。
+- **适用范围**为路由型 LAN。未认证时 UDP 和 QUIC 也丢弃。当前没有 IPv6 认证判据，IPv6 外发始终阻断。直接桥入校园网的透明 AP 不经过此闸门。
 
-回滚：
-
-```sh
-uci delete firewall.disguise_gate; uci commit firewall
-/etc/init.d/disguise-gate disable; /etc/init.d/disguise-gate stop
-iptables -D FORWARD -i br-lan -o br-campus -j DISGUISE_GATE 2>/dev/null
-iptables -F DISGUISE_GATE; iptables -X DISGUISE_GATE
-```
+回滚前请先断开校园出口，通过有线 LAN 恢复部署前备份的网络、防火墙、计划任务及服务配置。仅恢复默认路由并不会撤销 LAN 阻断。不要用清空规则或强制放行来恢复联网。
 
 ## 第 6.6 步：开机顺序（一处定义，升级后重跑）
 
@@ -805,7 +804,7 @@ brctl delif br-campus ra0 2>/dev/null; brctl addif br-lan ra0 2>/dev/null
 用户常问"能不能看实时 CPU/温度/网速"。软件源已死，`luci-app-statistics` 装不了，**不要尝试 opkg**——用自带的 uhttpd 就能做：
 
 ```sh
-# monitor/ 目录整个传上去
+# 上传整个 monitor/。若未装主程序，同级 scripts/ 也需包含 wan-probe.sh 和 net-state.sh。
 sh monitor/install.sh
 # 打开 http://<LAN IP>/monitor/
 ```
@@ -826,13 +825,13 @@ LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量
 
 | 优先级 | 条件 | 横幅 |
 | --- | --- | --- |
-| 1 | 闸门 `gate=closed` | 伪装层没在工作 / 伪装失效，**内网已被主动切断**（`detail` 里带五条证据缺了哪条） |
+| 1 | 闸门 `gate=error` 或 `gate=closed` | 分别提示无法确认阻断规则、认证尚未确认或本机处理服务异常 |
 | 2 | 探针 `offline` | 校园网断线（带 code 与结论年龄） |
 | 3 | 探针 `captive` | 校园网未认证，campus-drcom 正在退避重试 |
 | 4 | `campus-guard` 有 degraded 标记 | 出口连续 3 次探测失败 |
 | 5 | 都正常 | 不显示 |
 
-第 1 条排最前是有原因的：闸门关着时**路由器自己是有网的**（探测走 OUTPUT），只有客户端上不了，最容易被人当成"路由器坏了"。横幅会直接说明是"主动切断"，而不是让人去查网线。
+闸门状态优先显示。路由器本机仍能发起探测，但上游也可能断线。请结合横幅和出口探测结果判断原因。
 
 两个实现细节，改的时候别踩：
 
@@ -1251,12 +1250,17 @@ sed -i 's/^ApCliEnable=.*/ApCliEnable=0/' "$DAT" && wifi reload
 
 ## 验收清单
 
+先在隔离的测试 LAN 验证以下三种状态，勿在用户正在使用的网络上强制退出认证。
+
+- [ ] 未认证且面板可用时，从 LAN 客户端打开普通 HTTP 网页，`302` 的目标仅含路由器 LAN 地址和 `/monitor/`。HTTPS、QUIC 和其他外发流量被丢弃。路由器管理仍可用。
+- [ ] 未安装面板、采集停止或跳转端口不可用时，待下一轮检查后重试。HTTP 也应超时，无 `Location`，外网侧看不到测试流量。再检查已有连接、备用 WAN 和重载后的行为。
+- [ ] 校园口恢复在线且本机处理正常后，`sh /usr/libexec/disguise-gate.sh status` 显示 `rules: ok`、`auth: online`、`gate: open`。新建 HTTP 连接不再跳转。
 - [ ] `generate_204` = 204
 - [ ] `ip route show default` 首条是校园口
 - [ ] `https://www.baidu.com` 200
 - [ ] `pgrep -f campus-drcom`、`campus-guard`、`ua3f` 都在
 - [ ] `iptables -S FORWARD | grep 3544` 有 DROP
-- [ ] 内网设备打开 `http://1.1.1.1:8888/` 立即失败，而路由器上 `curl` 同一地址仍有响应；`iptables -t mangle -S PREROUTING | head -3` 第一条是门户 RETURN（门户屏蔽规则生效）
+- [ ] 闸门已开时，内网设备访问门户端口被拒绝，路由器访问同一地址仍有响应。门户的 `RETURN` 规则应排在透明代理入口之前。
 - [ ] 抓包：单一源 IP、TTL 全 64、SYN 无 TS
 - [ ] `zone_wan_input` 结尾是 `src_REJECT`，`0.0.0.0` 上无管理端口暴露（第 8 步）
 - [ ] `network.campus.hostname='*'`，`ip maddr show dev <WAN>` 不含 `224.0.0.251`
@@ -1278,15 +1282,11 @@ sed -i 's/^ApCliEnable=.*/ApCliEnable=0/' "$DAT" && wifi reload
 
 ## 回滚
 
-```sh
-uci set network.campus.metric='10'; uci commit network
-/etc/init.d/network reload
-/etc/init.d/campus-drcom stop; /etc/init.d/campus-guard stop
-```
+`--switch` 失败时，安装脚本会尝试恢复试切前的 `metric` 和 `defaultroute`，原先未设置的选项会删除。新建的 `campus` 接口会保留，默认路由仍关闭。此操作不撤销服务安装、计划任务或防火墙修改。
 
-没有备用出口之后，"回滚"只意味着让校园口退成 metric 10（不再抢默认路由），再把另一个真实存在的 WAN 接回来——`network.wan.metric` 这类写法不再适用。
+**仅切回原 WAN 不会恢复客户端转发。** 校园口不再是默认出口时，闸门会继续阻断 LAN 外发。安装失败也可能保留暂停标记。
 
-`/etc/config/network.bak.*` 里保留了多个时间点备份。
+如需恢复原网络，先保留有线 LAN 管理通道并断开校园出口，确认原 WAN 可用。对照安装前的备份恢复网络、防火墙、计划任务和服务配置。用 `ip -4 route show default` 核对出口，分别检查路由器和客户端能否联网。不要靠清空防火墙规则或强制放行来恢复联网。
 
 ## 绝对不要做
 

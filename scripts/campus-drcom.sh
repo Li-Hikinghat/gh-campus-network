@@ -23,6 +23,7 @@ AUTH_KEEP=5
 # 出口探测结果共享（本脚本是"读方"：周期检查复用 campus-guard 的结果，
 # 只有登录后的确认和 once 模式才自己真探，见下面的 probe / probe_shared）
 . /usr/libexec/wan-probe.sh 2>/dev/null
+. /usr/libexec/lan-gate.sh || exit 1
 
 get() { uci -q get "$NAME.main.$1"; }
 
@@ -260,6 +261,7 @@ pin_portal_route() {
 
 login() {
     local ip mac qs ck sid code p
+    lg_revoke || :  # 先撤销转发，再检查参数或尝试登录。登录脚本不签发放行许可。
     ip=$(iface_ip)
     if [ -z "$ip" ]; then
         log "no IPv4 on $IFACE yet, skip"
@@ -409,6 +411,7 @@ if [ "$1" = "once" ]; then
     # 期间旧实例可能还在等 curl，和新实例抢同一个门户会话。
     trap 'lock_drop; exit 0' INT TERM
     trap 'lock_drop' EXIT
+    lg_revoke || :
     p=$(probe)
     log "once: probe ${p:-timeout}"
     login && exit 0
@@ -430,6 +433,7 @@ while :; do
     beat
 
     if [ "$ENABLED" != "1" ]; then
+        lg_revoke || :
         log "disabled in config, idling"
         nap 60
         continue
@@ -437,6 +441,7 @@ while :; do
 
     # 接口还没拿到地址（刚开机 / 刚换桥）时，短等重试，不要当成认证失败去退避
     if [ -z "$(iface_ip)" ]; then
+        lg_revoke || :
         log "waiting for IPv4 on $IFACE (link not ready yet)"
         nap 10
         continue
@@ -450,6 +455,7 @@ while :; do
         continue
     fi
 
+    lg_revoke || :
     # 宵禁时段：只探测，不登录。校区恢复后下一轮就会正常认证。
     if [ "$force" = "0" ] && in_quiet_hours; then
         log "quiet hours ${QUIET_START}-${QUIET_END}, skip login (probe ${p:-timeout})"

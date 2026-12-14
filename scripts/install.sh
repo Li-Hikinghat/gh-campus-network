@@ -7,19 +7,18 @@
 #
 #   --vlan     必填。从门户跳转的 302 Location 里取（`vlan=` 后面那串四位数字），
 #              每栋楼不同，本文档不写具体值
-#   --switch   安装并验证通过后，把校园口切成默认出口（会同时启用看门狗）
+#   --switch   启动看门狗后试切校园口，验证失败则恢复切换前的路由设置
 #   --acip     AC（网关）地址；不给就取 --portal 里的 IP，再退回 1.1.1.1
 #
-# 不带 --switch 时只建接口（metric 10）、装服务、不改变现有上网路径。
-# 会额外写一条防火墙规则：LAN → AC:门户端口 一律 REJECT，防止内网设备打开
-# 门户页、用别的账号"抢认证"（关掉见文末，只影响内网设备，不影响认证脚本）。
+# 不带 --switch 时保留已有接口设置，新建接口不接收默认路由。
+# 两种安装方式都会阻断未认证的 LAN 外发，包括其他 WAN。请从有线 LAN 操作。
 
 set -u
 
 USERID=""
 PASSWD=""
 SWITCH=0
-IFACE=eth0.2
+IFACE=""
 ACNAME=hhxy
 ACIP=1.1.1.1
 ACIP_SET=0
@@ -69,40 +68,70 @@ say "环境检查"
 [ -f /etc/openwrt_release ] || die "这不是 OpenWrt 系统"
 . /etc/openwrt_release
 echo "  $DISTRIB_DESCRIPTION ($DISTRIB_TARGET / $DISTRIB_ARCH)"
-command -v uci >/dev/null || die "缺少 uci"
-[ -d "/sys/class/net/$IFACE" ] || die "接口 $IFACE 不存在，请用 --iface 指定物理 WAN 口（board.json 里 wan.device）"
+for cmd in uci ubus ip curl fw3 iptables ipset; do
+    command -v "$cmd" >/dev/null || die "缺少 $cmd，无法建立 LAN 阻断规则"
+done
+if [ -d /proc/sys/net/ipv6 ]; then
+    command -v ip6tables >/dev/null || die "IPv6 已启用，但缺少 ip6tables"
+fi
+for lib in wan-probe.sh urandom.sh net-state.sh lan-gate.sh monitor-jump.sh disguise-gate.sh disguise-gate.init disguise-gate.dsh; do
+    [ -s "$HERE/$lib" ] || die "缺少 $lib，请上传完整的 scripts/ 目录"
+done
+. "$HERE/lan-gate.sh" || die "无法读取 LAN 阻断规则"
+lg_check_offload || die "检测到流量分载或 HNAT，已有连接可能绕开阻断。请先核对加速设置"
+lg_lan && [ "$LG_IF" = "$(lg_device lan)" ] || die "无法确认当前 LAN 接口和 IPv4 地址"
+pending=$(uci -q changes firewall) || die "无法读取 firewall 配置"
+[ -z "$pending" ] || die "firewall 有待应用的改动，请先处理后再安装"
+
+# 不把 LuCI 尚未应用的改动一起提交，也不把已有的桥接接口改回物理口。
+pending=$(uci -q changes network) || die "无法读取 network 配置"
+[ -z "$pending" ] || die "network 有待应用的改动，请先处理后再安装"
+if section=$(uci -q get network.campus); then
+    [ "$section" = interface ] || die "network.campus 已被其他类型的配置占用"
+    device=$(uci -q get network.campus.device || uci -q get network.campus.ifname) || die "无法确定已有 campus 设备"
+    [ -n "$device" ] || die "已有 campus 未指定设备"
+    [ -z "$IFACE" ] || [ "$IFACE" = "$device" ] || die "campus 已使用 $device，拒绝改为 $IFACE"
+    IFACE=$device
+    NEW_CAMPUS=0
+else
+    IFACE=${IFACE:-eth0.2}
+    NEW_CAMPUS=1
+fi
+[ -d "/sys/class/net/$IFACE" ] || die "接口 $IFACE 不存在，请核对校园口设备"
 
 say "备份 /etc/config/network"
-cp -p /etc/config/network "/etc/config/network.bak.$TS"
+cp -p /etc/config/network "/etc/config/network.bak.$TS" || die "备份 network 失败"
 # network 里可能有 PPPoE 账号口令；备份留在 /etc/config 就会跟着 sysupgrade
 # 和"配置导出"一起走，所以副本也按凭据文件对待，确认没问题后删掉。
-chmod 600 "/etc/config/network.bak.$TS"
+chmod 600 "/etc/config/network.bak.$TS" || die "无法限制备份文件权限"
 echo "  -> /etc/config/network.bak.$TS（600，确认无误后删除）"
 
 say "安装脚本"
-cp "$HERE/campus-drcom.sh"   /usr/libexec/campus-drcom.sh
-cp "$HERE/campus-guard.sh"   /usr/libexec/campus-guard.sh
-cp "$HERE/campus-drcom.init" /etc/init.d/campus-drcom
-cp "$HERE/campus-guard.init" /etc/init.d/campus-guard
-cp "$HERE/wb-blackbox.sh"    /usr/libexec/wb-blackbox.sh
-cp "$HERE/wb-blackbox.init"  /etc/init.d/wb-blackbox
-cp "$HERE/wan-probe.sh"      /usr/libexec/wan-probe.sh
-cp "$HERE/probe-watchdog.sh" /usr/libexec/probe-watchdog.sh
-cp "$HERE/probe-watchdog.init" /etc/init.d/probe-watchdog
-cp "$HERE/portal-block.dsh"  /etc/portal-block.dsh
-# 伪装闸门（fail-closed）：没有它，UA3F 失效时 LAN 的原始流量会直接出校园口
-cp "$HERE/disguise-gate.sh"   /usr/libexec/disguise-gate.sh
-cp "$HERE/disguise-gate.init" /etc/init.d/disguise-gate
-cp "$HERE/disguise-gate.dsh"  /etc/disguise-gate.dsh
-cp "$HERE/boot-order.sh"      /usr/libexec/boot-order.sh
-chmod 755 /usr/libexec/campus-drcom.sh /usr/libexec/campus-guard.sh \
-          /usr/libexec/wb-blackbox.sh /usr/libexec/wan-probe.sh \
-          /usr/libexec/probe-watchdog.sh /usr/libexec/disguise-gate.sh \
-          /usr/libexec/boot-order.sh \
-          /etc/init.d/campus-drcom /etc/init.d/campus-guard \
-          /etc/init.d/wb-blackbox /etc/init.d/probe-watchdog \
-          /etc/init.d/disguise-gate \
-          /etc/portal-block.dsh /etc/disguise-gate.dsh
+install_script() {
+    cp "$HERE/$1" "$2" && chmod 755 "$2" || die "安装 $1 失败"
+}
+mkdir -p /usr/libexec/gh-monitor-jump || die "无法创建跳转站点目录"
+install_script monitor-jump.sh /usr/libexec/gh-monitor-jump/jump
+for lib in wan-probe.sh urandom.sh net-state.sh boot-order.sh lan-gate.sh; do
+    install_script "$lib" "/usr/libexec/$lib"
+done
+for svc in campus-drcom campus-guard wb-blackbox probe-watchdog disguise-gate; do
+    install_script "$svc.sh" "/usr/libexec/$svc.sh"
+    install_script "$svc.init" "/etc/init.d/$svc"
+done
+install_script portal-block.dsh /etc/portal-block.dsh
+install_script disguise-gate.dsh /etc/disguise-gate.dsh
+
+say "先阻断 LAN 外发，保留路由器认证和 LAN 管理"
+# 先挂钩再改网络。失败时保留暂停标记，重跑成功后才允许重新探测。
+: > "$LG_HOLD" || die "无法暂停放行"
+/usr/libexec/disguise-gate.sh arm || die "无法建立 LAN 阻断规则，请先断开校园出口并检查防火墙依赖"
+uci -q set firewall.disguise_gate=include &&
+uci -q set firewall.disguise_gate.type='script' &&
+uci -q set firewall.disguise_gate.path='/etc/disguise-gate.dsh' &&
+uci -q set firewall.disguise_gate.enabled='1' &&
+uci -q set firewall.disguise_gate.reload='1' &&
+uci -q commit firewall || die "无法保存 LAN 阻断规则"
 
 say "写入凭据（0600，明文）"
 touch /etc/config/campus-drcom
@@ -142,13 +171,20 @@ fi
 echo "  改地址：uci set wan-probe.main.check_url='http://…/generate_204'; uci commit wan-probe"
 echo "  改完要 /etc/init.d/campus-guard restart（长驻脚本启动时只读一次）"
 
-say "建 campus 接口（先 metric 10，不抢默认路由）"
-uci -q set network.campus=interface
-uci -q set network.campus.proto='dhcp'
-uci -q set network.campus.device="$IFACE"
-uci -q set network.campus.metric='10'
-uci -q set network.campus.peerdns='1'
-uci -q commit network
+if [ "$NEW_CAMPUS" = 1 ]; then
+    say "新建 campus 接口（不接收默认路由）"
+    # 单靠 metric 10 仍会抢在 metric 20 的 WAN 前面。
+    uci -q set network.campus=interface &&
+    uci -q set network.campus.proto='dhcp' &&
+    uci -q set network.campus.device="$IFACE" &&
+    uci -q set network.campus.defaultroute='0' &&
+    uci -q commit network || {
+        uci -q revert network.campus
+        die "创建 campus 失败，未应用网络"
+    }
+else
+    say "保留现有 campus 接口配置（$IFACE）"
+fi
 
 say "并入 wan 防火墙区"
 if ! uci -q get firewall.@zone[1].network | grep -qw campus; then
@@ -179,16 +215,8 @@ uci -q set firewall.portal_block=include
 uci -q set firewall.portal_block.type='script'
 uci -q set firewall.portal_block.path='/etc/portal-block.dsh'
 uci -q set firewall.portal_block.reload='1'
-# 伪装闸门也挂成 include：fw3 每次 reload 都会把自建链清掉，
-# 只靠开机建一次的话，reload 之后闸门就静默消失（fail-open）。
-uci -q set firewall.disguise_gate=include
-uci -q set firewall.disguise_gate.type='script'
-uci -q set firewall.disguise_gate.path='/etc/disguise-gate.dsh'
-uci -q set firewall.disguise_gate.reload='1'
-uci -q commit firewall
-echo "  LAN -> $ACIP:$PPORT  REJECT（含 UA3F 前置旁路）"
-echo "  想让内网设备自己认证（或要看门户）就关掉："
-echo "    uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload"
+uci -q commit firewall || die "保存防火墙配置失败"
+echo "  LAN -> $ACIP:$PPORT  REJECT（独立于未认证时的全出口阻断）"
 
 say "关闭空转服务的开机自启"
 # 这些服务装了、也 enable 过，但开机拉起来立刻退出（或根本起不来）：
@@ -214,34 +242,22 @@ if [ -n "$DISABLED_LIST" ]; then
     echo "  本次停用：$DISABLED_LIST"
 fi
 
-say "应用网络"
-nohup /etc/init.d/network reload >/tmp/install_net.log 2>&1 &
-sleep 12
-
-say "应用防火墙（含上面的门户屏蔽规则）"
-/etc/init.d/firewall reload
-if iptables -S 2>/dev/null | grep -q -- "--dport $PPORT"; then
-    echo "  规则已生效（iptables 里能看到 --dport $PPORT）"
-else
-    echo "  未能在 iptables 里确认（非 fw3/iptables 后端）；请核对 nft list ruleset | grep $PPORT"
-fi
-if iptables -t mangle -S PREROUTING 2>/dev/null | grep -q -- "--dport $PPORT"; then
-    echo "  门户旁路已在 PREROUTING（排在 UA3F 之前）"
+if [ "$NEW_CAMPUS" = 1 ]; then
+    say "应用新接口"
+    /etc/init.d/network reload >/tmp/install_net.log 2>&1 || die "网络重载失败，见 /tmp/install_net.log"
+    sleep 12
 fi
 
-say "启动伪装闸门（fail-closed）"
-# 顺序：firewall reload（include 建链，链底 DROP）→ 闸门进程判一轮 → 证明通过才开闸
-/etc/init.d/disguise-gate enable >/dev/null 2>&1
-/etc/init.d/disguise-gate restart >/dev/null 2>&1
-sleep 3
-sh /usr/libexec/disguise-gate.sh status 2>/dev/null | sed 's/^/  /'
-if iptables -C DISGUISE_GATE -j ACCEPT 2>/dev/null; then
-    echo "  闸门已开：UA3F 三重证明通过，LAN 正常转发"
-else
-    echo "  !! 闸门处于关闭态 —— LAN 现在上不了校园网"
-    echo "     这不是故障，是「伪装不可证就不放行」的预期行为。查原因："
-    echo "     sh /usr/libexec/disguise-gate.sh status"
-fi
+say "应用防火墙并检查 LAN 阻断规则"
+check_gate() {
+    /usr/libexec/disguise-gate.sh check && return 0
+    /usr/libexec/disguise-gate.sh arm || die "LAN 阻断规则缺失，请断开校园出口并检查防火墙"
+    die "重载后阻断规则缺失，已重新阻断，请检查 fw3 include"
+}
+/etc/init.d/firewall reload || { check_gate; die "防火墙重载失败"; }
+check_gate
+/etc/init.d/disguise-gate enable && /etc/init.d/disguise-gate restart || die "启动闸门失败"
+echo "  LAN 外发暂停，等待安装完成后重新确认校园口认证和本机处理状态"
 
 say "启动认证保活"
 /etc/init.d/campus-drcom enable >/dev/null 2>&1
@@ -261,9 +277,7 @@ echo "  看现场: sh /usr/libexec/wb-blackbox.sh report"
 say "装探针看门狗（cron 每 5 分钟 + 开机 75s 补一轮）"
 # procd 只认"进程退出"，认不出"进程还在、循环卡死"——这一块靠心跳文件补。
 #
-# 闸门额外挂一条每分钟的 once：闸门是 fail-closed 的，它自己的进程一旦死掉，
-# 链就停在最后状态（关着 = 全内网断），而 procd 对"退出码 0"是不 respawn 的。
-# 这条 cron 让"闸门状态"每分钟跟一次现实，进程死不死都不会把内网焊死。
+# 每分钟补查一次。认证许可由校园口探测独立续期，once 不能代替它。
 CRON_WD='*/5 * * * * /usr/libexec/probe-watchdog.sh'
 CRON_GATE='* * * * * /usr/libexec/disguise-gate.sh once'
 ( crontab -l 2>/dev/null | grep -vE 'probe-watchdog\.sh|disguise-gate\.sh'
@@ -290,35 +304,79 @@ if [ -z "$CIP" ]; then
 fi
 echo "  校园口地址: $CIP"
 
-if [ "$SWITCH" = "1" ]; then
-    say "切换默认出口（带看门狗）"
-    /etc/init.d/campus-guard enable >/dev/null 2>&1
-    /etc/init.d/campus-guard restart >/dev/null 2>&1
-    sleep 3
-    # 单出口模型（2026-12）：没有手机热点备用出口，校园口就是唯一默认出口。
-    # 所以这里不再改 wan.metric —— 那需要另一个真实存在的出口。
-    uci -q set network.campus.metric='0'
-    uci -q commit network
-    nohup /etc/init.d/network reload >/tmp/install_switch.log 2>&1 &
-    sleep 14
-    ip route show default | head -3
-    code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' https://www.baidu.com)
-    echo "  baidu=$code"
-    if [ "$code" = "200" ]; then
-        echo "  切换成功"
-    else
-        echo "  !! 校园口没有给出可用出口（baidu=$code）"
-        echo "     现在没有备用出口可回退：先确认网线插在 $IFACE、门户能认证，再重试。"
-        echo "     要临时恢复其它上网方式，插回原来的 WAN 口并在 LuCI 里重建该接口。"
-        exit 1
+# 只恢复本次试切涉及的两个选项。原来没有设置的选项要删除，不能猜一个 metric。
+restore_option() {
+    if [ -n "$2" ]; then
+        uci -q set "$1=$2"
+    elif uci -q get "$1" >/dev/null; then
+        uci -q delete "$1"
     fi
+}
+
+rollback_switch() {
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [ "$ROUTE_CHANGED" = 1 ]; then
+        if restore_option network.campus.metric "$OLD_METRIC" &&
+           restore_option network.campus.defaultroute "$OLD_DEFAULT" &&
+           uci -q commit network && /etc/init.d/network reload >/tmp/install_rollback.log 2>&1; then
+            echo "  已恢复切换前的 campus 路由设置，请确认原线路可用。" >&2
+        else
+            echo "  !! 自动回滚失败，请从 LAN 核对当前路由和 /etc/config/network.bak.$TS" >&2
+        fi
+    fi
+    if [ "$GUARD_RUNNING" = 0 ]; then
+        /etc/init.d/campus-guard stop || echo "  !! 停止看门狗失败" >&2
+    fi
+    exit 1
+}
+
+guard_running() {
+    ubus call service list '{"name":"campus-guard"}' 2>/dev/null | grep -q '"running": *true'
+}
+
+if [ "$SWITCH" = 1 ]; then
+    say "试切默认出口（带看门狗）"
+    pending=$(uci -q changes network) || die "无法读取 network 配置"
+    [ -z "$pending" ] || die "有新的 network 改动，取消切换"
+    OLD_METRIC=$(uci -q get network.campus.metric)
+    OLD_DEFAULT=$(uci -q get network.campus.defaultroute)
+    ROUTE_CHANGED=0
+    GUARD_RUNNING=0
+    guard_running && GUARD_RUNNING=1
+    trap rollback_switch EXIT
+    trap 'exit 1' HUP INT TERM
+    # 升级时也必须加载新版探测逻辑，旧进程不会签发认证许可。
+    /etc/init.d/campus-guard restart || die "看门狗启动失败，取消切换"
+    sleep 3
+    guard_running || die "看门狗未运行，取消切换"
+    check_gate
+
+    ROUTE_CHANGED=1
+    uci -q set network.campus.metric='0' &&
+    uci -q set network.campus.defaultroute='1' &&
+    uci -q commit network || die "写入路由设置失败"
+    /etc/init.d/network reload >/tmp/install_switch.log 2>&1 || die "网络重载失败，见 /tmp/install_switch.log"
+    sleep 14
+    # 另一条 WAN 也可能返回 200。默认路由和实际发请求的接口都必须是校园口。
+    default_dev=$(ip -4 route show default | awk 'NR==1 {for (i=1;i<NF;i++) if ($i=="dev") {print $(i+1); exit}}')
+    [ "$default_dev" = "$IFACE" ] || die "当前默认出口为 ${default_dev:-无}，预期为 $IFACE"
+    code=$(curl -4 --interface "$IFACE" --noproxy '*' -s -m 8 -o /dev/null -w '%{http_code}' https://www.baidu.com) &&
+        [ "$code" = 200 ] || die "校园口联网检查失败（HTTP ${code:-000}）"
+    guard_running || die "看门狗已退出"
+    check_gate
+    /etc/init.d/campus-guard enable || die "看门狗自启设置失败"
+    trap - EXIT HUP INT TERM
+    echo "  切换成功，默认出口为 $IFACE"
 else
-    echo
-    echo "  未切换出口（campus 仍是 metric 10）。确认认证正常后执行："
-    echo "    /etc/init.d/campus-guard enable && /etc/init.d/campus-guard start"
-    echo "    uci set network.campus.metric='0'; uci commit network"
-    echo "    /etc/init.d/network reload"
+    /etc/init.d/campus-guard enable && /etc/init.d/campus-guard restart || die "看门狗启动失败"
+    sleep 3
+    guard_running || die "看门狗未运行"
+    check_gate
+    echo "  未切换出口。若校园口不是默认出口，LAN 将保持阻断。"
 fi
+# 只解除安装暂停，不直接放行。两份许可必须从头取得。
+lg_revoke && rm -f "$LG_HOLD" || die "无法结束安装暂停，请检查 ipset 和临时目录"
 
 say "统一开机顺序"
 # 顺序散在 6 个 init 里，且 ua3f 是 opkg 装的 —— 一次升级就把 START=99 写回去，
@@ -327,6 +385,6 @@ sh /usr/libexec/boot-order.sh 2>/dev/null | sed 's/^/  /'
 
 say "完成"
 echo "  日志: logread | grep -E 'campus-drcom|campus-guard|disguise-gate'"
-echo "  回滚: uci set network.campus.metric='10'; uci commit network; /etc/init.d/network reload"
-echo "  门户屏蔽: uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload"
-echo "  闸门强制开（不推荐）: uci set firewall.disguise_gate=''; uci commit firewall; iptables -F DISGUISE_GATE; iptables -A DISGUISE_GATE -j ACCEPT"
+echo "  网络配置备份: /etc/config/network.bak.$TS（手动回滚前请确认原线路仍可用）"
+echo "  查看认证和转发状态: sh /usr/libexec/disguise-gate.sh status"
+echo "  未认证时只在面板可用时引导普通 HTTP 到 /monitor/，否则丢弃 LAN 外发。"

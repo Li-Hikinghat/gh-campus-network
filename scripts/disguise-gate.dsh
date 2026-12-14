@@ -1,17 +1,6 @@
 #!/bin/sh
-# fw3 include：伪装闸门
-#
-# 挂成 firewall include（reload=1）的唯一目的：让闸门**跟着防火墙一起重建**。
-# fw3 每次 reload 都会把自己的链清干净，我们这条 DISGUISE_GATE 也一样会没；
-# 如果只在开机建一次，firewall reload 之后闸门就静默消失了（fail-open）。
-#
-# 这里只做两件事：
-#   1. 重建 DISGUISE_GATE（链底 DROP）+ 挂回 FORWARD 首位   ← 由 once 内部完成
-#   2. 立刻跑一轮判定，健康就直接开闸，避免 reload 后 LAN 白断 15 秒
-#
-# 注意：不要在这里写 exit / return —— fw3 对 include 的调用方式随版本不同
-# （执行 / source 都有可能），exit 会把 fw3 本身带走。
-
-if [ -x /usr/libexec/disguise-gate.sh ]; then
-    /usr/libexec/disguise-gate.sh once >/dev/null 2>&1
+# fw3 在网络启动前及每次重载时先关闭 LAN。只能由新一轮校园口探测恢复。
+# include 可能被 source，不在这里 exit。
+if ! /usr/libexec/disguise-gate.sh arm; then
+    logger -t lan-gate '无法确认 LAN 阻断规则，停止使用校园出口并检查防火墙依赖'
 fi

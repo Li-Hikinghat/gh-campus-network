@@ -148,7 +148,8 @@ enforce_quota() {
     # 现在两条刹车：每轮必须真的变小，否则退出；再加一个硬上限兜底。
     n=0
     while [ "$used" -gt "$quota" ]; do
-        old=$(ls -1t "$adir" 2>/dev/null | grep '^wb-blackbox-' | tail -1)
+        # 最新摘要指向的文件不能删，即使单份归档就超了配额。
+        old=$(ls -1t "$adir" 2>/dev/null | grep '^wb-blackbox-' | grep -Fvx "$3" | tail -1)
         [ -z "$old" ] && break
         n=$((n + 1))
         if [ "$n" -gt 200 ]; then
@@ -166,51 +167,62 @@ enforce_quota() {
     done
 }
 
-# 把 last 打包追加到大盘（历史保留）
-archive() {
-    reason="$1"
+# 子 shell 内独立清理临时文件，不影响采集循环的变量和信号处理。
+archive() (
+    reason=$1
     set -- $(archive_target)
-    if [ -z "$1" ]; then
+    if [ -z "${1:-}" ]; then
         log "ARCHIVE SKIPPED: 没有可用的归档盘（本地那份在 $LAST，仍然可查）"
-        return 1
+        exit 1
     fi
-    base=$1; total_kb=$2
-    adir="$base/wb-blackbox"
-    mkdir -p "$adir" 2>/dev/null || return 1
-    [ -w "$adir" ] || return 1
-
-    spec=$(comp_cmd)
+    adir="$1/wb-blackbox"; total_kb=$2
+    archive_failed() {
+        log "ARCHIVE FAILED ($1): $reason"
+        exit 1
+    }
+    mkdir -p "$adir" && [ -w "$adir" ] || archive_failed "目录不可写"
+    spec=$(comp_cmd) || archive_failed "选择压缩器"
     comp=${spec%|*}
     ext=${spec#*|}
-    ts=$(date +%Y%m%d-%H%M%S)
+    case "$ext" in
+        tar.xz)  unpack='xz -dc' ;;
+        tar.zst) unpack='zstd -q -dc' ;;
+        tar.gz)  unpack='gunzip -c' ;;
+        *) archive_failed "未知格式 $ext" ;;
+    esac
+    ts=$(date +%Y%m%d-%H%M%S) || archive_failed "时间戳"
     out="$adir/wb-blackbox-$ts-$reason.$ext"
-    tmp="$adir/.tmp.$$"
+    [ ! -e "$out" ] || archive_failed "已有同名归档"
+    tmp="$adir/.archive.$$"
+    summary="$adir/.latest.$$"
+    raw=$(mktemp /tmp/wb-blackbox.XXXXXX) || archive_failed "创建临时 tar"
+    trap 'rm -f "$raw" "$tmp" "$summary"' EXIT
+    trap 'exit 1' HUP INT TERM
 
-    # 旧版本留下的 $LAST 可能还带着未擦除的凭据字段：打包前再擦一次（幂等）
-    scrub_dir "$LAST"
-    tar -C "$LAST" -cf - . 2>/dev/null | $comp > "$tmp" 2>/dev/null
-    if [ ! -s "$tmp" ]; then
-        rm -f "$tmp"
-        log "ARCHIVE FAILED (compressor=$comp)"
-        return 1
-    fi
-    mv "$tmp" "$out"
-    # 给"在电脑上直接看"准备一份纯文本摘要：不用解包就知道最近一次事故是什么
-    {
-        printf 'archive  : %s\n' "${out##*/}"
-        printf 'bytes    : %s\n' "$(wc -c < "$out")"
-        printf 'written  : %s\n' "$(date '+%F %T %Z')"
-        echo
-        cat "$LAST/meta.txt" 2>/dev/null
-        echo
-        echo '包内文件: meta.txt syslog.tail net.txt fw.txt ubus.txt proc.txt dmesg.txt auth.tail auth/'
-        echo "解包全部: tar -xzf ${out##*/}"
-        echo "只看日志: tar -xzOf ${out##*/} ./syslog.tail | less"
-    } > "$adir/latest.txt" 2>/dev/null
-    log "ARCHIVED $reason -> $out ($(wc -c < "$out") bytes)"
-    enforce_quota "$adir" "$total_kb"
-    return 0
-}
+    # ash 的管道默认只返回最后一个命令的状态，分步执行才能识别 tar 中途失败。
+    # /tmp 是内存盘。回读时复用同一文件，避免再占一份 tar 的空间。
+    scrub_dir "$LAST" || archive_failed "快照脱敏"
+    [ -s "$LAST/meta.txt" ] || archive_failed "缺少 meta.txt"
+    tar -C "$LAST" -cf "$raw" . || archive_failed "tar"
+    digest=$(sha256sum < "$raw") || archive_failed "计算校验和"
+    $comp < "$raw" > "$tmp" && [ -s "$tmp" ] || archive_failed "压缩 $comp"
+    $unpack < "$tmp" > "$raw" || archive_failed "解压 $ext"
+    actual=$(sha256sum < "$raw") && [ "$actual" = "$digest" ] || archive_failed "校验和不一致"
+    meta=$(tar -xOf "$raw" ./meta.txt) && [ -n "$meta" ] || archive_failed "读取包内 meta.txt"
+
+    # 两个临时文件都准备好以后再发布，任何失败都保留上一份摘要。
+    bytes=$(wc -c < "$tmp") || archive_failed "读取归档大小"
+    name=${out##*/}
+    printf 'archive  : %s\nbytes    : %s\nwritten  : %s\n\n%s\n\n%s\n%s\n' \
+        "$name" "$bytes" "$(date '+%F %T %Z')" "$meta" \
+        "解包全部: $unpack < '$name' | tar -xf -" \
+        "只看日志: $unpack < '$name' | tar -xOf - ./syslog.tail | less" \
+        > "$summary" || archive_failed "写入摘要"
+    mv "$tmp" "$out" || archive_failed "发布归档"
+    [ ! -d "$adir/latest.txt" ] && mv "$summary" "$adir/latest.txt" || archive_failed "归档已保存为 $name，发布摘要失败"
+    log "ARCHIVED $reason -> $out ($bytes bytes)"
+    enforce_quota "$adir" "$total_kb" "$name"
+)
 
 # ---- 归档前擦除（2026-12-13）-----------------------------------------------
 # 归档盘通常是 SMB / SSHFS 共享，写到那儿等于给全内网留一份可读副本。而现场快照里
@@ -227,8 +239,9 @@ scrub_dir() {
         sed -i -e 's/passwd=[^&"'"'"' ]*/passwd=***/g' \
                -e 's/password=[^&"'"'"' ]*/password=***/g' \
                -e 's/pwd=[^&"'"'"' ]*/pwd=***/g' \
-               -e 's/JSESSIONID[=:][^;"'"'"' ]*/JSESSIONID=***/g' "$_f" 2>/dev/null
+               -e 's/JSESSIONID[=:][^;"'"'"' ]*/JSESSIONID=***/g' "$_f" 2>/dev/null || return 1
     done
+    return 0
 }
 
 # ---------------- 现场快照（本地覆盖式）----------------
@@ -290,9 +303,24 @@ snapshot() {
     done
     [ -d "$tmp/auth" ] && [ -z "$(ls -A "$tmp/auth" 2>/dev/null)" ] && rmdir "$tmp/auth" 2>/dev/null
 
-    rm -rf "$LAST"
-    scrub_dir "$tmp"
-    mv "$tmp" "$LAST"
+    if [ ! -s "$tmp/meta.txt" ] || ! scrub_dir "$tmp"; then
+        rm -rf "$tmp"
+        log "SNAPSHOT FAILED: 无法生成或脱敏快照"
+        return 1
+    fi
+    # 本地落盘失败时不能把上一次的现场当成这次的归档。
+    prev="$DIR/.prev.$$"
+    if [ -d "$LAST" ] && ! mv "$LAST" "$prev"; then
+        rm -rf "$tmp"
+        log "SNAPSHOT FAILED: 无法移开旧快照"
+        return 1
+    fi
+    if ! mv "$tmp" "$LAST"; then
+        [ ! -d "$prev" ] || mv "$prev" "$LAST"
+        log "SNAPSHOT FAILED: 无法发布快照"
+        return 1
+    fi
+    rm -rf "$prev"
     log "SNAPSHOT $reason -> $LAST"
 
     # 大盘存在则追加一份压缩归档（本地那份照样覆盖，不占地方）

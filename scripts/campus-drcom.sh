@@ -326,32 +326,78 @@ login() {
 # 门户会回 503 或直接风控（表现就是"登录成功但不放行"）。
 # 用一把目录锁把"同一时刻只允许一个登录者"钉死：拿不到锁就跳过本轮，不改退避。
 LOCK=${CAMPUS_DRCOM_LOCK:-/tmp/campus-drcom.lock}
-LOCK_STALE=180           # 锁超过这个秒数视为持有者已死（登录最长 path ≈ 40s）
+LOCK_STALE=180           # 无存活持有者的锁才按时间回收
 LOCKED=0
 
-lock_take() {
-    mkdir "$LOCK" 2>/dev/null && { date +%s > "$LOCK/ts" 2>/dev/null; LOCKED=1; return 0; }
-    # 残留锁：上一次登录被 OOM/重启打断，目录留在 /tmp 里。
-    # 不能用 stat 读目录 mtime —— 这台设备的 busybox 没有 stat，取不到会返回 0，
-    # 算出来的 age 恒为"从 1970 到现在"，于是每把锁都被判成过期、互斥形同虚设。
-    # 所以进锁时把时间戳写进 $LOCK/ts，过期判断只读这个文件。
-    _t=$(cat "$LOCK/ts" 2>/dev/null)
-    case "$_t" in ''|*[!0-9]*) _t=0 ;; esac
-    _age=$(( $(date +%s) - _t ))
-    if [ "$_t" -eq 0 ] || [ "$_age" -gt "$LOCK_STALE" ]; then
-        rm -rf "$LOCK" 2>/dev/null
-        mkdir "$LOCK" 2>/dev/null && {
-            date +%s > "$LOCK/ts" 2>/dev/null
-            LOCKED=1
-            log "took over stale login lock (age ${_age}s)"
-            return 0
-        }
+lock_uptime() {
+    local up rest
+    read -r up rest < /proc/uptime && printf '%s\n' "${up%%.*}"
+}
+
+# /proc 第 22 列为启动时刻，区分复用同一 PID 的进程。进程名可能含空格。
+lock_start() {
+    local line
+    read -r line < "/proc/$1/stat" || return 1
+    set -- ${line##*) }
+    printf '%s\n' "${20:-}"
+}
+
+# 子 shell 固定住检查的目录。并发回收后，相对路径仍只指向旧目录。
+lock_clean() (
+    local dir=$LOCK pid= start= current up now stamp= has_pid=0
+    case "$dir" in /*) ;; *) dir=$PWD/$dir ;; esac
+    [ ! -L "$dir" ] && cd "$dir" || exit 0
+    # 有 flock 时只串行化本目录的检查和清理，随子 shell 退出释放。
+    if [ "$1" != drop ] && command -v flock >/dev/null; then
+        exec 9<. && flock -n 9 || exit 0
     fi
-    return 1
+    [ ! -f pid ] || has_pid=1
+    read -r pid start < pid || :
+    if [ "$1" = drop ]; then
+        [ "$pid" = "$$" ] || exit 0
+    else
+        case "$pid" in
+            ''|0*|*[!0-9]*) ;;
+            *) if kill -0 "$pid"; then
+                   current=$(lock_start "$pid")
+                   [ -n "$start" ] && [ -n "$current" ] && [ "$start" != "$current" ] || exit 0
+               fi ;;
+        esac
+        up=$(lock_uptime)
+        now=$up
+        read -r stamp < uptime || :
+        if [ -z "$up" ] || ! [ "$stamp" -ge 0 ] || [ "$stamp" -gt "$up" ]; then
+            # 兼容旧版 ts。空目录可能还没写完，从首次发现起留出保护期。
+            now=$(date +%s) || exit 0
+            stamp=
+            read -r stamp < ts || :
+            if ! [ "$stamp" -gt 0 ] || [ "$stamp" -gt "$now" ]; then
+                [ ! -L uptime ] && [ ! -L ts ] || exit 0
+                if [ -n "$up" ]; then printf '%s\n' "$up" > uptime
+                else printf '%s\n' "$now" > ts; fi
+                exit 0
+            fi
+        fi
+        [ "$stamp" -lt "$((now - LOCK_STALE))" ] || exit 0
+    fi
+    # 从未见到 pid 时不要删除它，刚发布的持有者会让 rmdir 安全失败。
+    [ "$has_pid" = 0 ] || rm -f pid
+    rm -f ts uptime && rmdir "$dir"
+) 2>/dev/null
+
+lock_take() {
+    [ ! -d "$LOCK" ] || lock_clean stale
+    mkdir "$LOCK" 2>/dev/null || return 1
+    # 并发 rmdir 只能碰到尚未发布 pid 的空目录，不能覆盖另一持有者。
+    ( set -C; printf '%s %s\n' "$$" "$(lock_start "$$")" > "$LOCK/pid" ) 2>/dev/null || return 1
+    lock_uptime > "$LOCK/uptime" 2>/dev/null
+    date +%s > "$LOCK/ts" 2>/dev/null
+    LOCKED=1
 }
 
 lock_drop() {
-    [ "$LOCKED" = 1 ] && { rm -rf "$LOCK" 2>/dev/null; LOCKED=0; }
+    [ "$LOCKED" = 1 ] && lock_clean drop
+    LOCKED=0
 }
 
 load_creds
@@ -382,6 +428,7 @@ log "started: iface=$IFACE portal=$PORTAL acname=$ACNAME vlan=$VLAN interval=${I
 beat
 
 while :; do
+    [ ! -d "$LOCK" ] || lock_clean stale
     load_creds
     beat
 

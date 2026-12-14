@@ -329,7 +329,8 @@ snapshot() {
 
 # ---------------- 主循环 ----------------
 run_loop() {
-    boot_ts=$(date +%s)
+    warmed_up=0
+    warmup_waited=0
     fail=0
     prev_guard=0
     prev_ua3f=1
@@ -350,6 +351,14 @@ run_loop() {
         now=$(date +%s)
         # 心跳：每轮无条件刷新，probe-watchdog.sh 靠它区分"活着"和"活着但卡死"
         printf '%s\n' "$now" > "$HB" 2>/dev/null
+        # 采样前按系统运行时间判定暖机，进程重启不重置，校时也不会让暖机提前结束。
+        # 若读不到 uptime，只累计已经完成的 sleep 时间。
+        if [ "$warmed_up" -eq 0 ]; then
+            sys_up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+            case "$sys_up" in ''|*[!0-9]*) sys_up=$warmup_waited ;; esac
+            [ "$sys_up" -ge "$WARMUP" ] && warmed_up=1
+        fi
+
         dev=$(l3dev); dev=${dev:-br-campus}
         gw=$(campus_gw)
         dd=$(defdev)
@@ -360,12 +369,7 @@ run_loop() {
         code=$(probe)
         code=${code:-000}
 
-        # 开机 WARMUP 秒内不判，避免 DHCP 未完成误报。
-        # 判据用"系统已运行多久"而不是"本进程启动多久"：出故障时若有人（看门狗/手工）
-        # 把它重启一次，按进程计时会重新数 180 秒，正好把眼前这次事故挡在门外。
-        # 2026-12-12 实测踩到过：20:23 重启，20:24–20:30 的断网全程落在它自己的暖机期里。
-        sys_up=$(cut -d. -f1 /proc/uptime 2>/dev/null); [ -n "$sys_up" ] || sys_up=0
-        if [ "$sys_up" -ge "$WARMUP" ] || [ $((now - boot_ts)) -ge "$WARMUP" ]; then
+        if [ "$warmed_up" -eq 1 ]; then
             snap=""
             case "$code" in
                 204|302|200) fail=0 ;;
@@ -397,13 +401,16 @@ run_loop() {
                 log "HEAL: ua3f down, restarting"
                 /etc/init.d/ua3f restart >/dev/null 2>&1
             fi
+
+            # 暖机后才更新边沿基线，首次采样仍存在的故障不会被开机状态吞掉。
+            prev_guard=$([ "$st" = degraded ] && echo 1 || echo 0)
+            prev_ua3f=$([ "$ua3f" = up ] && echo 1 || echo 0)
+            prev_dev=$dd
         fi
 
-        prev_guard=$([ "$st" = degraded ] && echo 1 || echo 0)
-        prev_ua3f=$([ "$ua3f" = up ] && echo 1 || echo 0)
-        prev_dev=$dd
-
-        sleep "$INTERVAL"
+        if sleep "$INTERVAL" && [ "$warmed_up" -eq 0 ]; then
+            warmup_waited=$((warmup_waited + INTERVAL))
+        fi
     done
 }
 

@@ -1,146 +1,162 @@
 #!/bin/sh
-# probe-watchdog.sh — 长驻探针的看门狗
-#
-# 为什么需要它：procd 的 respawn 只认"进程退出"，而且崩够次数就彻底放手。
-#   进程崩了       -> procd 秒级拉起（但崩够 retry 次后就不再管）
-#   进程活着但卡死 -> procd 完全不知道
-# 后者最阴：campus-guard 卡在某次 curl/ubus 里，页面照样能上（没人捣乱就行），
-# 可一旦门户踢人，既没人去认证、也没人去回退——故障要等下一次断网才暴露。
-#
-# 所以两层分工，各管一段：
-#   procd        ：秒级重启 + 崩溃风暴刹车（retry 有限，不无限打转）
-#   probe-watchdog：分钟级兜底（procd 放手之后仍然能把它救回来）+ 留日志
-#
-# 判据是"心跳"而不是"进程在不在"：每个长驻探针每轮无条件刷新
-# /tmp/<名字>.hb（epoch 秒）。cron 每 5 分钟跑一轮：
-#   心跳在 max 秒内          -> 正常
-#   心跳过期                 -> 记日志 + restart
-#   进程不在                 -> 记日志 + restart
-#   心跳文件还没出现         -> 先等（刚启动的正常现象），连续 3 轮都没有才算卡死
-#   服务没 enable            -> 不管（那是人主动停的，看门狗不该替它起来）
-# 同一服务两次重启至少隔 RESTART_GAP 秒，避免把抖动放大成风暴。
-#
-# 配置：/etc/probe-watchdog.conf，每行 "服务名 心跳文件 最大年龄秒"，# 开头为注释。
-#       文件不存在就用下面的默认值。
-#
-# 用法：
-#   sh /usr/libexec/probe-watchdog.sh        检查一轮（cron 用这个）
-#   sh /usr/libexec/probe-watchdog.sh -v     同上，同时打到 stdout（手工排查）
-
+# procd 负责秒级拉起，开机补检和每 5 分钟的 cron 负责查卡死、重试耗尽。
+# /etc/probe-watchdog.conf 每行：服务名 心跳文件 最大年龄秒。留空用默认表。
+# -v 记录并执行恢复；--check 只读检查，不写日志、状态或调用恢复命令。
 TAG=probe-watchdog
-RESTART_GAP=600            # 同一服务两次重启的最小间隔
-MISS_LIMIT=3               # 连续几轮没有心跳文件就判定卡死（3 × 5min = 15min）
+RESTART_GAP=600
+MISS_LIMIT=3
 CONF="${PROBE_WATCHDOG_CONF:-/etc/probe-watchdog.conf}"
 VERBOSE=0
-[ "${1:-}" = "-v" ] && VERBOSE=1
+CHECK=0
+case "${1:-}" in
+	--check) CHECK=1; VERBOSE=1 ;;
+	-v) VERBOSE=1 ;;
+	'') ;;
+	*) echo 'usage: probe-watchdog.sh [-v|--check]' >&2; exit 2 ;;
+esac
 
-# 默认监视对象。max 取各自间隔的 6–7 倍：容得下一次慢探测，又不会拖太久。
-#
-# 2026-12 补进两个，都是"原来谁都管不着"的：
-#   campus-drcom  间隔 60s（退避时 nap 每 30s 仍刷心跳），max=120s。
-#                 它才是真正维持上网的进程，之前既没心跳也不在本表里 ——
-#                 卡死就等于静默失效，而 procd 只认"进程退出"。
-#   disguise-gate 间隔 15s，max=180s。闸门自己挂了会一直停在最后一次的状态，
-#                 若停在"开"，UA3F 之后再坏就没人关闸了。
 DEFAULTS='campus-guard /tmp/campus-guard.hb 180
 diag-log /tmp/diag-log.hb 180
 wb-blackbox /tmp/wb-blackbox.hb 420
 campus-drcom /tmp/campus-drcom.hb 120
-disguise-gate /tmp/disguise-gate.hb 180'
+disguise-gate /tmp/disguise-gate.hb 180
+monitor /tmp/monitor.json 60'
 
-say() { logger -t "$TAG" "$*"; [ "$VERBOSE" = 1 ] && printf '%s\n' "$*"; return 0; }
+say() {
+	[ "$CHECK" = 1 ] || logger -t "$TAG" "$*"
+	[ "$VERBOSE" = 0 ] || printf '%s\n' "$*"
+}
+number() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
 
-# $1 服务名  $2 心跳文件  $3 心跳最大年龄
-check_one() {
-	name=$1
-	hb=$2
-	max=$3
-	[ -n "$name" ] || return 0
-	# 没 enable 就不归看门狗管
-	ls /etc/rc.d/S[0-9]*"$name" >/dev/null 2>&1 || return 0
+# ubus 无响应或 JSON 损坏时没有足够证据判断进程死亡，留到下一轮。
+load_service() {
+	svc=$(ubus call service list "{\"name\":\"$name\"}" 2>/dev/null) &&
+		[ -n "$svc" ] && jsonfilter -s "$svc" -e '@' >/dev/null 2>&1
+}
+field() { jsonfilter -s "$svc" -e "@['$name'].instances['$1'].$2" 2>/dev/null; }
 
-	svc=$(ubus call service list "{\"name\":\"$name\"}" 2>/dev/null)
-	running=0
-	printf '%s\n' "$svc" | grep -q '"running": *true' && running=1
-
-	age=""
-	if [ -n "$hb" ] && [ -f "$hb" ]; then
-		t=$(cat "$hb" 2>/dev/null)
-		case "$t" in ''|*[!0-9]*) t=0 ;; esac
-		[ "$t" -gt 0 ] && age=$(( $(date +%s) - t ))
-	fi
-
-	# 进程本身活了多久（epoch 口径来自内核 uptime，不受 NTP 步进影响）。
-	# 用来识破"时钟跳变"造成的假过期，见下面那段。
-	p_age=""
-	pid=$(printf '%s\n' "$svc" | sed -n 's/.*"pid": *\([0-9]*\).*/\1/p' | head -1)
-	if [ -n "$pid" ] && [ -r "/proc/$pid/stat" ]; then
-		_st=$(cut -d' ' -f22 "/proc/$pid/stat" 2>/dev/null)
-		_up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
-		case "$_st" in ''|*[!0-9]*) _st=0 ;; esac
-		[ -n "$_up" ] && [ "$_st" -gt 0 ] && p_age=$(( _up - _st / 100 ))
-	fi
-
-	# ---- 时钟步进的假阳性（2026-12-13 实测）--------------------------------
-	# 开机后 sysntpd 会把 RTC 步进（本机 +11 分钟）。所有"步进前"写下的心跳
-	# 会在同一瞬间一起变老 11 分钟，于是看门狗把四五个刚起来的服务全部重启一遍——
-	# 包括 campus-drcom，等于白白制造一次掉线。
-	# 判据：进程自己才起没多久（< 2×max），心跳却"老"过阈值 => 是时钟的错。
-	if [ -n "$age" ] && [ "$age" -gt "$max" ] && [ -n "$p_age" ] && [ "$p_age" -lt $(( max * 2 )) ]; then
-		printf '%s\n' "$(date +%s)" > "$hb" 2>/dev/null
-		[ "$VERBOSE" = 1 ] && say "$name 心跳看似 ${age}s 但进程只活了 ${p_age}s，判为时钟步进，已刷新心跳"
-		return 0
-	fi
-
-	miss=/tmp/probe-watchdog."$name".miss
-	reason=""
-	if [ "$running" != 1 ]; then
-		reason="进程不在"
-	elif [ -n "$age" ] && [ "$age" -gt "$max" ]; then
-		reason="心跳 ${age}s 超过 ${max}s"
-	elif [ -z "$age" ]; then
-		# 心跳文件还没出现：刚启动是正常的，连等几轮再说
-		n=$(cat "$miss" 2>/dev/null)
-		case "$n" in ''|*[!0-9]*) n=0 ;; esac
-		n=$((n + 1))
-		printf '%s\n' "$n" > "$miss" 2>/dev/null
-		if [ "$n" -lt "$MISS_LIMIT" ]; then
-			[ "$VERBOSE" = 1 ] && say "$name 无心跳文件（第 ${n}/${MISS_LIMIT} 轮），再等一轮"
-			return 0
-		fi
-		reason="连续 ${n} 轮没有心跳文件"
-	fi
-
-	[ -z "$reason" ] && { rm -f "$miss" 2>/dev/null; return 0; }
-
-	stamp=/tmp/probe-watchdog."$name".stamp
+# 只用 uptime 计算冷却。旧版本 stamp 是 epoch，数值大于 uptime 时自动忽略。
+recover() {
+	local key="$1" action="$2" reason="$3" stamp last rc
+	stamp=/tmp/probe-watchdog.$key.stamp
 	last=$(cat "$stamp" 2>/dev/null)
-	case "$last" in ''|*[!0-9]*) last=0 ;; esac
-	now=$(date +%s)
-	if [ $((now - last)) -lt "$RESTART_GAP" ]; then
-		say "$name 仍异常（$reason），$((now - last))s 前刚重启过，跳过"
+	if number "$last" && [ "$last" -le "$up" ] && [ $((up - last)) -lt "$RESTART_GAP" ]; then
+		say "$key 仍异常（$reason），$((up - last))s 前已恢复过，跳过"
 		return 0
 	fi
+	if [ "$CHECK" = 1 ]; then say "$key 需要 $action（$reason），仅检查"; return 0; fi
+	say "$action $key：$reason"
+	# jump 用 procd reload 重新提交实例定义，不走会清空闸门状态的 stop_service。
+	/etc/init.d/"$name" "$action" </dev/null >/dev/null 2>&1
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		say "$key $action 失败（rc=$rc），下轮重试"
+		return 0
+	fi
+	if ! load_service || [ "$(field "$instance" running)" != true ]; then
+		say "$key 未确认运行，下轮重试"
+		return 0
+	fi
+	printf '%s\n' "$up" > "$stamp"
+	rm -f "/tmp/probe-watchdog.$key.miss"
+}
 
-	printf '%s\n' "$now" > "$stamp" 2>/dev/null
-	rm -f "$miss" 2>/dev/null
-	say "RESTART $name：$reason"
-	/etc/init.d/"$name" restart >/dev/null 2>&1
-	return 0
+# epoch 心跳兼容旧进程。记录观察时间，绝不替服务写心跳。
+# 同一个样本重复出现时，按单调时间累计年龄，校时最多宽限一轮。
+heartbeat_age() {
+	local t now age prev old_up old_t old_age old_now start elapsed
+	if [ "$name" = monitor ] && [ "${hb##*/}" = monitor.json ]; then
+		t=$(jsonfilter -i "$hb" -e '@.up' 2>/dev/null)
+		# 面板按秒取整，读取快照后再取 uptime，允许不足一秒的取整差。
+		now=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+		number "$t" && number "$now" && [ "$t" -le $((now + 1)) ] || return 1
+		age=$((now - t))
+		[ "$age" -ge 0 ] || age=0
+		echo "$age"; return 0
+	fi
+	t=$(cat "$hb" 2>/dev/null)
+	number "$t" && [ "$t" -gt 0 ] || return 1
+	now=$(date +%s)
+	age=$((now - t))
+	prev=/tmp/probe-watchdog.$name.sample
+	if [ -s "$prev" ] && read -r old_up old_t old_age old_now < "$prev" &&
+		number "$old_up" && number "$old_age" && number "$old_now" && [ "$up" -ge "$old_up" ]; then
+		elapsed=$((up - old_up))
+		if [ "$old_t" = "$t" ]; then
+			age=$((old_age + elapsed))
+		elif [ $((now - old_now - elapsed)) -gt 5 ] && [ "$age" -gt "$max" ]; then
+			age=0
+		fi
+	fi
+	# 首轮校时或进程刚重启，旧心跳可能早于该 PID 出生时间。
+	# 进程本身已经活过阈值时，不能仅因它还年轻就掩盖真实卡死。
+	if [ "$age" -gt "$max" ] && number "$pid" && [ -r "/proc/$pid/stat" ]; then
+		start=$(awk '{sub(/^.*\) /, ""); print $20}' "/proc/$pid/stat" 2>/dev/null)
+		if number "$start" && [ $((up - start / 100)) -le "$max" ]; then age=0; fi
+	fi
+	[ "$age" -ge 0 ] || age=0
+	[ "$CHECK" = 1 ] || printf '%s %s %s %s\n' "$up" "$t" "$age" "$now" > "$prev"
+	echo "$age"
+}
+
+check_one() {
+	local name="$1" hb="$2" max="$3" instance=instance1 svc running pid age miss count enabled
+	case "$name" in ''|*[!a-zA-Z0-9_.-]*) return 0 ;; esac
+	number "$max" || { say "$name 心跳阈值无效"; return 0; }
+	ls /etc/rc.d/S[0-9][0-9]"$name" >/dev/null 2>&1 || return 0
+	case "$name" in
+		campus-drcom)
+			enabled=$(uci -q get campus-drcom.main.enabled 2>/dev/null)
+			case "$enabled" in 0|off|false|no|disabled) return 0 ;; esac ;;
+		monitor) [ ! -e /tmp/gh-monitor-stopped ] || return 0 ;;
+	esac
+	load_service || { say "$name 无法读取 procd 状态，跳过"; return 0; }
+	running=$(field "$instance" running)
+	if [ -z "$running" ]; then instance=main; running=$(field "$instance" running); fi
+	if [ "$running" != true ]; then
+		# 服务完全未注册时，重启后 procd 会重新分配默认的 instance1。
+		[ -n "$running" ] || instance=instance1
+		recover "$name" restart '主进程不在'; return 0
+	fi
+	pid=$(field "$instance" pid)
+	miss=/tmp/probe-watchdog.$name.miss
+	if age=$(heartbeat_age); then
+		[ "$CHECK" = 1 ] || rm -f "$miss"
+		if [ "$age" -gt "$max" ]; then
+			recover "$name" restart "心跳 ${age}s 超过 ${max}s"; return 0
+		fi
+		[ "$VERBOSE" = 0 ] || say "$name 主进程运行中，心跳 ${age}s"
+	else
+		count=$(cat "$miss" 2>/dev/null)
+		number "$count" || count=0
+		count=$((count + 1))
+		[ "$CHECK" = 1 ] || printf '%s\n' "$count" > "$miss"
+		if [ "$count" -ge "$MISS_LIMIT" ]; then
+			recover "$name" restart "连续 $count 轮无有效心跳"; return 0
+		fi
+		[ "$VERBOSE" = 0 ] || say "$name 无有效心跳（$count/$MISS_LIMIT）"
+	fi
+	# 仅新版注册的可选跳转实例需要兜底。未装面板、LAN 尚未就绪时没有 jump。
+	if [ "$name" = disguise-gate ] && [ "$(field jump running)" = false ] &&
+		[ ! -e /tmp/gh-monitor-stopped ] && [ -s /www/monitor/index.html ] &&
+		[ -x /www/cgi-bin/monitor ] && [ -x /usr/libexec/gh-monitor-jump/jump ]; then
+		instance=jump
+		recover "$name.jump" reload '跳转进程不在'
+	fi
 }
 
 run_list() {
-	while read -r n h m; do
+	while read -r n h m rest; do
 		case "$n" in ''|\#*) continue ;; esac
 		check_one "$n" "$h" "${m:-300}"
 	done
 }
 
+up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+number "$up" && command -v jsonfilter >/dev/null 2>&1 || { say '缺少 uptime 或 jsonfilter，本轮跳过'; exit 1; }
 if [ -s "$CONF" ]; then
 	run_list < "$CONF"
 else
 	printf '%s\n' "$DEFAULTS" | run_list
 fi
-
-[ "$VERBOSE" = 1 ] && say "一轮检查结束"
 exit 0

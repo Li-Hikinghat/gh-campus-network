@@ -443,7 +443,7 @@ chmod 755 /usr/libexec/probe-watchdog.sh /etc/init.d/probe-watchdog
 ( crontab -l 2>/dev/null | grep -v 'probe-watchdog\.sh'
   echo '*/5 * * * * /usr/libexec/probe-watchdog.sh' ) | crontab -
 /etc/init.d/probe-watchdog enable          # 开机 75s 补一轮（cron 要等开机后 0–5 分钟）
-sh /usr/libexec/probe-watchdog.sh -v        # 手工查一轮
+sh /usr/libexec/probe-watchdog.sh --check   # 只读检查；-v 会实际执行恢复
 ```
 
 判据是**心跳**不是"进程在不在"——每个长驻探针每轮无条件刷新 `/tmp/<名字>.hb`（epoch 秒），`diag` 日志里 `pcage=` 就是共享缓存的年龄，用来从读方视角看写方还活着没：
@@ -451,7 +451,11 @@ sh /usr/libexec/probe-watchdog.sh -v        # 手工查一轮
 - `pcage` ≤25 → 复用了缓存，写方正常
 - `pcage` 明显更大 → 这行是自己探的，写方可能卡住了
 
-默认监视五个：`campus-guard`(max 180s)、`diag-log`(180s)、`wb-blackbox`(420s)、**`campus-drcom`(120s)**、**`disguise-gate`(180s)**；要改就写 `/etc/probe-watchdog.conf`，每行 `服务名 心跳文件 最大年龄秒`。三条保护：**没 `enable` 的服务不管**（那是人主动停的）、**同一服务 10 分钟内只重启一次**（防抖动放大成风暴）、**心跳文件还没出现先等 3 轮**（刚启动的正常现象，不然会和 procd 抢着重启）。
+默认检查 `campus-guard`（180s）、`diag-log`（180s）、`wb-blackbox`（420s）、`campus-drcom`（120s）、`disguise-gate`（180s）和 `monitor`（60s）。面板复用 `/tmp/monitor.json` 的 `up` 字段。自定义 `/etc/probe-watchdog.conf` 会替换默认列表，每行写 `服务名 心跳文件 最大年龄秒`。
+
+- 依赖 `jsonfilter` 读取 procd 的主实例。已注册的 `jump` 实例单独检查，异常时仅请求 `reload` 并复核它的运行状态。
+- 跳过未启用的服务、UCI 禁用的 `campus-drcom` 和有停用标记的面板。连续 3 轮没有有效心跳才尝试恢复仍在运行的进程。
+- 看门狗用系统运行时间计算同一心跳的年龄，不改写进程心跳。恢复命令成功且 procd 确认目标实例运行后才计入 10 分钟冷却。命令失败或未确认运行时，下轮重试。
 
 > `campus-drcom` 是 2026-12 补进来的：它才是真正维持上网的进程，此前既没心跳也不在名单里——它卡死时 procd 看不见（进程还在）、看门狗也看不见，表现是"一切正常，直到门户踢人，然后整夜断网"。它退避最长 1800s，所以**不能直接 `sleep`**（心跳会一直过期，被 10 分钟节流反复误杀），脚本里改用 `nap` 分片睡眠，每 30s 刷一次心跳——心跳表达的是"循环还在推进"，而不是"循环刚好走完一轮"。
 

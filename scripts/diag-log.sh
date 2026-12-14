@@ -28,6 +28,9 @@ next_gap() {
 	fi
 	case "$_j" in ''|*[!0-9]*) printf '%s\n' "$INTERVAL" ;; *) printf '%s\n' "$_j" ;; esac
 }
+
+# 出口探测结果共享（只读方）+ 校园口探测（缓存优先，见 wan-probe.sh §4）
+. /usr/libexec/wan-probe.sh 2>/dev/null
 # 探测地址来自 UCI（/etc/config/wan-probe），主备列表；读不到用库里的默认值
 if command -v wan_probe_urls >/dev/null 2>&1; then
     PROBE_URLS=$(wan_probe_urls)
@@ -40,9 +43,6 @@ fi
 
 # 心跳：每轮无条件刷新，probe-watchdog.sh 靠它区分"活着"和"活着但卡死"
 HB=/tmp/diag-log.hb
-
-# 出口探测结果共享（只读方）+ 校园口探测（缓存优先，见 wan-probe.sh §4）
-. /usr/libexec/wan-probe.sh 2>/dev/null
 
 l3dev() {
     ubus call network.interface.campus status 2>/dev/null \

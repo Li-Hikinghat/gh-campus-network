@@ -81,7 +81,18 @@ health_json() {
     cred=$(cred_problem)
 
     level=ok; title=""; detail=""
-    if [ "$gate" = closed ]; then
+    if [ "$gate" = error ]; then
+        level=down
+        title="无法确认内网阻断规则"
+        detail="请先断开校园出口，再检查防火墙和依赖。"
+    elif [ "$gate" = closed ] && [ "${gate_reason#认证}" != "$gate_reason" ]; then
+        level=down
+        title="校园网认证尚未确认，内网已暂停外发"
+        detail="$gate_reason。可继续在局域网查看本页。"
+        if [ "$fails" -ge 1 ] && [ -n "$fage" ] && [ "$fage" -lt 1800 ]; then
+            detail="$detail 最近记录连续登录失败 $fails 次。"
+        fi
+    elif [ "$gate" = closed ]; then
         level=down
         case "$gate_reason" in
         *ua3f进程不在*)
@@ -107,7 +118,7 @@ health_json() {
     elif [ "$guard" = degraded ]; then
         level=warn
         title="校园出口连续探测失败（已标记降级）"
-        detail="campus-guard 连续 3 次探测失败才打这个标记；它只观察、不改路由。"
+        detail="campus-guard 连续 3 次探测失败才打这个标记。认证许可单独判定，默认路由不变。"
     fi
 
     # 故障起始时间：只在"正常 -> 异常"那一刻记一次，用来显示"已持续多久"。

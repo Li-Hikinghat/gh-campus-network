@@ -272,7 +272,7 @@ done
 | 当前地址不通、找到替代 | 换地址 + 补 2 个 DoH 新地址 | 上限 8 |
 | 全部不通 | 同样补 2 个 + 计数 +1 | 上限 8 |
 
-**DoH 多源（池 ≤ 3 时）**：池子小的时候扩池改问两个 DoH 源——腾讯 `doh.pub` 与阿里 `dns.alidns.com/resolve`（alidns 必须用 `/resolve` 的 JSON 接口，`/dns-query` 只收 wireformat）。顺序由 `/usr/libexec/urandom.sh` 的 `urandom_range` 随机决定；先问第一个源，它给出的地址里只要有一个探通（`found` 非空）就短路，不再请求第二个源；两个源都问了仍全不通时，两边的应答一起交给 `pool_expand` 进池。池 > 3 时保持单源（腾讯）。阈值用 `DNS_PIN_POOL_MULTI_MAX`（默认 3）调。
+**DoH 多源（池 ≤ 3 时）**：池子小的时候扩池改问两个 DoH 源——腾讯 `doh.pub` 与阿里 `dns.alidns.com/resolve`（alidns 必须用 `/resolve` 的 JSON 接口，`/dns-query` 只收 wireformat）。顺序由 `/usr/libexec/urandom.sh` 的 `urandom_range` 随机决定；先问第一个源，它给出的地址里只要有一个探通（`found` 非空）就短路，不再请求第二个源；两个源都问了仍全不通时，两边的应答一起交给 `pool_expand` 进池。池 > 3 时保持单源（腾讯）。阈值用 `DNS_PIN_POOL_MULTI_MAX`（默认 3）调。**重复应答重试**：两个源都返回了、且返回的 IP 去重排序后完全相同（等于只拿到一个候选）且当前池 > `DNS_PIN_DUP_RETRY_POOL_MIN`（默认 3）时，向先请求的那个源再请求一次——DoH 会轮换应答，通常能拿到另一个边缘地址。
 
 **缩池节流**：稳定轮不再每轮都删池尾，而是连续计数到 `DNS_PIN_SHRINK_ROUNDS`（默认 2）才删 1 个并清零；计数落在 `/tmp/dns-pin-ok/<host>`（tmpfs），任何一轮当前地址不通就归零。这样失败轮刚扩进池的地址至少能活过两个稳定轮，而不是 2–6 分钟后就被缩掉。
 
@@ -283,7 +283,7 @@ done
 - **淘汰永远跳过当前钉住的地址**。否则缩池可能把正在生效的那条删掉，下一轮又得重新找。
 - **多源只在池小的时候用，且探到可用即停**。两个 DoH 都问会让每次不通轮多一次请求；第一个源已经能给出可用地址时不再问第二个，既有更多候选可扩池，也不给限速线路添无谓流量。
 
-代价要认：池 ≤ 3 的「不通轮」最多多一次 DoH 查询；池子越大单轮探测次数越多（8 个 × 8 秒最坏 64 秒），靠锁保证不叠轮，日志里会出现"隔一轮才更新"。边界都能用环境变量改：`DNS_PIN_POOL_MIN` / `DNS_PIN_POOL_MAX` / `DNS_PIN_POOL_GROW` / `DNS_PIN_POOL_MULTI_MAX` / `DNS_PIN_SHRINK_ROUNDS`。
+代价要认：池 ≤ 3 的「不通轮」最多多一次 DoH 查询（两源应答重复且池 > 3 时再多一次重试）；池子越大单轮探测次数越多（8 个 × 8 秒最坏 64 秒），靠锁保证不叠轮，日志里会出现"隔一轮才更新"。边界都能用环境变量改：`DNS_PIN_POOL_MIN` / `DNS_PIN_POOL_MAX` / `DNS_PIN_POOL_GROW` / `DNS_PIN_POOL_MULTI_MAX` / `DNS_PIN_DUP_RETRY_POOL_MIN` / `DNS_PIN_SHRINK_ROUNDS`。
 
 ### 4.12 落点：哪些在闪存、哪些在 tmpfs
 

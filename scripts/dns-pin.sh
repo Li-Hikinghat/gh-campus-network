@@ -42,6 +42,8 @@
 #       池 ≤ POOL_MULTI_MAX（默认 3）时用两个 DoH 源（腾讯 doh.pub / 阿里 dns.alidns.com，
 #       顺序由 urandom.sh 随机决定）：先问第一个源，探到可用地址就不再问第二个源；
 #       两个源都问了仍全不通时，两边的应答一起进池。池 > POOL_MULTI_MAX 时只问腾讯。
+#       若两个源返回的 IP 完全一样（去重排序后相同）且池 > DUP_RETRY_POOL_MIN（默认 3），
+#       向先请求的那个源再请求一次（DoH 轮换应答，通常能拿到另一个边缘地址）。
 #     当前地址通的稳定轮次 → 每连续 SHRINK_ROUNDS（默认 2）个稳定轮删池尾（跳过当前
 #       地址）1 个，下限 POOL_MIN；中间只要出现一次不通轮，连续计数归零
 #     池满时不再增长，改为轮换（新地址替换池尾非当前项）——否则 8 个全死会卡住
@@ -77,6 +79,8 @@ POOL_MIN="${DNS_PIN_POOL_MIN:-2}"
 POOL_GROW="${DNS_PIN_POOL_GROW:-2}"
 # 池 ≤ 这个数时，DoH 发现/扩池改用多源（腾讯 + 阿里，随机顺序，短路）
 POOL_MULTI_MAX="${DNS_PIN_POOL_MULTI_MAX:-3}"
+# 两个 DoH 源返回完全相同的 IP 时，池 > 这个数才向先请求的源再要一次
+DUP_RETRY_POOL_MIN="${DNS_PIN_DUP_RETRY_POOL_MIN:-3}"
 # 连续几个稳定轮才缩池 1 个
 SHRINK_ROUNDS="${DNS_PIN_SHRINK_ROUNDS:-2}"
 # 连续几轮全部不通才回落上游；退避多久再试
@@ -146,6 +150,30 @@ doh_sources() {
 	else
 		echo tencent
 	fi
+}
+
+same_ips() {
+	# $1 $2 两个 IP 列表：去重排序后完全相同才返回 0（"两个源返回了一样的 IP"）
+	[ -n "$1" ] && [ -n "$2" ] || return 1
+	_a="$(printf '%s\n' $1 | sort -u | tr '\n' ' ')"
+	_b="$(printf '%s\n' $2 | sort -u | tr '\n' ' ')"
+	[ "$_a" = "$_b" ]
+}
+
+try_doh_ips() {
+	# $1 host $2 url $3 "ip ip ..."：逐个探测池外且非当前的地址（短路 + 二次确认）。
+	# 同一轮里已探过的地址（如两个 DoH 源返回同一个 IP）不重复探测；tried 由主循环初始化。
+	# 找到可用地址写入主循环的全局 found 并返回 0；probed 同步累加。
+	for ip in $3; do
+		case " $pool " in *" $ip "*) continue ;; esac
+		[ "$ip" = "$cur" ] && continue
+		case " $tried " in *" $ip "*) continue ;; esac
+		tried="${tried:+$tried }$ip"
+		probed=$((probed + 1))
+		probe "$1" "$2" "$ip" || continue
+		probe "$1" "$2" "$ip" && { found="$ip"; return 0; }
+	done
+	return 1
 }
 
 status_add() {
@@ -250,14 +278,28 @@ pool_expand() {
 	# 淘汰和追加必须一次算完：分两步做的话，第二个新地址会把刚加进去的第一个挤掉。
 	# $1 host $2（可选）本轮已经拿到的 DoH 结果，避免重复请求
 	# 没带结果时自己问：池 ≤ POOL_MULTI_MAX 问两个源（随机顺序），否则只问腾讯。
+	# 两个源返回完全一样的 IP 且池 > DUP_RETRY_POOL_MIN 时，向先请求的源再要一次。
 	list="$(pool_get "$1")"
 	cur="$(state_get "$1")"
 	ips="$2"
 	if [ -z "$ips" ]; then
-		for _src in $(doh_sources "$(pool_count "$list")"); do
-			_ips="$(doh_query "$_src" "$1")"
-			[ -n "$_ips" ] && ips="${ips:+$ips }$_ips"
+		_pc="$(pool_count "$list")"
+		_first_src=""; _first_ans=""; _second_ans=""; _qn=0
+		for _src in $(doh_sources "$_pc"); do
+			_ans="$(doh_query "$_src" "$1")"
+			_qn=$((_qn + 1))
+			if [ "$_qn" = 1 ]; then
+				_first_src="$_src"; _first_ans="$_ans"
+			else
+				_second_ans="$_ans"
+			fi
+			[ -n "$_ans" ] && ips="${ips:+$ips }$_ans"
 		done
+		if [ -n "$_second_ans" ] && [ "$_pc" -gt "$DUP_RETRY_POOL_MIN" ] \
+			&& same_ips "$_first_ans" "$_second_ans"; then
+			_ans="$(doh_query "$_first_src" "$1")"
+			[ -n "$_ans" ] && ips="${ips:+$ips }$_ans"
+		fi
 	fi
 	[ -z "$ips" ] && return 0
 
@@ -499,21 +541,32 @@ while IFS='|' read -r host url cands; do
 	# 池 ≤ POOL_MULTI_MAX 时用多源（腾讯/阿里随机顺序）：第一个源给出的地址里只要
 	# 有一个可用（found 非空）就不再请求第二个源；两个源都问了仍全不通时，
 	# 两边的应答都记进 doh 交给 pool_expand。
+	# 两个源返回完全一样的 IP 且池 > DUP_RETRY_POOL_MIN：向先请求的源再请求一次。
 	doh=""
+	tried=""
 	if [ -z "$found" ]; then
-		for src in $(doh_sources "$(pool_count "$pool")"); do
+		_pc="$(pool_count "$pool")"
+		_first_src=""; _first_ans=""; _second_ans=""; _qn=0
+		for src in $(doh_sources "$_pc"); do
 			ans="$(doh_query "$src" "$host")"
+			_qn=$((_qn + 1))
+			if [ "$_qn" = 1 ]; then
+				_first_src="$src"; _first_ans="$ans"
+			else
+				_second_ans="$ans"
+			fi
 			[ -z "$ans" ] && continue
 			doh="${doh:+$doh }$ans"
-			for ip in $ans; do
-				case " $pool " in *" $ip "*) continue ;; esac
-				[ "$ip" = "$cur" ] && continue
-				probed=$((probed + 1))
-				probe "$host" "$url" "$ip" || continue
-				probe "$host" "$url" "$ip" && { found="$ip"; break; }
-			done
-			[ -n "$found" ] && break
+			try_doh_ips "$host" "$url" "$ans" && break
 		done
+		if [ -z "$found" ] && [ -n "$_second_ans" ] && [ "$_pc" -gt "$DUP_RETRY_POOL_MIN" ] \
+			&& same_ips "$_first_ans" "$_second_ans"; then
+			ans="$(doh_query "$_first_src" "$host")"
+			if [ -n "$ans" ]; then
+				doh="${doh:+$doh }$ans"
+				try_doh_ips "$host" "$url" "$ans"
+			fi
+		fi
 	fi
 
 	# ②-a 抖动轮：换地址 + 池扩 2

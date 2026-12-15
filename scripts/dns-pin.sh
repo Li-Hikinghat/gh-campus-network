@@ -18,8 +18,8 @@
 #   conf / state / hosts / pool → /etc（overlay 闪存）：必须跨重启保留。
 #     dnsmasq 的 addnhosts 指向 hosts，启动时该文件不存在就没有钉住记录；
 #     且重启后要等 2–6 分钟才有第一轮探测，这段窗口内所有域名都回落上游解析。
-#   status / log / lock / sched / skip / fail → /tmp（tmpfs）：重启即清，
-#     失败计数归零正好等于"重新开始数"，面板也不会读到隔夜的旧状态。
+#   status / log / lock / sched / skip / fail / ok → /tmp（tmpfs）：重启即清，
+#     失败计数与稳定轮计数归零正好等于"重新开始数"，面板也不会读到隔夜的旧状态。
 #   写入量：变更轮约 1 KB（hosts ≈255 B + 必要时 state/pool），
 #     按现场节奏（1–2 次重建/小时）不足 50 KB/天，对 943 MB overlay 属噪声级。
 #     所以不要为了"省写入"把 state 迁到 /tmp——代价是重启后几十分钟的回落窗口。
@@ -39,7 +39,11 @@
 # IP 池（奖惩机制）：/etc/dns-pin.pool 每行 `域名 ip ip ...`，首次见到域名时用
 #   conf 候选播种，之后由脚本自己长/缩：
 #     当前地址不通的轮次 → 从 DoH 发现的新地址里取 POOL_GROW 个进池，上限 POOL_MAX
-#     当前地址通的稳定轮次 → 删池尾（跳过当前地址）1 个，下限 POOL_MIN
+#       池 ≤ POOL_MULTI_MAX（默认 3）时用两个 DoH 源（腾讯 doh.pub / 阿里 dns.alidns.com，
+#       顺序由 urandom.sh 随机决定）：先问第一个源，探到可用地址就不再问第二个源；
+#       两个源都问了仍全不通时，两边的应答一起进池。池 > POOL_MULTI_MAX 时只问腾讯。
+#     当前地址通的稳定轮次 → 每连续 SHRINK_ROUNDS（默认 2）个稳定轮删池尾（跳过当前
+#       地址）1 个，下限 POOL_MIN；中间只要出现一次不通轮，连续计数归零
 #     池满时不再增长，改为轮换（新地址替换池尾非当前项）——否则 8 个全死会卡住
 #
 # 只报状态，不报"几个候选可达"：那个分母要么逼着每轮把池子全探一遍，要么因短路
@@ -61,15 +65,20 @@ LOCK="${DNS_PIN_LOCK:-/tmp/dns-pin.lock}"
 SCHED="${DNS_PIN_SCHED:-/tmp/dns-pin-sched}"
 SKIPDIR="${DNS_PIN_SKIPDIR:-/tmp/dns-pin-skip}"
 FAILDIR="${DNS_PIN_FAILDIR:-/tmp/dns-pin-fail}"
+OKDIR="${DNS_PIN_OKDIR:-/tmp/dns-pin-ok}"
 # 记住上一次判定到的网络状态，让"无网跳过"只在状态变化时记一行日志
 NET_LIFE="${DNS_PIN_NETSTATE:-/tmp/dns-pin.netstate}"
 DRY="${DNS_PIN_DRY:-0}"
 # 单次探测上限（秒）。线路上有限速时放宽到 12–20，避免把"慢"判成"死"。
 PROBE_TIMEOUT="${DNS_PIN_PROBE_TIMEOUT:-8}"
-# 奖惩机制的边界：池 2–8 个地址，失败轮 +2，稳定轮 -1
+# 奖惩机制的边界：池 2–8 个地址，失败轮 +2，每 SHRINK_ROUNDS 个稳定轮 -1
 POOL_MAX="${DNS_PIN_POOL_MAX:-8}"
 POOL_MIN="${DNS_PIN_POOL_MIN:-2}"
 POOL_GROW="${DNS_PIN_POOL_GROW:-2}"
+# 池 ≤ 这个数时，DoH 发现/扩池改用多源（腾讯 + 阿里，随机顺序，短路）
+POOL_MULTI_MAX="${DNS_PIN_POOL_MULTI_MAX:-3}"
+# 连续几个稳定轮才缩池 1 个
+SHRINK_ROUNDS="${DNS_PIN_SHRINK_ROUNDS:-2}"
 # 连续几轮全部不通才回落上游；退避多久再试
 FAIL_ROUNDS="${DNS_PIN_FAIL_ROUNDS:-3}"
 BACKOFF="${DNS_PIN_BACKOFF:-600}"
@@ -95,12 +104,48 @@ probe() {
 		--range 0-1023 --resolve "$1:443:$3" "$2" >/dev/null 2>&1
 }
 
-discover() {
-	# 可选：从 DoH 补充候选（不同解析器视角可能给出不同边缘节点）
-	curl -sS --max-time 6 -H 'accept: application/dns-json' \
-		"https://doh.pub/dns-query?name=$1&type=A" 2>/dev/null \
+doh_query() {
+	# $1 源（tencent|aliyun） $2 域名 → 输出该 DoH 给出的 A 记录（每行一个）
+	# 两家应答格式略有差异：doh.pub 的 Question 是数组、alidns 是对象，但 Answer 里
+	# 都是 {"name":...,"type":1,"data":"IP"}，只抓 data 为 IPv4 的项即可。
+	# alidns 必须用 /resolve（JSON 接口）；/dns-query 只收 wireformat，会报
+	# "no 'dns' query parameter found"。
+	case "$1" in
+		aliyun) _url="https://dns.alidns.com/resolve?name=$2&type=A" ;;
+		*)      _url="https://doh.pub/dns-query?name=$2&type=A" ;;
+	esac
+	curl -sS --max-time 6 -H 'accept: application/dns-json' "$_url" 2>/dev/null \
 		| grep -oE '"data":"[0-9]{1,3}(\.[0-9]{1,3}){3}"' \
 		| sed 's/.*"data":"//; s/"$//'
+}
+
+discover() {
+	# 兼容单源调用：腾讯 doh.pub
+	doh_query tencent "$1"
+}
+
+doh_pair_order() {
+	# 两个 DoH 源的随机请求顺序（先腾讯还是先阿里）。
+	# 随机数必须来自 /usr/libexec/urandom.sh（CSPRNG，拒绝采样）；拿不到熵时
+	# 回落固定顺序（先腾讯），不退回 $RANDOM / awk srand。
+	_r=""
+	if [ -r /usr/libexec/urandom.sh ]; then
+		. /usr/libexec/urandom.sh
+		_r=$(urandom_range 0 1 2>/dev/null)
+	fi
+	case "$_r" in
+		1) echo "aliyun tencent" ;;
+		*) echo "tencent aliyun" ;;
+	esac
+}
+
+doh_sources() {
+	# $1 当前池大小：池 ≤ POOL_MULTI_MAX 用两个源（随机顺序），否则只问腾讯
+	if [ "$1" -le "$POOL_MULTI_MAX" ]; then
+		doh_pair_order
+	else
+		echo tencent
+	fi
 }
 
 status_add() {
@@ -204,10 +249,16 @@ pool_expand() {
 	# 不通轮：补最多 POOL_GROW 个新地址，上限 POOL_MAX；满了就从池尾淘汰等量的旧地址。
 	# 淘汰和追加必须一次算完：分两步做的话，第二个新地址会把刚加进去的第一个挤掉。
 	# $1 host $2（可选）本轮已经拿到的 DoH 结果，避免重复请求
+	# 没带结果时自己问：池 ≤ POOL_MULTI_MAX 问两个源（随机顺序），否则只问腾讯。
 	list="$(pool_get "$1")"
 	cur="$(state_get "$1")"
 	ips="$2"
-	[ -z "$ips" ] && ips="$(discover "$1")"
+	if [ -z "$ips" ]; then
+		for _src in $(doh_sources "$(pool_count "$list")"); do
+			_ips="$(doh_query "$_src" "$1")"
+			[ -n "$_ips" ] && ips="${ips:+$ips }$_ips"
+		done
+	fi
 	[ -z "$ips" ] && return 0
 
 	add=""
@@ -249,6 +300,16 @@ fail_get() {
 
 fail_set() {
 	echo "$2" > "$FAILDIR/$1" 2>/dev/null
+}
+
+# ---- 连续稳定轮计数（tmpfs）：每 SHRINK_ROUNDS 轮才缩池 1 个 ----
+
+ok_get() {
+	cat "$OKDIR/$1" 2>/dev/null || echo 0
+}
+
+ok_set() {
+	echo "$2" > "$OKDIR/$1" 2>/dev/null
 }
 
 reload_dns() {
@@ -361,7 +422,7 @@ fi
 [ -f "$POOL" ] || : > "$POOL"
 rm -f "$STATE.tmp" "$HOSTS.tmp" "$POOL.tmp" "$STATUS.tmp"
 : > "$STATUS.tmp"
-mkdir -p "$SKIPDIR" "$FAILDIR" 2>/dev/null
+mkdir -p "$SKIPDIR" "$FAILDIR" "$OKDIR" 2>/dev/null
 
 dirty=0
 
@@ -403,16 +464,28 @@ while IFS='|' read -r host url cands; do
 	probed=0
 	[ -n "$cur" ] && probed=1
 
-	# ① 当前地址通 → 稳定轮：计数清零，池缩 1
+	# ① 当前地址通 → 稳定轮：失败计数清零；连续 SHRINK_ROUNDS 个稳定轮才缩池 1 个
 	if [ -n "$cur" ] && { probe "$host" "$url" "$cur" || probe "$host" "$url" "$cur"; }; then
 		rm -f "$skipfile"
 		fail_set "$host" 0
 		status_add "$host" pinned "$cur" 0
-		[ "$DRY" = 1 ] || [ "$seeded" = 1 ] || pool_shrink "$host"
+		if [ "$DRY" != 1 ] && [ "$seeded" != 1 ]; then
+			_ok=$(ok_get "$host")
+			case "$_ok" in ''|*[!0-9]*) _ok=0 ;; esac
+			ok=$((_ok + 1))
+			if [ "$ok" -ge "$SHRINK_ROUNDS" ]; then
+				pool_shrink "$host"
+				ok_set "$host" 0
+			else
+				ok_set "$host" "$ok"
+			fi
+		fi
 		continue
 	fi
 
 	# ② 当前地址不通 → 在池里按序找替代（短路 + 二次确认）
+	# 不是稳定轮：连续稳定计数归零（缩池要求"连续" SHRINK_ROUNDS 个稳定轮）
+	[ "$DRY" = 1 ] || ok_set "$host" 0
 	[ -n "$cur" ] && log "$host: current $cur unreachable, discovering"
 	found=""
 	for ip in $pool; do
@@ -422,16 +495,24 @@ while IFS='|' read -r host url cands; do
 		probe "$host" "$url" "$ip" && { found="$ip"; break; }
 	done
 
-	# 池全废才问 DoH：它给的是另一批边缘节点，顺带喂给奖惩机制
+	# 池全废才问 DoH：它给的是另一批边缘节点，顺带喂给奖惩机制。
+	# 池 ≤ POOL_MULTI_MAX 时用多源（腾讯/阿里随机顺序）：第一个源给出的地址里只要
+	# 有一个可用（found 非空）就不再请求第二个源；两个源都问了仍全不通时，
+	# 两边的应答都记进 doh 交给 pool_expand。
 	doh=""
 	if [ -z "$found" ]; then
-		doh="$(discover "$host")"
-		for ip in $doh; do
-			case " $pool " in *" $ip "*) continue ;; esac
-			[ "$ip" = "$cur" ] && continue
-			probed=$((probed + 1))
-			probe "$host" "$url" "$ip" || continue
-			probe "$host" "$url" "$ip" && { found="$ip"; break; }
+		for src in $(doh_sources "$(pool_count "$pool")"); do
+			ans="$(doh_query "$src" "$host")"
+			[ -z "$ans" ] && continue
+			doh="${doh:+$doh }$ans"
+			for ip in $ans; do
+				case " $pool " in *" $ip "*) continue ;; esac
+				[ "$ip" = "$cur" ] && continue
+				probed=$((probed + 1))
+				probe "$host" "$url" "$ip" || continue
+				probe "$host" "$url" "$ip" && { found="$ip"; break; }
+			done
+			[ -n "$found" ] && break
 		done
 	fi
 
@@ -486,6 +567,7 @@ if [ "$DRY" != 1 ] && [ -s "$STATE" ]; then
 		[ -z "$h" ] && continue
 		if ! grep -q "^$h|" "$CONF" 2>/dev/null; then
 			state_del "$h"
+			rm -f "$OKDIR/$h"
 			dirty=1
 			log "unpinned $h (removed from conf)"
 		fi
@@ -498,7 +580,7 @@ if [ "$DRY" != 1 ] && [ -s "$POOL" ]; then
 		[ -z "$h" ] && continue
 		if ! grep -q "^$h|" "$CONF" 2>/dev/null; then
 			pool_set "$h" ""
-			rm -f "$FAILDIR/$h" "$SKIPDIR/$h"
+			rm -f "$FAILDIR/$h" "$SKIPDIR/$h" "$OKDIR/$h"
 			log "pool dropped $h (removed from conf)"
 		fi
 	done < "$POOL.scan"

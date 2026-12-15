@@ -95,6 +95,7 @@ git push --force --all && git push --force --tags
 | 目的地 | 用途 | 协议 | 出现位置 |
 | --- | --- | --- | --- |
 | 腾讯云 DNSPod `doh.pub` | 取真实 A 记录做候选（绕开本地投毒） | DoH（RFC 8484，HTTPS 443） | `dns-pin.sh` |
+| 阿里云公共 DNS `dns.alidns.com` | 第二 DoH 源（池 ≤3 时与 `doh.pub` 随机顺序请求，探到可用即短路） | DoH（HTTPS 443，`/resolve` JSON） | `dns-pin.sh` |
 | 阿里云公共 DNS `223.5.5.5` | 判本地 DNS 是否被投毒 / 线路是否断 | DNS（UDP 53） | `diag-log.sh` |
 | 校内门户 `http://1.1.1.1:8888/` | 用**自己的**账号做认证 | HTTP | `campus-drcom.sh` |
 | `connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com` 的 `generate_204` | 判认证是否真的通了（只认 204） | HTTP | `campus-drcom.sh`、`campus-guard.sh`、`wan-probe.sh`、`probe-watchdog.sh`、`diag-log.sh` |
@@ -925,13 +926,15 @@ printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' 
 
 | 本轮结果 | 对池的动作 |
 | --- | --- |
-| 当前地址通（稳定轮） | 删池尾 1 个（跳过当前地址），下限 2 |
+| 当前地址通（稳定轮） | 每连续 2 个稳定轮删池尾 1 个（跳过当前地址），下限 2；中途出现不通轮则连续计数归零 |
 | 当前地址不通、但找到替代 | 换地址 + 从 DoH 新地址里补 2 个，上限 8 |
 | 全部候选不通 | 同样补 2 个 + 连续失败计数 +1 |
 
+池 ≤3 时 DoH 发现/扩池用**双源**：腾讯 `doh.pub` 与阿里 `dns.alidns.com/resolve`，请求顺序由 `urandom.sh` 随机决定；第一个源给出的地址里只要有一个可用就短路，不再问第二个源；两个源都问了仍全不通时，两边应答一起进池。池 >3 时只问腾讯。
 池满 8 后不再增长，改为**淘汰池尾等量的旧地址再追加**（否则 8 个全死会永远卡在同一批地址上）。淘汰和追加必须一次算完——分两步做的话，第二个新地址会把刚加进去的第一个挤掉（本地桩测踩过）。
-边界可用环境变量改：`DNS_PIN_POOL_MIN`（默认 2）/ `DNS_PIN_POOL_MAX`（8）/ `DNS_PIN_POOL_GROW`（2）。
-**代价**：每个「不通轮」多一次 DoH 查询；池子变大后单轮探测次数线性增长（8 个 × 8 s，最坏 64 s），靠锁保证不叠轮，日志里会看到「隔一轮才更新」。
+稳定轮计数落在 `/tmp/dns-pin-ok/<host>`（tmpfs）。
+边界可用环境变量改：`DNS_PIN_POOL_MIN`（默认 2）/ `DNS_PIN_POOL_MAX`（8）/ `DNS_PIN_POOL_GROW`（2）/ `DNS_PIN_POOL_MULTI_MAX`（3）/ `DNS_PIN_SHRINK_ROUNDS`（2）。
+**代价**：池 ≤3 的「不通轮」最多多一次 DoH 查询；池子变大后单轮探测次数线性增长（8 个 × 8 s，最坏 64 s），靠锁保证不叠轮，日志里会看到「隔一轮才更新」。
 
 **面板联动**：脚本每轮写 `/tmp/dns-pin.status`（每行一个 JSON：域名、状态、当前地址、连续失败轮数、本轮实探地址数、时间），监控面板直接读它，只显示状态：
 

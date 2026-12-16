@@ -292,8 +292,8 @@ function ageText(sec) {
   return (sec / 3600).toFixed(1) + ' 小时前';
 }
 
-// 服务归组：同一服务的所有域名在卡片上合并为一行（GitHub / Steam）；
-// 其余按可注册域（eTLD+1）合并，如 artificialanalysis.ai 的 3 个域名合成一行。
+// 服务归组：同一服务的所有域名在卡片上合并为一行（如 GitHub）；
+// 其余按可注册域（eTLD+1）合并。
 // IP 不在卡片上显示，点「详情」看独立详情页。
 const PIN_SERVICE_GROUPS = [
   { name: 'GitHub', suffixes: ['github.com', 'github.dev', 'github.io', 'githubapp.com',

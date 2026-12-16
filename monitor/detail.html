@@ -24,6 +24,7 @@
   .chip{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:5px 10px;font-size:12px;color:var(--dim)}
   .chip b{color:var(--fg);font-weight:600;margin-left:4px;font-variant-numeric:tabular-nums}
   .chip.good b{color:var(--green)} .chip.warn b{color:var(--orange)} .chip.bad b{color:var(--red)}
+  .chip.quiet b{color:var(--dim)}
   .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:4px 0;overflow-x:auto}
   table{width:100%;border-collapse:collapse;font-size:13px}
   th{font-size:11px;font-weight:500;color:var(--dim);text-align:left;letter-spacing:.04em;
@@ -43,7 +44,9 @@
   .good .st,.st.good{color:var(--green)}
   .warn .st,.st.warn{color:var(--orange)}
   .bad .st,.st.bad{color:var(--red)}
+  .quiet .st,.st.quiet{color:var(--dim)}
   tr.grp.good .gname{color:var(--green)} tr.grp.warn .gname{color:var(--orange)} tr.grp.bad .gname{color:var(--red)}
+  tr.grp.quiet .gname{color:var(--dim)}
   .empty{padding:18px;color:var(--dim);font-size:13px;text-align:center}
   .note{color:var(--dim);font-size:12px;line-height:1.8;margin-top:14px}
   .note b{color:var(--fg);font-weight:500}
@@ -68,6 +71,7 @@
   <span class="chip">合并组<b id="c_groups">—</b></span>
   <span class="chip">域名<b id="c_hosts">—</b></span>
   <span class="chip good">正常<b id="c_good">—</b></span>
+  <span class="chip quiet">静默<b id="c_silent">—</b></span>
   <span class="chip warn">异常<b id="c_warn">—</b></span>
   <span class="chip bad">直连<b id="c_bad">—</b></span>
 </div>
@@ -93,14 +97,15 @@
   <b>状态说明：</b>
   <code>正常</code> 当前钉住的地址本轮探测通过；
   <code>异常</code> 新旧候选全不通但还没到连续 3 轮阈值，仍钉着旧地址（悬停状态可看「新旧 N 个IP全不可达qwq」）；
-  <code>直连</code> 已解除钉住，回落上游解析并退避 10 分钟。<br>
+  <code>直连</code> 已解除钉住，回落上游解析并退避 10 分钟；
+  <code>静默</code> 夜间静默（00:00–07:59）或无网静默，本轮未探测，已钉住的 hosts 保持不变。<br>
   合并行按服务或主域（eTLD+1）分组；详情页保留每个子域各自的 IP 与状态，卡片页只显示合并后的名称与最差状态。<br>
   <code>当前IP池大小</code> 该域名可切换的候选地址数（含当前钉住地址）；<code>IP更换</code> 本次开机以来平均每天的 IP 更换次数（X 次/天），悬停可看累计次数与最近更换 / 首次钉住时间。
 </div>
 
 <script>
-const PIN_LABEL = { pinned: '正常', failing: '异常', unpinned: '直连' };
-const PIN_SEV = { pinned: 0, failing: 1, unpinned: 2 };
+const PIN_LABEL = { pinned: '正常', failing: '异常', unpinned: '直连', silent: '静默' };
+const PIN_SEV = { pinned: 0, silent: 1, failing: 2, unpinned: 3 };
 const PIN_SERVICE_GROUPS = [
   { name: 'GitHub', suffixes: ['github.com', 'github.dev', 'github.io', 'githubapp.com',
                                'githubassets.com', 'githubusercontent.com'] },
@@ -143,7 +148,7 @@ function pinGroupInfo(host) {
 }
 
 function pinState(p) { return PIN_LABEL[p.st] ? p.st : 'unpinned'; }
-function sev(st) { return st === 'pinned' ? 'good' : (st === 'failing' ? 'warn' : 'bad'); }
+function sev(st) { return st === 'pinned' ? 'good' : (st === 'silent' ? 'quiet' : (st === 'failing' ? 'warn' : 'bad')); }
 
 function ageText(sec) {
   if (sec < 90) return '刚刚更新';
@@ -170,6 +175,7 @@ function stateTitle(p) {
   const st = pinState(p);
   const c = +p.c || 0;
   return st === 'pinned' ? '当前钉住的地址探测通过'
+       : st === 'silent' ? '静默中（夜间静默或无网静默），本轮未探测'
        : st === 'failing' ? (c ? '新旧 ' + c + ' 个IP全不可达qwq' : '新旧全部候选IP不可达qwq')
        : '已解除钉住，回落上游解析';
 }
@@ -237,10 +243,11 @@ function render(list, now) {
   }
   emptyEl.hidden = list.length > 0;
   let newest = 0;
-  let nGood = 0, nWarn = 0, nBad = 0;
+  let nGood = 0, nSilent = 0, nWarn = 0, nBad = 0;
   for (const p of list) {
     const st = pinState(p);
     if (st === 'pinned') nGood++;
+    else if (st === 'silent') nSilent++;
     else if (st === 'failing') nWarn++;
     else nBad++;
     if ((+p.ts || 0) > newest) newest = +p.ts || 0;
@@ -248,6 +255,7 @@ function render(list, now) {
   setText(document.getElementById('c_groups'), groups.length);
   setText(document.getElementById('c_hosts'), list.length);
   setText(document.getElementById('c_good'), nGood);
+  setText(document.getElementById('c_silent'), nSilent);
   setText(document.getElementById('c_warn'), nWarn);
   setText(document.getElementById('c_bad'), nBad);
 

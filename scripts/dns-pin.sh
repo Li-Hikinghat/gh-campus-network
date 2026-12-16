@@ -7,7 +7,7 @@
 #
 # 前置：只在"有网"时工作，判据走 /usr/libexec/net-state.sh（online 才继续）。
 #       无网 / 被门户劫持（captive）时直接跳过本轮，节拍会排到下一个周期；
-#       跳过时**不改 status**，面板靠"超过 20 分钟"标出数据已过时。
+#       跳过时把 status 全部标成 silent（面板显示「静默」，不探测、不动 hosts/state）。
 #       临时关掉这道闸：DNS_PIN_REQUIRE_NET=0（不建议，断网时会白换地址）。
 #
 # 部署：见 SKILL.md 第 11 步。现场路径与默认值不同时，写 /etc/dns-pin.env 覆盖
@@ -28,14 +28,15 @@
 #
 # 面板联动：每跑完一轮写 /tmp/dns-pin.status（每行一个 JSON 对象，
 #           monitor-daemon 原样拼成 "pin":[...]）。没有这个文件时面板不显示该卡。
-#           字段：h=域名 st=pinned|failing|unpinned ip=当前地址 n=连续失败轮数
+#           字段：h=域名 st=pinned|failing|unpinned|silent ip=当前地址 n=连续失败轮数
 #                 c=本轮实际探测过的地址数（只有 failing 有意义，其它状态为 0） ts=时刻
 #                 p=当前IP池大小 ch=IP更换次数（首次钉住不算） ct=最近更换/首次钉住时刻
 #
-# 三个状态：
+# 四个状态：
 #   pinned   当前钉住的地址探测通过
 #   failing  全部候选都不通，但还没到「连续 FAIL_ROUNDS 轮」的阈值，仍钉着旧地址
 #   unpinned 已解除钉住，回落上游解析，并退避 BACKOFF 秒
+#   silent   夜间静默 / 无网静默，本轮未探测（保留当前 IP、池大小与更换记录，不改 hosts/state）
 #
 # IP 池（奖惩机制）：/etc/dns-pin.pool 每行 `域名 ip ip ...`，首次见到域名时用
 #   conf 候选播种，之后由脚本自己长/缩：
@@ -387,6 +388,37 @@ change_record() {
 	printf '%s %s %s\n' "$_c" "$_t" "$_old" > "$_f" 2>/dev/null
 }
 
+# 静默状态：夜间静默 / 无网静默时把 status 全部标成 silent（不探测、不改 hosts/state）。
+# 保留当前钉住 IP、池大小与更换记录，ts 每次静默检查刷新，面板显示「静默」而不是旧状态。
+status_silent_all() {
+	[ "$DRY" = 1 ] && return 0
+	[ -f "$CONF" ] || return 0
+	mkdir -p "$CHANGEDIR" 2>/dev/null
+	_now="$(date +%s)"
+	_n=0
+	: > "$STATUS.tmp"
+	while IFS='|' read -r _host _url _cands; do
+		case "$_host" in ''|\#*) continue ;; esac
+		case "$_host" in *[!A-Za-z0-9._-]*) continue ;; esac
+		_ip="$(state_get "$_host")"
+		_psz="$(pool_count "$(pool_get "$_host")")"
+		_ch=0; _ct=0
+		if [ -f "$CHANGEDIR/$_host" ]; then
+			read -r _ch _ct _cip < "$CHANGEDIR/$_host" 2>/dev/null
+		fi
+		case "$_ch" in ''|*[!0-9]*) _ch=0 ;; esac
+		case "$_ct" in ''|*[!0-9]*) _ct=0 ;; esac
+		printf '{"h":"%s","st":"silent","ip":"%s","n":0,"c":0,"p":%s,"ch":%s,"ct":%s,"ts":%s}\n' \
+			"$_host" "${_ip:-}" "${_psz:-0}" "$_ch" "$_ct" "$_now" >> "$STATUS.tmp"
+		_n=$((_n + 1))
+	done < "$CONF"
+	if [ "$_n" -gt 0 ]; then
+		mv "$STATUS.tmp" "$STATUS"
+	else
+		rm -f "$STATUS.tmp"
+	fi
+}
+
 reload_dns() {
 	# 关键：本类固件 ubus 没有 dnsmasq.reload；/etc/init.d/dnsmasq reload
 	# 在配置未变时也不重读 addn-hosts。只有 SIGHUP 一定生效。
@@ -442,9 +474,10 @@ mkdir "$LOCK" 2>/dev/null && { date +%s > "$LOCK/ts" 2>/dev/null; } || exit 0
 trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM HUP
 
 # 夜间静默：00:00–07:59 不探测。此间失效就保持失效，08:00 后第一轮再修。
+# 静默期间状态统一标成 silent（面板显示「静默」），不探测、不改 hosts/state。
 h="$(date +%H)"
 case "$h" in
-	00|01|02|03|04|05|06|07) exit 0 ;;
+	00|01|02|03|04|05|06|07) status_silent_all; exit 0 ;;
 esac
 
 # 抖动：跑完一轮后 2–6 分钟内不再运行。
@@ -475,7 +508,8 @@ echo $((now + gap)) > "$SCHED/next"
 # 白 HUP dnsmasq；连续 3 轮还会把所有域名一起解绑，等网回来再一轮轮钉回去。
 # 判据统一走 /usr/libexec/net-state.sh（四态：online/captive/offline/unknown），
 # 只有 online 才继续——captive（被门户劫持）和 offline 一样不能出网。
-# 跳过时**不动 status**：面板保持上一轮的真实结果，超 20 分钟会自己标"已过时"。
+# 跳过时把 status 全部标成 silent（面板显示「静默」），不探测、不动 hosts/state；
+# 网恢复后下一轮照常探测并写回真实状态。
 if [ "${DNS_PIN_REQUIRE_NET:-1}" = 1 ] && [ -r /usr/libexec/net-state.sh ]; then
 	. /usr/libexec/net-state.sh
 	net_state >/dev/null 2>&1
@@ -484,6 +518,7 @@ if [ "${DNS_PIN_REQUIRE_NET:-1}" = 1 ] && [ -r /usr/libexec/net-state.sh ]; then
 			log "skip round: network ${NET_STATE}${NET_CODE:+ (code=$NET_CODE)}; retry next cycle"
 			printf '%s\n' "$NET_STATE" > "$NET_LIFE" 2>/dev/null
 		fi
+		status_silent_all
 		exit 0
 	fi
 	if [ -f "$NET_LIFE" ]; then

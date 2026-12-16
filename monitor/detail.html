@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DNS 钉住 · 详情</title>
+<style>
+  :root{
+    --bg:#12151a; --card:#1b2028; --line:#2a313c; --fg:#e6edf3; --dim:#8b98a9;
+    --blue:#4aa3ff; --green:#3ddc84; --orange:#ffb020; --red:#ff5d5d; --purple:#b58cff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--fg);
+       font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  header{display:flex;align-items:baseline;gap:14px;margin-bottom:14px;flex-wrap:wrap}
+  h1{font-size:18px;margin:0;font-weight:600}
+  .back{color:var(--blue);text-decoration:none;font-size:13px}
+  .back:hover{text-decoration:underline}
+  .meta{color:var(--dim);font-size:12px}
+  .meta b{color:var(--fg);font-weight:500}
+  .dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--red)}
+  .dot.ok{background:var(--green)}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px}
+  .chip{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:5px 10px;font-size:12px;color:var(--dim)}
+  .chip b{color:var(--fg);font-weight:600;margin-left:4px;font-variant-numeric:tabular-nums}
+  .chip.good b{color:var(--green)} .chip.warn b{color:var(--orange)} .chip.bad b{color:var(--red)}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:4px 0;overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{font-size:11px;font-weight:500;color:var(--dim);text-align:left;letter-spacing:.04em;
+     padding:9px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+  th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
+  td{padding:7px 12px;border-top:1px dashed var(--line);white-space:nowrap;vertical-align:middle}
+  tbody tr:first-child td{border-top:0}
+  td.host{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;font-weight:500}
+  td.ip{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;color:var(--fg)}
+  td.num{color:var(--dim)}
+  td.time{color:var(--dim);font-variant-numeric:tabular-nums}
+  tr.grp td{padding:10px 12px 6px;border-top:1px solid var(--line);background:rgba(74,163,255,.04)}
+  tbody tr:first-child td{border-top:0}
+  .gname{font-weight:600;font-size:13px}
+  .gmeta{margin-left:10px;font-size:11px;color:var(--dim)}
+  .st{font-weight:500}
+  .good .st,.st.good{color:var(--green)}
+  .warn .st,.st.warn{color:var(--orange)}
+  .bad .st,.st.bad{color:var(--red)}
+  tr.grp.good .gname{color:var(--green)} tr.grp.warn .gname{color:var(--orange)} tr.grp.bad .gname{color:var(--red)}
+  .empty{padding:18px;color:var(--dim);font-size:13px;text-align:center}
+  .note{color:var(--dim);font-size:12px;line-height:1.8;margin-top:14px}
+  .note b{color:var(--fg);font-weight:500}
+  .note code{background:#0d1015;border:1px solid var(--line);border-radius:4px;padding:1px 5px;color:#c8d4e3}
+</style>
+</head>
+<body>
+<header>
+  <a class="back" href="./">&larr; 返回面板</a>
+  <h1>DNS 钉住 · 详情</h1>
+  <span class="meta"><span id="dot" class="dot"></span><span id="state">连接中…</span></span>
+  <span class="meta">最近更新 <b id="age">—</b></span>
+  <span class="meta" id="clock"></span>
+</header>
+
+<div class="chips">
+  <span class="chip">合并组<b id="c_groups">—</b></span>
+  <span class="chip">域名<b id="c_hosts">—</b></span>
+  <span class="chip good">正常<b id="c_good">—</b></span>
+  <span class="chip warn">异常<b id="c_warn">—</b></span>
+  <span class="chip bad">直连<b id="c_bad">—</b></span>
+</div>
+
+<div class="card">
+  <table>
+    <thead>
+      <tr>
+        <th>域名</th>
+        <th>当前钉住 IP</th>
+        <th>状态</th>
+        <th class="num">连续失败</th>
+        <th class="num">本轮实探</th>
+        <th>更新时间</th>
+      </tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+  <div class="empty" id="empty" hidden>暂无 DNS 钉住数据</div>
+</div>
+
+<div class="note">
+  <b>状态说明：</b>
+  <code>正常</code> 当前钉住的地址本轮探测通过；
+  <code>异常</code> 新旧候选全不通但还没到连续 3 轮阈值，仍钉着旧地址（悬停状态可看「新旧 N 个IP全不可达qwq」）；
+  <code>直连</code> 已解除钉住，回落上游解析并退避 10 分钟。<br>
+  合并行按服务归组（GitHub / Steam）或主域（eTLD+1，如 artificialanalysis.ai）分组；详情页保留每个子域各自的 IP 与状态，卡片页只显示合并后的名称与最差状态。
+</div>
+
+<script>
+const PIN_LABEL = { pinned: '正常', failing: '异常', unpinned: '直连' };
+const PIN_SEV = { pinned: 0, failing: 1, unpinned: 2 };
+const PIN_SERVICE_GROUPS = [
+  { name: 'GitHub', suffixes: ['github.com', 'github.dev', 'github.io', 'githubapp.com',
+                               'githubassets.com', 'githubusercontent.com'] },
+  { name: 'Steam',  suffixes: ['steampowered.com', 'steamstatic.com', 'steamcommunity.com',
+                               'steamcdn-a.akamaihd.net', 'steamcontent.com', 'steamserver.net',
+                               'eccdnx.com'] },
+];
+const TWO_LEVEL_SUFFIX = new Set(['com.cn','net.cn','org.cn','gov.cn','edu.cn','ac.cn',
+  'co.uk','org.uk','ac.uk','com.hk','com.tw','com.au','co.jp','com.sg']);
+const PIN_STALE = 1200;
+
+function setText(el, txt) {
+  txt = String(txt);
+  const n = el.firstChild;
+  if (n && n.nodeType === 3 && !n.nextSibling) {
+    if (n.nodeValue !== txt) n.nodeValue = txt;
+  } else if (el.textContent !== txt) {
+    el.textContent = txt;
+  }
+}
+
+function rootDomain(host) {
+  host = String(host || '').toLowerCase().replace(/\.$/, '');
+  const p = host.split('.');
+  if (p.length <= 2) return host;
+  const last2 = p.slice(-2).join('.');
+  if (TWO_LEVEL_SUFFIX.has(last2) && p.length >= 3) return p.slice(-3).join('.');
+  return last2;
+}
+
+function pinGroupInfo(host) {
+  const h = String(host || '').toLowerCase().replace(/\.$/, '');
+  for (const g of PIN_SERVICE_GROUPS) {
+    for (const s of g.suffixes) {
+      if (h === s || h.endsWith('.' + s)) return { key: 'svc:' + g.name, name: g.name };
+    }
+  }
+  const root = rootDomain(h);
+  return { key: 'dom:' + root, root };
+}
+
+function pinState(p) { return PIN_LABEL[p.st] ? p.st : 'unpinned'; }
+function sev(st) { return st === 'pinned' ? 'good' : (st === 'failing' ? 'warn' : 'bad'); }
+
+function ageText(sec) {
+  if (sec < 90) return '刚刚更新';
+  if (sec < 3600) return Math.round(sec / 60) + ' 分钟前';
+  return (sec / 3600).toFixed(1) + ' 小时前';
+}
+
+function timeText(ts) {
+  if (!ts) return '—';
+  return new Date(ts * 1000).toLocaleTimeString('zh-CN', {hour12: false});
+}
+
+function stateTitle(p) {
+  const st = pinState(p);
+  const c = +p.c || 0;
+  return st === 'pinned' ? '当前钉住的地址探测通过'
+       : st === 'failing' ? (c ? '新旧 ' + c + ' 个IP全不可达qwq' : '新旧全部候选IP不可达qwq')
+       : '已解除钉住，回落上游解析';
+}
+
+function groupPins(list) {
+  const groups = new Map();
+  for (const p of list) {
+    const gi = pinGroupInfo(p.h);
+    let g = groups.get(gi.key);
+    if (!g) { g = { key: gi.key, name: gi.name || '', root: gi.root || '', members: [] }; groups.set(gi.key, g); }
+    g.members.push(p);
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    let worst = g.members[0];
+    for (const m of g.members) if (PIN_SEV[pinState(m)] > PIN_SEV[pinState(worst)]) worst = m;
+    out.push({
+      key: g.key,
+      members: g.members,
+      label: g.name || (g.members.length > 1 ? g.root : (g.members[0].h || '')),
+      st: pinState(worst),
+      worst,
+    });
+  }
+  return out;
+}
+
+const tbody = document.getElementById('tbody');
+const emptyEl = document.getElementById('empty');
+const rows = new Map();       // key -> {tr, ...}
+
+function makeRow(kind) {
+  const tr = document.createElement('tr');
+  if (kind === 'group') {
+    const td = document.createElement('td');
+    td.colSpan = 6; td.className = 'grp';
+    const gname = document.createElement('span'); gname.className = 'gname';
+    const gmeta = document.createElement('span'); gmeta.className = 'gmeta';
+    td.appendChild(gname); td.appendChild(gmeta);
+    tr.appendChild(td);
+    return {tr, gname, gmeta};
+  }
+  const cells = [];
+  for (let i = 0; i < 6; i++) {
+    const td = document.createElement('td');
+    tr.appendChild(td);
+    cells.push(td);
+  }
+  cells[0].className = 'host';
+  cells[1].className = 'ip';
+  cells[3].className = 'num';
+  cells[4].className = 'num';
+  cells[5].className = 'time';
+  return {tr, cells};
+}
+
+function render(list, now) {
+  const groups = groupPins(list);
+  const items = [];
+  for (const g of groups) {
+    if (g.members.length > 1) items.push({key: 'g:' + g.key, kind: 'group', g});
+    for (const p of g.members) items.push({key: 'm:' + p.h, kind: 'member', p});
+  }
+  emptyEl.hidden = list.length > 0;
+  let newest = 0;
+  let nGood = 0, nWarn = 0, nBad = 0;
+  for (const p of list) {
+    const st = pinState(p);
+    if (st === 'pinned') nGood++;
+    else if (st === 'failing') nWarn++;
+    else nBad++;
+    if ((+p.ts || 0) > newest) newest = +p.ts || 0;
+  }
+  setText(document.getElementById('c_groups'), groups.length);
+  setText(document.getElementById('c_hosts'), list.length);
+  setText(document.getElementById('c_good'), nGood);
+  setText(document.getElementById('c_warn'), nWarn);
+  setText(document.getElementById('c_bad'), nBad);
+
+  const order = [];
+  for (const it of items) {
+    order.push(it.key);
+    let r = rows.get(it.key);
+    if (!r) {
+      r = makeRow(it.kind);
+      rows.set(it.key, r);
+    }
+    if (it.kind === 'group') {
+      const g = it.g;
+      const cls = 'grp ' + sev(g.st);
+      if (r.tr.className !== cls) r.tr.className = cls;
+      setText(r.gname, g.label);
+      setText(r.gmeta, g.members.length + ' 个域名 · ' + PIN_LABEL[g.st]);
+    } else {
+      const p = it.p;
+      const st = pinState(p);
+      const c = r.cells;
+      setText(c[0], p.h);
+      setText(c[1], (p.ip || '').trim() || '—');
+      setText(c[2], PIN_LABEL[st]);
+      c[2].className = 'st ' + sev(st);
+      if (c[2].title !== stateTitle(p)) c[2].title = stateTitle(p);
+      setText(c[3], (+p.n || 0) > 0 ? (+p.n) : '—');
+      setText(c[4], (st === 'failing' && (+p.c || 0) > 0) ? (+p.c) : '—');
+      setText(c[5], timeText(+p.ts || 0));
+    }
+  }
+  for (const [key, r] of rows) {
+    if (!order.includes(key)) { r.tr.remove(); rows.delete(key); }
+  }
+  const cur = tbody.children;
+  let same = cur.length === order.length;
+  if (same) for (let i = 0; i < order.length; i++) {
+    if (cur[i] !== rows.get(order[i]).tr) { same = false; break; }
+  }
+  if (!same) for (const key of order) tbody.appendChild(rows.get(key).tr);
+
+  const age = newest ? Math.max(0, now - newest) : 0;
+  setText(document.getElementById('age'), newest ? ageText(age) + (age > PIN_STALE ? ' · 已过时' : '') : '—');
+}
+
+let busy = false;
+async function tick() {
+  if (busy) return;
+  busy = true;
+  try {
+    const r = await fetch('/cgi-bin/monitor', {cache: 'no-store'});
+    const d = await r.json();
+    if (d.err) throw new Error(d.err);
+    document.getElementById('dot').className = 'dot ok';
+    setText(document.getElementById('state'), '实时');
+    setText(document.getElementById('clock'), new Date().toLocaleTimeString('zh-CN'));
+    render(d.pin || [], d.t || 0);
+  } catch (e) {
+    document.getElementById('dot').className = 'dot';
+    setText(document.getElementById('state'), '数据源断开：' + e.message);
+  } finally {
+    busy = false;
+  }
+}
+tick();
+setInterval(tick, 2000);
+</script>
+</body>
+</html>

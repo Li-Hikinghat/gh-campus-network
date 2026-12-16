@@ -24,9 +24,10 @@ cp "$SRC/monitor-health.sh" /usr/libexec/monitor-health.sh
 cp "$SRC/monitor.init"   /etc/init.d/monitor
 cp "$SRC/cgi-monitor"    /www/cgi-bin/monitor
 cp "$SRC/index.html"     /www/monitor/index.html
+cp "$SRC/detail.html"    /www/monitor/detail.html
 chmod 755 /usr/sbin/monitor-daemon /usr/libexec/monitor-health.sh \
           /etc/init.d/monitor /www/cgi-bin/monitor
-chmod 644 /www/monitor/index.html
+chmod 644 /www/monitor/index.html /www/monitor/detail.html
 
 echo "== 启动并开机自启 =="
 /etc/init.d/monitor enable

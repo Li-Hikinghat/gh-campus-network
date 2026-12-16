@@ -40,6 +40,10 @@
   .pin-row.bad span,.pin-row.bad b{color:var(--red)}
   .pin-list.stale{opacity:.45}
   .pin-age{float:right;font-weight:400;color:var(--dim);letter-spacing:0}
+  .pin-detail{margin-left:8px;padding:1px 7px;border:1px solid var(--line);border-radius:6px;
+              color:var(--blue);text-decoration:none;font-size:11px;font-weight:500;
+              letter-spacing:0;vertical-align:1px}
+  .pin-detail:hover{border-color:var(--blue);background:rgba(74,163,255,.12)}
   .ctrl{margin-top:14px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
   .ctrl label{font-size:12px;color:var(--dim);white-space:nowrap}
   .ctrl output{font-variant-numeric:tabular-nums;color:var(--fg);font-weight:600;min-width:64px;display:inline-block}
@@ -185,7 +189,7 @@
   </div>
 
   <div class="card" id="pin_card" style="display:none">
-    <h2>DNS 钉住<span class="pin-age" id="pin_age"></span></h2>
+    <h2>DNS 钉住<a class="pin-detail" href="detail.html">详情</a><span class="pin-age" id="pin_age"></span></h2>
     <div class="pin-list" id="pin_list"></div>
   </div>
 </div>
@@ -269,44 +273,136 @@ const pinAge  = document.getElementById('pin_age');
 const PIN_STALE = 1200;                         // 夜间静默 + 6 分钟抖动，超过 20 分钟必是旧数据
 const PIN_LABEL = { pinned: '正常', failing: '异常', unpinned: '直连' };
 
+// 只在内容真的变化时改写已有文本节点。
+// 不能用 el.textContent = ...：即使值没变它也会换掉整个文本节点，页面每 2 秒刷新一次，
+// 用户刚拖出来的选区立刻被清掉，表现为"复制文字极其难用"。
+function setText(el, txt) {
+  txt = String(txt);
+  const n = el.firstChild;
+  if (n && n.nodeType === 3 && !n.nextSibling) {
+    if (n.nodeValue !== txt) n.nodeValue = txt;
+  } else if (el.textContent !== txt) {
+    el.textContent = txt;
+  }
+}
+
 function ageText(sec) {
   if (sec < 90) return '刚刚更新';
   if (sec < 3600) return Math.round(sec / 60) + ' 分钟前';
   return (sec / 3600).toFixed(1) + ' 小时前';
 }
 
-function renderPin(list, now) {
-  if (!list.length) { pinCard.style.display = 'none'; return; }
-  pinCard.style.display = '';
-  let newest = 0;
-  const frag = document.createDocumentFragment();
-  for (const p of list) {
-    const st = PIN_LABEL[p.st] ? p.st : 'unpinned';
-    const cls = st === 'pinned' ? 'good' : (st === 'failing' ? 'warn' : 'bad');
-    const row = document.createElement('div');
-    row.className = 'stat pin-row ' + cls;
-    const ip = (p.ip || '').trim();
-    const h = document.createElement('span');
-    h.textContent = ip ? p.h + ' \u00b7 ' + ip : p.h;   // 带上当前钉住的 IP
-    h.title = p.h + (ip ? ' -> ' + ip : '');     // 窄卡片里长域名会省略，悬停看全名
-    const v = document.createElement('b');
-    v.textContent = PIN_LABEL[st];
-    // c = 本轮实探地址数（旧地址 + 池内 + 新解析）。老固件写的状态行没有 c，退回不带数字的说法
-    const c = +p.c || 0;
-    v.title = st === 'pinned' ? '当前钉住的地址探测通过'
-            : st === 'failing' ? (c ? '新旧 ' + c + ' 个IP全不可达qwq'
-                                    : '新旧全部候选IP不可达qwq')
-            : '已解除钉住，回落上游解析';
-    row.appendChild(h); row.appendChild(v);
-    frag.appendChild(row);
-    if ((+p.ts || 0) > newest) newest = +p.ts || 0;
+// 服务归组：同一服务的所有域名在卡片上合并为一行（GitHub / Steam）；
+// 其余按可注册域（eTLD+1）合并，如 artificialanalysis.ai 的 3 个域名合成一行。
+// IP 不在卡片上显示，点「详情」看独立详情页。
+const PIN_SERVICE_GROUPS = [
+  { name: 'GitHub', suffixes: ['github.com', 'github.dev', 'github.io', 'githubapp.com',
+                               'githubassets.com', 'githubusercontent.com'] },
+  { name: 'Steam',  suffixes: ['steampowered.com', 'steamstatic.com', 'steamcommunity.com',
+                               'steamcdn-a.akamaihd.net', 'steamcontent.com', 'steamserver.net',
+                               'eccdnx.com'] },
+];
+const TWO_LEVEL_SUFFIX = new Set(['com.cn','net.cn','org.cn','gov.cn','edu.cn','ac.cn',
+  'co.uk','org.uk','ac.uk','com.hk','com.tw','com.au','co.jp','com.sg']);
+function rootDomain(host) {
+  host = String(host || '').toLowerCase().replace(/\.$/, '');
+  const p = host.split('.');
+  if (p.length <= 2) return host;
+  const last2 = p.slice(-2).join('.');
+  if (TWO_LEVEL_SUFFIX.has(last2) && p.length >= 3) return p.slice(-3).join('.');
+  return last2;
+}
+function pinGroupInfo(host) {
+  const h = String(host || '').toLowerCase().replace(/\.$/, '');
+  for (const g of PIN_SERVICE_GROUPS) {
+    for (const s of g.suffixes) {
+      if (h === s || h.endsWith('.' + s)) return { key: 'svc:' + g.name, name: g.name };
+    }
   }
-  while (pinList.firstChild) pinList.removeChild(pinList.firstChild);
-  pinList.appendChild(frag);
+  const root = rootDomain(h);
+  return { key: 'dom:' + root, root };
+}
+const PIN_SEV = { pinned: 0, failing: 1, unpinned: 2 };
+function pinState(p) { return PIN_LABEL[p.st] ? p.st : 'unpinned'; }
+
+function groupPins(list) {
+  const groups = new Map();
+  for (const p of list) {
+    const gi = pinGroupInfo(p.h);
+    let g = groups.get(gi.key);
+    if (!g) { g = { key: gi.key, name: gi.name || '', root: gi.root || '', members: [] }; groups.set(gi.key, g); }
+    g.members.push(p);
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    let worst = g.members[0];
+    for (const m of g.members) if (PIN_SEV[pinState(m)] > PIN_SEV[pinState(worst)]) worst = m;
+    out.push({
+      key: g.key,
+      members: g.members,
+      label: g.name || (g.members.length > 1 ? g.root : (g.members[0].h || '')),
+      st: pinState(worst),
+      worst,
+      ts: Math.max(...g.members.map(m => +m.ts || 0)),
+    });
+  }
+  return out;
+}
+
+// 按合并组复用行节点：刷新只改变化的文字，不重建 DOM，选区才能活过下一次刷新
+const pinRows = new Map();                      // groupKey -> {row, name, state}
+
+function renderPin(list, now) {
+  if (!list.length) {
+    if (pinCard.style.display !== 'none') pinCard.style.display = 'none';
+    return;
+  }
+  if (pinCard.style.display === 'none') pinCard.style.display = '';
+  const groups = groupPins(list);
+  let newest = 0;
+  const order = [];
+  for (const g of groups) {
+    order.push(g.key);
+    let r = pinRows.get(g.key);
+    if (!r) {
+      const row = document.createElement('div');
+      const name = document.createElement('span');
+      const state = document.createElement('b');
+      row.appendChild(name); row.appendChild(state);
+      r = {row, name, state};
+      pinRows.set(g.key, r);
+    }
+    const cls = 'stat pin-row ' + (g.st === 'pinned' ? 'good' : (g.st === 'failing' ? 'warn' : 'bad'));
+    if (r.row.className !== cls) r.row.className = cls;
+    setText(r.name, g.label);                       // 卡片上只显示域名，不显示 IP
+    const title = g.members.map(m => m.h + ' -> ' + PIN_LABEL[pinState(m)]).join('\n');
+    if (r.name.title !== title) r.name.title = title;
+    setText(r.state, PIN_LABEL[g.st]);
+    // c = 本轮实探地址数（旧地址 + 池内 + 新解析）。老固件写的状态行没有 c，退回不带数字的说法
+    const c = +g.worst.c || 0;
+    const stTitle = g.st === 'pinned' ? '当前钉住的地址探测通过'
+            : g.st === 'failing' ? (c ? '新旧 ' + c + ' 个IP全不可达qwq'
+                                       : '新旧全部候选IP不可达qwq')
+            : '已解除钉住，回落上游解析';
+    if (r.state.title !== stTitle) r.state.title = stTitle;
+    if (g.ts > newest) newest = g.ts;
+  }
+  for (const [key, r] of pinRows) {
+    if (!order.includes(key)) { r.row.remove(); pinRows.delete(key); }
+  }
+  // 只有顺序真的变了才动节点（移动节点会打断选区；稳态下顺序不变，什么都不做）
+  const cur = pinList.children;
+  let same = cur.length === order.length;
+  if (same) for (let i = 0; i < order.length; i++) {
+    if (cur[i] !== pinRows.get(order[i]).row) { same = false; break; }
+  }
+  if (!same) for (const key of order) pinList.appendChild(pinRows.get(key).row);
+
   const age = newest ? Math.max(0, now - newest) : 0;
   const stale = age > PIN_STALE;
-  pinList.className = 'pin-list' + (stale ? ' stale' : '');
-  pinAge.textContent = ageText(age) + (stale ? ' · 已过时' : '');
+  const listCls = 'pin-list' + (stale ? ' stale' : '');
+  if (pinList.className !== listCls) pinList.className = listCls;
+  setText(pinAge, ageText(age) + (stale ? ' · 已过时' : ''));
 }
 
 // ---- 断网横幅 ----
@@ -340,14 +436,14 @@ function renderHealth(h, now) {
 
   bannerEl.hidden = false;
   bannerEl.className = 'banner' + (h.level === 'warn' ? ' warn' : '');
-  bannerTtl.textContent = h.title;
-  bannerDet.textContent = h.detail || '';
+  setText(bannerTtl, h.title);
+  setText(bannerDet, h.detail || '');
   const bits = [];
   if (h.since) bits.push('已持续 ' + fmtDur((now || 0) - h.since));
   if (h.gate) bits.push('闸门 ' + h.gate);
   bits.push('探测 ' + (h.code || h.net || '—'));
   bits.push('守卫 ' + (h.guard || '正常'));
-  bannerSub.textContent = bits.join(' · ');
+  setText(bannerSub, bits.join(' · '));
 }
 
 document.getElementById('banner_x').addEventListener('click', () => {
@@ -366,86 +462,86 @@ async function tick() {
 
     const bad = !!(d.health && d.health.level && d.health.level !== 'ok');
     document.getElementById('dot').className = bad ? 'dot' : 'dot ok';
-    document.getElementById('state').textContent =
-      bad ? (d.health.level === 'down' ? '断网' : '异常') : '实时';
-    document.getElementById('clock').textContent = new Date().toLocaleTimeString('zh-CN');
+    setText(document.getElementById('state'),
+      bad ? (d.health.level === 'down' ? '断网' : '异常') : '实时');
+    setText(document.getElementById('clock'), new Date().toLocaleTimeString('zh-CN'));
 
     // 凭据文件权限/属主不合格：单独一行提示，不混进"为什么没网"的横幅。
-    // 判定在路由器上（monitor-health.sh 的 cred 字段），这里只用 textContent 显示。
+    // 判定在路由器上（monitor-health.sh 的 cred 字段），这里只用文本显示。
     const secnote = document.getElementById('secnote');
     const cred = d.health && d.health.cred;
     if (cred) {
       secnote.hidden = false;
-      document.getElementById('secnote_txt').textContent = cred;
+      setText(document.getElementById('secnote_txt'), cred);
     } else {
       secnote.hidden = true;
     }
 
     const cpu = d.cpu.usage;
-    document.getElementById('cpu').textContent = cpu.toFixed(1);
+    setText(document.getElementById('cpu'), cpu.toFixed(1));
     document.getElementById('cpu_bar').style.width = Math.min(100, cpu) + '%';
-    document.getElementById('temp').textContent = d.cpu.temp.toFixed(1) + ' °C';
-    document.getElementById('load').textContent = d.cpu.load.map(v => (+v).toFixed(2)).join(' / ');
-    document.getElementById('uptime').textContent = fmtUp(d.up);
+    setText(document.getElementById('temp'), d.cpu.temp.toFixed(1) + ' °C');
+    setText(document.getElementById('load'), d.cpu.load.map(v => (+v).toFixed(2)).join(' / '));
+    setText(document.getElementById('uptime'), fmtUp(d.up));
 
-    document.getElementById('mem_pct').textContent = d.mem.pct.toFixed(1);
+    setText(document.getElementById('mem_pct'), d.mem.pct.toFixed(1));
     document.getElementById('mem_bar').style.width = Math.min(100, d.mem.pct) + '%';
-    document.getElementById('mem_used').textContent = fmtB(d.mem.used * 1024);
-    document.getElementById('mem_avail').textContent = fmtB(d.mem.avail * 1024);
+    setText(document.getElementById('mem_used'), fmtB(d.mem.used * 1024));
+    setText(document.getElementById('mem_avail'), fmtB(d.mem.avail * 1024));
 
-    document.getElementById('disk_pct').textContent = d.disk.root.pct.toFixed(1);
+    setText(document.getElementById('disk_pct'), d.disk.root.pct.toFixed(1));
     document.getElementById('disk_bar').style.width = Math.min(100, d.disk.root.pct) + '%';
-    document.getElementById('disk_root').textContent = fmtB(d.disk.root.used * 1024) + ' / ' + fmtB(d.disk.root.total * 1024);
-    document.getElementById('disk_tmp').textContent = fmtB(d.disk.tmp.used * 1024) + ' / ' + fmtB(d.disk.tmp.total * 1024);
+    setText(document.getElementById('disk_root'), fmtB(d.disk.root.used * 1024) + ' / ' + fmtB(d.disk.root.total * 1024));
+    setText(document.getElementById('disk_tmp'), fmtB(d.disk.tmp.used * 1024) + ' / ' + fmtB(d.disk.tmp.total * 1024));
 
     if (d.dio) {
-      document.getElementById('dio_r').textContent = fmtB(d.dio.r);
-      document.getElementById('dio_w').textContent = fmtB(d.dio.w);
-      document.getElementById('dio_total').textContent = fmtB(d.dio.r + d.dio.w);
-      document.getElementById('dio_rt').textContent = fmtB(d.dio.r_total);
-      document.getElementById('dio_wt').textContent = fmtB(d.dio.w_total);
+      setText(document.getElementById('dio_r'), fmtB(d.dio.r));
+      setText(document.getElementById('dio_w'), fmtB(d.dio.w));
+      setText(document.getElementById('dio_total'), fmtB(d.dio.r + d.dio.w));
+      setText(document.getElementById('dio_rt'), fmtB(d.dio.r_total));
+      setText(document.getElementById('dio_wt'), fmtB(d.dio.w_total));
       H.dioR.push(d.dio.r); H.dioW.push(d.dio.w);
     }
     if (d.share) {
       document.getElementById('share_bar').style.width = Math.min(100, d.share.pct) + '%';
-      document.getElementById('share_used').textContent =
-        fmtB(d.share.used * 1024) + ' / ' + fmtB(d.share.total * 1024);
-      document.getElementById('share_avail').textContent = fmtB(d.share.avail * 1024);
+      setText(document.getElementById('share_used'),
+        fmtB(d.share.used * 1024) + ' / ' + fmtB(d.share.total * 1024));
+      setText(document.getElementById('share_avail'), fmtB(d.share.avail * 1024));
     }
     if (d.emmc) {
-      document.getElementById('emmc_life').textContent = lifeText(d.emmc.life);
+      setText(document.getElementById('emmc_life'), lifeText(d.emmc.life));
       const eol = document.getElementById('emmc_eol');
-      eol.textContent = eolText(d.emmc.eol);
+      setText(eol, eolText(d.emmc.eol));
       eol.className = d.emmc.eol === '0x01' ? 'ok-color' : 'warn-color';
     }
 
     const cpct = d.conn.max ? 100 * d.conn.n / d.conn.max : 0;
-    document.getElementById('conn').textContent = d.conn.n;
-    document.getElementById('conn_max').textContent = '/ ' + d.conn.max;
+    setText(document.getElementById('conn'), d.conn.n);
+    setText(document.getElementById('conn_max'), '/ ' + d.conn.max);
     document.getElementById('conn_bar').style.width = Math.min(100, cpct) + '%';
-    document.getElementById('conn_pct').textContent = cpct.toFixed(1) + '%';
+    setText(document.getElementById('conn_pct'), cpct.toFixed(1) + '%');
 
     const wan = d.net.wan, lan = d.net.lan;
-    document.getElementById('wan_rx').textContent = fmtB(wan.rx);
-    document.getElementById('wan_tx').textContent = fmtB(wan.tx);
-    if (d.phys) document.getElementById('phys').textContent =
-      '↓' + fmtB(d.phys.rx) + '/s  ↑' + fmtB(d.phys.tx) + '/s';
-    document.getElementById('lan_rx').textContent = fmtB(lan.rx);
-    document.getElementById('lan_tx').textContent = fmtB(lan.tx);
+    setText(document.getElementById('wan_rx'), fmtB(wan.rx));
+    setText(document.getElementById('wan_tx'), fmtB(wan.tx));
+    if (d.phys) setText(document.getElementById('phys'),
+      '↓' + fmtB(d.phys.rx) + '/s  ↑' + fmtB(d.phys.tx) + '/s');
+    setText(document.getElementById('lan_rx'), fmtB(lan.rx));
+    setText(document.getElementById('lan_tx'), fmtB(lan.tx));
     if (d.wifi) {
       // AP 接口方向：tx = 路由器发给客户端（下行），rx = 客户端发来（上行）
       const w5 = d.wifi.r5, w24 = d.wifi.r24;
       const w5d = w5.tx, w5u = w5.rx, w24d = w24.tx, w24u = w24.rx;
-      document.getElementById('w5_down').textContent = fmtB(w5d);
-      document.getElementById('w5_up').textContent = fmtB(w5u);
-      document.getElementById('w24_down').textContent = fmtB(w24d);
-      document.getElementById('w24_up').textContent = fmtB(w24u);
+      setText(document.getElementById('w5_down'), fmtB(w5d));
+      setText(document.getElementById('w5_up'), fmtB(w5u));
+      setText(document.getElementById('w24_down'), fmtB(w24d));
+      setText(document.getElementById('w24_up'), fmtB(w24u));
       H.w5Rx.push(w5d); H.w5Tx.push(w5u);
       H.w24Rx.push(w24d); H.w24Tx.push(w24u);
     }
-    document.getElementById('t_rx').textContent = fmtB(wan.rx_total);
-    document.getElementById('t_tx').textContent = fmtB(wan.tx_total);
-    document.getElementById('t_sess').textContent = '↓' + fmtB(d.net.s_rx) + '  ↑' + fmtB(d.net.s_tx);
+    setText(document.getElementById('t_rx'), fmtB(wan.rx_total));
+    setText(document.getElementById('t_tx'), fmtB(wan.tx_total));
+    setText(document.getElementById('t_sess'), '↓' + fmtB(d.net.s_rx) + '  ↑' + fmtB(d.net.s_tx));
 
     renderPin(d.pin || [], d.t || 0);
     renderHealth(d.health, d.t || 0);
@@ -464,7 +560,7 @@ async function tick() {
     draw('c_wifi', [H.w5Rx, H.w5Tx, H.w24Rx, H.w24Tx]);
   } catch (e) {
     document.getElementById('dot').className = 'dot';
-    document.getElementById('state').textContent = '数据源断开：' + e.message;
+    setText(document.getElementById('state'), '数据源断开：' + e.message);
   } finally {
     busy = false;
   }
@@ -478,8 +574,8 @@ const head = document.getElementById('ivhead');
 function applyInterval(iv, reset) {
   interval = Math.min(3, Math.max(1, iv));
   MAXPTS = ptsFor(interval);
-  label.textContent = interval.toFixed(1) + ' 秒';
-  head.textContent = interval.toFixed(1);
+  setText(label, interval.toFixed(1) + ' 秒');
+  setText(head, interval.toFixed(1));
   slider.value = interval;
   const fill = ((interval - 1) / 2) * 100;
   slider.style.setProperty('--fill', fill + '%');

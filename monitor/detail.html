@@ -95,7 +95,7 @@
   <code>异常</code> 新旧候选全不通但还没到连续 3 轮阈值，仍钉着旧地址（悬停状态可看「新旧 N 个IP全不可达qwq」）；
   <code>直连</code> 已解除钉住，回落上游解析并退避 10 分钟。<br>
   合并行按服务归组（GitHub / Steam）或主域（eTLD+1，如 artificialanalysis.ai）分组；详情页保留每个子域各自的 IP 与状态，卡片页只显示合并后的名称与最差状态。<br>
-  <code>当前IP池大小</code> 该域名可切换的候选地址数（含当前钉住地址）；<code>IP更换</code> 本次开机以来钉住的 IP 实际发生更换的次数，悬停可看最近更换 / 首次钉住时间。
+  <code>当前IP池大小</code> 该域名可切换的候选地址数（含当前钉住地址）；<code>IP更换</code> 本次开机以来平均每天的 IP 更换次数（X 次/天），悬停可看累计次数与最近更换 / 首次钉住时间。
 </div>
 
 <script>
@@ -156,6 +156,16 @@ function timeText(ts) {
   return new Date(ts * 1000).toLocaleTimeString('zh-CN', {hour12: false});
 }
 
+// IP 更换频率：按开机天数平均（不足 1 天按 1 天算，避免刚重启时数字失真）
+function fmtChangeRate(ch, up) {
+  if (ch === null) return '—';
+  if (ch === 0) return '0 次/天';
+  const days = Math.max((+up || 0) / 86400, 1);
+  const r = ch / days;
+  const s = (r >= 1 ? r.toFixed(1) : r.toFixed(2)).replace(/\.?0+$/, '');
+  return s + ' 次/天';
+}
+
 function stateTitle(p) {
   const st = pinState(p);
   const c = +p.c || 0;
@@ -190,6 +200,7 @@ function groupPins(list) {
 const tbody = document.getElementById('tbody');
 const emptyEl = document.getElementById('empty');
 const rows = new Map();       // key -> {tr, ...}
+let upSec = 0;                // 路由器开机时长（秒），用于算 IP 更换频率
 
 function makeRow(kind) {
   const tr = document.createElement('tr');
@@ -268,10 +279,11 @@ function render(list, now) {
       if (c[3].title !== '当前 IP 池内候选地址数（含当前钉住地址）') c[3].title = '当前 IP 池内候选地址数（含当前钉住地址）';
       const ch = (p.ch === undefined || p.ch === null || p.ch === '') ? null : (+p.ch || 0);
       const ct = +p.ct || 0;
-      setText(c[4], ch === null ? '—' : ch + ' 次');
+      setText(c[4], fmtChangeRate(ch, upSec));
+      const days = Math.max((+upSec || 0) / 86400, 1);
       const chTitle = ch === null ? ''
-        : (ct ? (ch > 0 ? '最近更换：' : '首次钉住：') + timeText(ct) + '（共 ' + ch + ' 次）'
-              : '暂无更换记录');
+        : (ct ? (ch > 0 ? '最近更换：' : '首次钉住：') + timeText(ct) + '；' : '')
+          + '累计 ' + ch + ' 次 / 运行 ' + days.toFixed(1) + ' 天';
       if (c[4].title !== chTitle) c[4].title = chTitle;
       setText(c[5], timeText(+p.ts || 0));
     }
@@ -301,6 +313,7 @@ async function tick() {
     document.getElementById('dot').className = 'dot ok';
     setText(document.getElementById('state'), '实时');
     setText(document.getElementById('clock'), new Date().toLocaleTimeString('zh-CN'));
+    upSec = +d.up || 0;
     render(d.pin || [], d.t || 0);
   } catch (e) {
     document.getElementById('dot').className = 'dot';

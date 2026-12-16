@@ -30,6 +30,7 @@
 #           monitor-daemon 原样拼成 "pin":[...]）。没有这个文件时面板不显示该卡。
 #           字段：h=域名 st=pinned|failing|unpinned ip=当前地址 n=连续失败轮数
 #                 c=本轮实际探测过的地址数（只有 failing 有意义，其它状态为 0） ts=时刻
+#                 p=当前IP池大小 ch=IP更换次数（首次钉住不算） ct=最近更换/首次钉住时刻
 #
 # 三个状态：
 #   pinned   当前钉住的地址探测通过
@@ -68,6 +69,7 @@ SCHED="${DNS_PIN_SCHED:-/tmp/dns-pin-sched}"
 SKIPDIR="${DNS_PIN_SKIPDIR:-/tmp/dns-pin-skip}"
 FAILDIR="${DNS_PIN_FAILDIR:-/tmp/dns-pin-fail}"
 OKDIR="${DNS_PIN_OKDIR:-/tmp/dns-pin-ok}"
+CHANGEDIR="${DNS_PIN_CHANGEDIR:-/tmp/dns-pin-change}"
 # 记住上一次判定到的网络状态，让"无网跳过"只在状态变化时记一行日志
 NET_LIFE="${DNS_PIN_NETSTATE:-/tmp/dns-pin.netstate}"
 DRY="${DNS_PIN_DRY:-0}"
@@ -179,12 +181,24 @@ try_doh_ips() {
 status_add() {
 	# $1 host $2 st $3 当前地址 $4 连续失败轮数 $5 本轮实探地址数（仅 failing 有意义）
 	# 域名只允许 [A-Za-z0-9._-]（见主循环的校验），写进 JSON 不用转义
+	# 额外字段：p=当前 IP 池大小，ch=IP 更换次数（首次钉住不算），ct=最近一次更换/首次钉住时刻
 	if [ "$DRY" = 1 ]; then
 		echo "[DRY] status $1 $2 ${3:-} ${4:-0} ${5:-0}"
 		return
 	fi
-	printf '{"h":"%s","st":"%s","ip":"%s","n":%s,"c":%s,"ts":%s}\n' \
-		"$1" "$2" "${3:-}" "${4:-0}" "${5:-0}" "$(date +%s)" >> "$STATUS.tmp"
+	_psz="$(pool_count "$(pool_get "$1")")"
+	# 老版本升级后没有更换记录的已钉住域名：用当前地址补一条基线，ch=0
+	if [ -n "${3:-}" ] && [ ! -f "$CHANGEDIR/$1" ]; then
+		change_record "$1" "$3"
+	fi
+	_ch=0; _ct=0
+	if [ -f "$CHANGEDIR/$1" ]; then
+		read -r _ch _ct _cip < "$CHANGEDIR/$1" 2>/dev/null
+	fi
+	case "$_ch" in ''|*[!0-9]*) _ch=0 ;; esac
+	case "$_ct" in ''|*[!0-9]*) _ct=0 ;; esac
+	printf '{"h":"%s","st":"%s","ip":"%s","n":%s,"c":%s,"p":%s,"ch":%s,"ct":%s,"ts":%s}\n' \
+		"$1" "$2" "${3:-}" "${4:-0}" "${5:-0}" "${_psz:-0}" "$_ch" "$_ct" "$(date +%s)" >> "$STATUS.tmp"
 }
 
 state_get() {
@@ -354,6 +368,25 @@ ok_set() {
 	echo "$2" > "$OKDIR/$1" 2>/dev/null
 }
 
+# ---- IP 更换记录（tmpfs）：/tmp/dns-pin-change/<host> 存 "更换次数 最近时刻 当前IP" ----
+# 首次钉住只记基线（0 次）；之后钉到不同 IP 才 +1。重启归零，与失败计数口径一致。
+change_record() {
+	# $1 host $2 new_ip
+	_f="$CHANGEDIR/$1"
+	_c=0; _t=0; _old=""
+	if [ -f "$_f" ]; then
+		read -r _c _t _old < "$_f" 2>/dev/null
+	fi
+	case "$_c" in ''|*[!0-9]*) _c=0 ;; esac
+	case "$_t" in ''|*[!0-9]*) _t=0 ;; esac
+	if [ -z "$_old" ]; then
+		_c=0; _t="$(date +%s)"; _old="$2"
+	elif [ "$_old" != "$2" ]; then
+		_c=$((_c + 1)); _t="$(date +%s)"; _old="$2"
+	fi
+	printf '%s %s %s\n' "$_c" "$_t" "$_old" > "$_f" 2>/dev/null
+}
+
 reload_dns() {
 	# 关键：本类固件 ubus 没有 dnsmasq.reload；/etc/init.d/dnsmasq reload
 	# 在配置未变时也不重读 addn-hosts。只有 SIGHUP 一定生效。
@@ -464,7 +497,7 @@ fi
 [ -f "$POOL" ] || : > "$POOL"
 rm -f "$STATE.tmp" "$HOSTS.tmp" "$POOL.tmp" "$STATUS.tmp"
 : > "$STATUS.tmp"
-mkdir -p "$SKIPDIR" "$FAILDIR" "$OKDIR" 2>/dev/null
+mkdir -p "$SKIPDIR" "$FAILDIR" "$OKDIR" "$CHANGEDIR" 2>/dev/null
 
 dirty=0
 
@@ -510,7 +543,6 @@ while IFS='|' read -r host url cands; do
 	if [ -n "$cur" ] && { probe "$host" "$url" "$cur" || probe "$host" "$url" "$cur"; }; then
 		rm -f "$skipfile"
 		fail_set "$host" 0
-		status_add "$host" pinned "$cur" 0
 		if [ "$DRY" != 1 ] && [ "$seeded" != 1 ]; then
 			_ok=$(ok_get "$host")
 			case "$_ok" in ''|*[!0-9]*) _ok=0 ;; esac
@@ -522,6 +554,7 @@ while IFS='|' read -r host url cands; do
 				ok_set "$host" "$ok"
 			fi
 		fi
+		status_add "$host" pinned "$cur" 0
 		continue
 	fi
 
@@ -576,12 +609,13 @@ while IFS='|' read -r host url cands; do
 			echo "[DRY] $host -> $found"
 		else
 			state_set "$host" "$found"
+			change_record "$host" "$found"
 			dirty=1
 			log "pinned $host -> $found"
 		fi
 		fail_set "$host" 0
-		status_add "$host" pinned "$found" 0
 		[ "$DRY" = 1 ] || pool_expand "$host" "$doh"
+		status_add "$host" pinned "$found" 0
 		continue
 	fi
 
@@ -633,7 +667,7 @@ if [ "$DRY" != 1 ] && [ -s "$POOL" ]; then
 		[ -z "$h" ] && continue
 		if ! grep -q "^$h|" "$CONF" 2>/dev/null; then
 			pool_set "$h" ""
-			rm -f "$FAILDIR/$h" "$SKIPDIR/$h" "$OKDIR/$h"
+			rm -f "$FAILDIR/$h" "$SKIPDIR/$h" "$OKDIR/$h" "$CHANGEDIR/$h"
 			log "pool dropped $h (removed from conf)"
 		fi
 	done < "$POOL.scan"

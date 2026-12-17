@@ -63,15 +63,15 @@ DRY="${EDNS_DRY:-0}"
 # 这样奖惩逻辑照常跑（否则池是空的，干跑只能看到"全不通"，等于没验），
 # 但写入落在 tmpfs 的副本上，不会污染线上状态，也不会 HUP dnsmasq。
 if [ "$DRY" = 1 ]; then
-	_d="${RUN}/dry"
-	mkdir -p "$_d" 2>/dev/null
-	[ -f "$STATE" ] && cp "$STATE" "$_d/state" 2>/dev/null
-	[ -f "$POOL" ] && cp "$POOL" "$_d/pool" 2>/dev/null
-	[ -f "$HOSTS" ] && cp "$HOSTS" "$_d/hosts" 2>/dev/null
-	: >> "$_d/state"; : >> "$_d/pool"; : >> "$_d/hosts"; : > "$_d/status"
-	STATE="$_d/state"; POOL="$_d/pool"; HOSTS="$_d/hosts"
-	STATUS="$_d/status"; LOG="$_d/log"
-	RUN="$_d"
+	dry_dir="${RUN}/dry"
+	mkdir -p "$dry_dir" 2>/dev/null
+	[ -f "$STATE" ] && cp "$STATE" "$dry_dir/state" 2>/dev/null
+	[ -f "$POOL" ] && cp "$POOL" "$dry_dir/pool" 2>/dev/null
+	[ -f "$HOSTS" ] && cp "$HOSTS" "$dry_dir/hosts" 2>/dev/null
+	: >> "$dry_dir/state"; : >> "$dry_dir/pool"; : >> "$dry_dir/hosts"; : > "$dry_dir/status"
+	STATE="$dry_dir/state"; POOL="$dry_dir/pool"; HOSTS="$dry_dir/hosts"
+	STATUS="$dry_dir/status"; LOG="$dry_dir/log"
+	RUN="$dry_dir"
 	SCOREDIR="$RUN/score"; ROUNDDIR="$RUN/round"; SCHEDDIR="$RUN/sched"
 	IVDIR="$RUN/iv"; CURSORDIR="$RUN/cursor"; VOLDIR="$RUN/vol"; STDIR="$RUN/st"
 	MODEDIR="$RUN/mode"; OKDIR="$RUN/ok"
@@ -166,32 +166,32 @@ wcount() { set -- $1; echo $#; }
 
 # $1 list $2 要减掉的子集
 list_minus() {
-	awk -v l="$1" -v d="$2" 'BEGIN{
-		n = split(l, A, " "); m = split(d, D, " ")
-		for (i = 1; i <= m; i++) drop[D[i]] = 1
-		out = ""
-		for (i = 1; i <= n; i++) {
-			if (A[i] == "" || (A[i] in drop)) continue
-			out = (out == "" ? A[i] : out " " A[i])
+	awk -v list_text="$1" -v drop_text="$2" 'BEGIN{
+		item_count = split(list_text, items, " "); drop_count = split(drop_text, drop_items, " ")
+		for (idx = 1; idx <= drop_count; idx++) drop_marker[drop_items[idx]] = 1
+		joined = ""
+		for (idx = 1; idx <= item_count; idx++) {
+			if (items[idx] == "" || (items[idx] in drop_marker)) continue
+			joined = (joined == "" ? items[idx] : joined " " items[idx])
 		}
-		print out
+		print joined
 	}'
 }
 
 # 真随机抖动：±N%，取不到熵就返回非 0（由调用方退回无抖动，不退回伪随机）
 rnd() { # $1 lo $2 hi → [lo,hi]
-	v=""
+	value=""
 	if command -v od >/dev/null 2>&1; then
-		v=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' \n')
+		value=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' \n')
 	fi
-	case "$v" in
+	case "$value" in
 		''|*[!0-9]*)
-			v=$(hexdump -n 2 -e '2/1 "%02x"' /dev/urandom 2>/dev/null)
-			case "$v" in ''|*[!0-9a-f]*) return 1 ;; esac
-			v=$((0x$v))
+			value=$(hexdump -n 2 -e '2/1 "%02x"' /dev/urandom 2>/dev/null)
+			case "$value" in ''|*[!0-9a-f]*) return 1 ;; esac
+			value=$((0x$value))
 			;;
 	esac
-	echo $(( $1 + v % ($2 - $1 + 1) ))
+	echo $(( $1 + value % ($2 - $1 + 1) ))
 }
 
 # 数值解析：只接受十进制整数（可带一个前导负号，不评分状态哨兵值为 -1）；
@@ -200,39 +200,39 @@ num() { case "$1" in ''|*[!0-9-]*|-|-[!0-9]*|*[0-9]-*) echo "${2:-0}" ;; *) echo
 
 # ---- 存储：state / pool ----
 
-state_get() { awk -v h="$1" '$1 == h { print $2; exit }' "$STATE" 2>/dev/null; }
+state_get() { awk -v host="$1" '$1 == host { print $2; exit }' "$STATE" 2>/dev/null; }
 
 state_set() {
 	{
-		awk -v h="$1" -v i="$2" '
-			BEGIN { done = 0 }
-			$1 == h { print h, i; done = 1; next }
+		awk -v host="$1" -v ip="$2" '
+			BEGIN { found_existing = 0 }
+			$1 == host { print host, ip; found_existing = 1; next }
 			NF == 2 { print }
-			END { if (!done) print h, i }
+			END { if (!found_existing) print host, ip }
 		' "$STATE" 2>/dev/null
 	} > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
 }
 
 state_del() {
-	awk -v h="$1" '$1 != h' "$STATE" > "$STATE.tmp" 2>/dev/null && mv "$STATE.tmp" "$STATE"
+	awk -v host="$1" '$1 != host' "$STATE" > "$STATE.tmp" 2>/dev/null && mv "$STATE.tmp" "$STATE"
 }
 
 pool_get() {
-	awk -v h="$1" '$1 == h { $1 = ""; sub(/^ +/, ""); print; exit }' "$POOL" 2>/dev/null
+	awk -v host="$1" '$1 == host { $1 = ""; sub(/^ +/, ""); print; exit }' "$POOL" 2>/dev/null
 }
 
 pool_set() {
 	# $1 host $2 "ip ip ..."（空串 = 删掉该行）
 	if [ -z "$2" ]; then
-		awk -v h="$1" '$1 != h' "$POOL" 2>/dev/null > "$POOL.tmp" && mv "$POOL.tmp" "$POOL"
+		awk -v host="$1" '$1 != host' "$POOL" 2>/dev/null > "$POOL.tmp" && mv "$POOL.tmp" "$POOL"
 		return
 	fi
 	{
-		awk -v h="$1" -v l="$2" '
-			BEGIN { done = 0 }
-			$1 == h { print h, l; done = 1; next }
+		awk -v host="$1" -v pool_text="$2" '
+			BEGIN { found_existing = 0 }
+			$1 == host { print host, pool_text; found_existing = 1; next }
 			NF { print }
-			END { if (!done) print h, l }
+			END { if (!found_existing) print host, pool_text }
 		' "$POOL" 2>/dev/null
 	} > "$POOL.tmp" && mv "$POOL.tmp" "$POOL"
 }
@@ -247,55 +247,55 @@ sc_file() { echo "$SCOREDIR/$1"; }
 #   meas_fail = 连续测速失败次数（达到 MEAS_FAIL_MAX 时按记一次超时并清零）
 sc_add() { # host ip
 	mkdir -p "$SCOREDIR" 2>/dev/null
-	f=$(sc_file "$1")
-	[ -f "$f" ] || : > "$f"
-	awk -v i="$2" '$1 == i { f = 1 } END { exit !f }' "$f" && return 0
-	printf '%s 0 0 %d 0 0 0 %s 0 0\n' "$2" "$NEUTRAL_SCORE" "$NOW" >> "$f"
+	score_file=$(sc_file "$1")
+	[ -f "$score_file" ] || : > "$score_file"
+	awk -v ip="$2" '$1 == ip { found_flag = 1 } END { exit !found_flag }' "$score_file" && return 0
+	printf '%s 0 0 %d 0 0 0 %s 0 0\n' "$2" "$NEUTRAL_SCORE" "$NOW" >> "$score_file"
 }
 
-sc_field() { awk -v i="$2" -v n="$3" '$1 == i { print $n; exit }' "$(sc_file "$1")" 2>/dev/null; }
+sc_field() { awk -v ip="$2" -v field_number="$3" '$1 == ip { print $field_number; exit }' "$(sc_file "$1")" 2>/dev/null; }
 
 sc_del() { # host ip
-	f=$(sc_file "$1"); [ -f "$f" ] || return 0
-	awk -v i="$2" '$1 != i' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+	score_file=$(sc_file "$1"); [ -f "$score_file" ] || return 0
+	awk -v ip="$2" '$1 != ip' "$score_file" > "$score_file.tmp" && mv "$score_file.tmp" "$score_file"
 }
 
 # 一次 atomic 改行：mode = ok|fail|meas|mfail
-sc_upd() { # host ip mode [lat] [spd]
-	f=$(sc_file "$1"); [ -f "$f" ] || return 0
-	awk -v ip="$2" -v md="$3" -v lat="$(num "$4")" -v spd="$(num "$5")" -v now="$NOW" \
-		-v mfmax="$(num "$MEAS_FAIL_MAX" 3)" '
+sc_upd() { # host ip mode [latency_ms] [speed_kbps]
+	score_file=$(sc_file "$1"); [ -f "$score_file" ] || return 0
+	awk -v ip="$2" -v update_mode="$3" -v latency_ms="$(num "$4")" -v speed_kbps="$(num "$5")" -v now_epoch="$NOW" \
+		-v measure_fail_max="$(num "$MEAS_FAIL_MAX" 3)" '
 		$1 == ip {
-			lat0 = $2; spd0 = $3; sc = $4; to = $5; su = $6; lp = $7; fs = $8; raw = $9; mf = $10 + 0
-			if (md == "ok")   { su = su + 1; lp = now; if (lat > 0) lat0 = lat }
-			if (md == "fail") { to = to + 1; su = 0 }
-			if (md == "meas") { lat0 = lat; spd0 = spd; lp = now; mf = 0 }
-			if (md == "mfail") {
-				mf = mf + 1
-				if (mfmax > 0 && mf >= mfmax) { to = to + 1; mf = 0 }
+			latency_ms_old = $2; speed_kbps_old = $3; decision_score = $4; timeouts = $5; successes = $6; last_probe = $7; first_seen = $8; raw_score = $9; measure_fail = $10 + 0
+			if (update_mode == "ok")   { successes = successes + 1; last_probe = now_epoch; if (latency_ms > 0) latency_ms_old = latency_ms }
+			if (update_mode == "fail") { timeouts = timeouts + 1; successes = 0 }
+			if (update_mode == "meas") { latency_ms_old = latency_ms; speed_kbps_old = speed_kbps; last_probe = now_epoch; measure_fail = 0 }
+			if (update_mode == "mfail") {
+				measure_fail = measure_fail + 1
+				if (measure_fail_max > 0 && measure_fail >= measure_fail_max) { timeouts = timeouts + 1; measure_fail = 0 }
 			}
-			if (su > 999) su = 999
-			if (to > 999) to = 999
-			printf "%s %d %d %d %d %d %d %d %d %d\n", $1, lat0, spd0, sc, to, su, lp, fs, raw, mf
+			if (successes > 999) successes = 999
+			if (timeouts > 999) timeouts = 999
+			printf "%s %d %d %d %d %d %d %d %d %d\n", $1, latency_ms_old, speed_kbps_old, decision_score, timeouts, successes, last_probe, first_seen, raw_score, measure_fail
 			next
 		}
 		{ print }
-	' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+	' "$score_file" > "$score_file.tmp" && mv "$score_file.tmp" "$score_file"
 }
 
 # 连续成功 ≥3 轮后，超时记录开始逐轮衰减（让"有超时记录"是近期语义，不是终身污点）
 sc_decay() {
-	f=$(sc_file "$1"); [ -f "$f" ] || return 0
-	awk '{ if ($6 >= 3 && $5 > 0) $5 = $5 - 1; print }' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+	score_file=$(sc_file "$1"); [ -f "$score_file" ] || return 0
+	awk '{ if ($6 >= 3 && $5 > 0) $5 = $5 - 1; print }' "$score_file" > "$score_file.tmp" && mv "$score_file.tmp" "$score_file"
 }
 
 # 单 IP + 已跑到最长间隔 + 无超时：没有比较对象，不测速也不评分
 score_is_off() { # host → 0 = 该跳过评分
-	h="$1"
-	[ "$(wcount "$(pool_get "$h")")" -eq 1 ] || return 1
-	cur=$(state_get "$h"); [ -n "$cur" ] || return 1
-	[ "$(num "$(sc_field "$h" "$cur" 5)" 0)" -eq 0 ] || return 1
-	[ "$(iv_get "$h")" -ge "$IV_MAX" ] || return 1
+	host="$1"
+	[ "$(wcount "$(pool_get "$host")")" -eq 1 ] || return 1
+	current_ip=$(state_get "$host"); [ -n "$current_ip" ] || return 1
+	[ "$(num "$(sc_field "$host" "$current_ip" 5)" 0)" -eq 0 ] || return 1
+	[ "$(iv_get "$host")" -ge "$IV_MAX" ] || return 1
 	return 0
 }
 
@@ -304,27 +304,27 @@ score_is_off() { # host → 0 = 该跳过评分
 #   rank : 其余 → 名次赋分
 # **必须在测速之后调用**：模式要看的是本轮新鲜的速度，早一步调用会永远拿到上一轮的值。
 score_mode() { # host
-	h="$1"; list=$(pool_get "$h"); n=$(wcount "$list")
-	mode=abs
-	if [ "$n" -ge "$SCORE_RANK_MIN" ]; then
+	host="$1"; list=$(pool_get "$host"); count=$(wcount "$list")
+	score_mode_name=abs
+	if [ "$count" -ge "$SCORE_RANK_MIN" ]; then
 		# "全池都慢"必须是**测过**才成立：一个都没测过就无从判断，保持赋分（靠超时分组兜底）
-		nmeas=0; maxspd=0
+		measured_count=0; max_speed=0
 		for ip in $list; do
-			s=$(num "$(sc_field "$h" "$ip" 3)" 0)
-			if [ "$s" -gt 0 ]; then
-				nmeas=$((nmeas + 1))
-				[ "$s" -gt "$maxspd" ] && maxspd=$s
+			speed_value=$(num "$(sc_field "$host" "$ip" 3)" 0)
+			if [ "$speed_value" -gt 0 ]; then
+				measured_count=$((measured_count + 1))
+				[ "$speed_value" -gt "$max_speed" ] && max_speed=$speed_value
 			fi
 		done
-		if [ "$nmeas" -gt 0 ] && [ "$maxspd" -lt "$SPD_ALL_SLOW" ]; then
-			mode=abs
+		if [ "$measured_count" -gt 0 ] && [ "$max_speed" -lt "$SPD_ALL_SLOW" ]; then
+			score_mode_name=abs
 		else
-			mode=rank
+			score_mode_name=rank
 		fi
 	fi
 	mkdir -p "$MODEDIR" 2>/dev/null
-	echo "$mode" > "$MODEDIR/$h"
-	echo "$mode"
+	echo "$score_mode_name" > "$MODEDIR/$host"
+	echo "$score_mode_name"
 }
 
 # 打分：先算原始分（0.3×延迟 + 0.7×速度，过期向 50 收敛），再按模式落成决策分。
@@ -332,176 +332,176 @@ score_mode() { # host
 #   rank：好组（无超时且速度 ≥ SPD_BAD）线性 100→30，差组（超时或速度 < SPD_BAD）线性 20→0
 #         差组只有一个成员时给 20；好组为空时整池落在 0–20
 #         未测速且无超时的 IP 给中性分、不参与排名（否则一进池就垫底，被下一轮淘汰）
-sc_score() { # host mode
-	f=$(sc_file "$1"); [ -f "$f" ] || return 0
-	awk -v lf="$LAT_FAST" -v ls="$LAT_SLOW" -v sf="$SPD_FAST" -v sl="$SPD_SLOW" \
-		-v wl="$W_LAT" -v ws="$W_SPD" -v stale="$STALE" -v now="$NOW" \
-		-v mode="$2" -v spdbad="$SPD_BAD" -v neutral="$NEUTRAL_SCORE" \
-		-v rankby="$RANK_BY" -v off="$SCORE_OFF" '
-		function Lscore(l) {
-			if (l <= 0) return 50
-			if (l <= lf) return 100
-			if (l >= ls) return 0
-			return 100 * (ls - l) / (ls - lf)
+sc_score() { # host score_mode
+	score_file=$(sc_file "$1"); [ -f "$score_file" ] || return 0
+	awk -v lat_fast="$LAT_FAST" -v lat_slow="$LAT_SLOW" -v speed_fast="$SPD_FAST" -v speed_slow="$SPD_SLOW" \
+		-v weight_latency="$W_LAT" -v weight_speed="$W_SPD" -v stale_seconds="$STALE" -v now_epoch="$NOW" \
+		-v score_mode="$2" -v speed_bad="$SPD_BAD" -v neutral_score="$NEUTRAL_SCORE" \
+		-v rank_by="$RANK_BY" -v score_off="$SCORE_OFF" '
+		function latency_score(latency) {
+			if (latency <= 0) return 50
+			if (latency <= lat_fast) return 100
+			if (latency >= lat_slow) return 0
+			return 100 * (lat_slow - latency) / (lat_slow - lat_fast)
 		}
-		function Sscore(v) {
-			if (v <= 0) return 50
-			if (v >= sf) return 100
-			if (v <= sl) return 0
-			return 100 * (log(v) - log(sl)) / (log(sf) - log(sl))
+		function speed_score(speed_value) {
+			if (speed_value <= 0) return 50
+			if (speed_value >= speed_fast) return 100
+			if (speed_value <= speed_slow) return 0
+			return 100 * (log(speed_value) - log(speed_slow)) / (log(speed_fast) - log(speed_slow))
 		}
-		function srt(A, k,   i, j, t) {
-			for (i = 1; i <= k; i++) for (j = i + 1; j <= k; j++)
-				if (KEY[A[j]] > KEY[A[i]]) { t = A[i]; A[i] = A[j]; A[j] = t }
+		function sort_by_key(items, take_count,   idx, inner_idx, swap_value) {
+			for (idx = 1; idx <= take_count; idx++) for (inner_idx = idx + 1; inner_idx <= take_count; inner_idx++)
+				if (rank_key_list[items[inner_idx]] > rank_key_list[items[idx]]) { swap_value = items[idx]; items[idx] = items[inner_idx]; items[inner_idx] = swap_value }
 		}
-		function asg(A, k, hi, lo,   i, v) {
-			for (i = 1; i <= k; i++) {
-				if (k <= 1) v = hi
-				else v = hi - (hi - lo) * (i - 1) / (k - 1)
-				SC[A[i]] = int(v + 0.5)
+		function assign_scores(items, take_count, high_score, low_score,   idx, score_value) {
+			for (idx = 1; idx <= take_count; idx++) {
+				if (take_count <= 1) score_value = high_score
+				else score_value = high_score - (high_score - low_score) * (idx - 1) / (take_count - 1)
+				decision_score_list[items[idx]] = int(score_value + 0.5)
 			}
 		}
 		{
-			n++
-			IP[n] = $1; LAT[n] = $2 + 0; SPD[n] = $3 + 0
-			TO[n] = $5 + 0; SU[n] = $6 + 0; LP[n] = $7 + 0; SEE[n] = $8; MF[n] = $10 + 0
+			count++
+			ip_list[count] = $1; latency_list[count] = $2 + 0; speed_list[count] = $3 + 0
+			timeout_list[count] = $5 + 0; success_list[count] = $6 + 0; last_probe_list[count] = $7 + 0; first_seen_list[count] = $8; measure_fail_list[count] = $10 + 0
 		}
 		END {
-			if (n == 0) exit
-			for (i = 1; i <= n; i++) {
-				r = 50
-				if (LP[i] > 0) {
-					r = (wl * Lscore(LAT[i]) + ws * Sscore(SPD[i])) / 100
-					if (now - LP[i] > stale) r = r + (50 - r) / 5
-					if (r < 0) r = 0
-					if (r > 100) r = 100
+			if (count == 0) exit
+			for (idx = 1; idx <= count; idx++) {
+				raw_score_value = 50
+				if (last_probe_list[idx] > 0) {
+					raw_score_value = (weight_latency * latency_score(latency_list[idx]) + weight_speed * speed_score(speed_list[idx])) / 100
+					if (now_epoch - last_probe_list[idx] > stale_seconds) raw_score_value = raw_score_value + (50 - raw_score_value) / 5
+					if (raw_score_value < 0) raw_score_value = 0
+					if (raw_score_value > 100) raw_score_value = 100
 				}
-				RAW[i] = r
-				KEY[i] = (rankby == "speed") ? SPD[i] : r
-				SC[i] = 0
+				raw_score_list[idx] = raw_score_value
+				rank_key_list[idx] = (rank_by == "speed") ? speed_list[idx] : raw_score_value
+				decision_score_list[idx] = 0
 			}
-			if (mode == "off") {
-				for (i = 1; i <= n; i++) SC[i] = off
-			} else if (mode == "abs") {
-				for (i = 1; i <= n; i++) {
-					v = int(RAW[i] + 0.5)
-					if (TO[i] > 0 && v > 20) v = 20
-					SC[i] = v
+			if (score_mode == "off") {
+				for (idx = 1; idx <= count; idx++) decision_score_list[idx] = score_off
+			} else if (score_mode == "abs") {
+				for (idx = 1; idx <= count; idx++) {
+					score_value = int(raw_score_list[idx] + 0.5)
+					if (timeout_list[idx] > 0 && score_value > 20) score_value = 20
+					decision_score_list[idx] = score_value
 				}
 			} else {
-				ng = 0; nb = 0
-				for (i = 1; i <= n; i++) {
-					if (SPD[i] <= 0 && TO[i] == 0) { SC[i] = neutral; continue }
-					if (TO[i] == 0 && SPD[i] >= spdbad) G[++ng] = i
-					else B[++nb] = i
+				good_count = 0; bad_count = 0
+				for (idx = 1; idx <= count; idx++) {
+					if (speed_list[idx] <= 0 && timeout_list[idx] == 0) { decision_score_list[idx] = neutral_score; continue }
+					if (timeout_list[idx] == 0 && speed_list[idx] >= speed_bad) good_group[++good_count] = idx
+					else bad_group[++bad_count] = idx
 				}
-				srt(G, ng); srt(B, nb)
-				asg(G, ng, 100, 30)
-				asg(B, nb, 20, 0)
+				sort_by_key(good_group, good_count); sort_by_key(bad_group, bad_count)
+				assign_scores(good_group, good_count, 100, 30)
+				assign_scores(bad_group, bad_count, 20, 0)
 			}
-			for (i = 1; i <= n; i++)
-				printf "%s %d %d %d %d %d %d %d %d %d\n", IP[i], LAT[i], SPD[i], SC[i], TO[i], SU[i], LP[i], SEE[i], int(RAW[i] + 0.5), MF[i]
+			for (idx = 1; idx <= count; idx++)
+				printf "%s %d %d %d %d %d %d %d %d %d\n", ip_list[idx], latency_list[idx], speed_list[idx], decision_score_list[idx], timeout_list[idx], success_list[idx], last_probe_list[idx], first_seen_list[idx], int(raw_score_list[idx] + 0.5), measure_fail_list[idx]
 		}
-	' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+	' "$score_file" > "$score_file.tmp" && mv "$score_file.tmp" "$score_file"
 }
 
 # 名次（1 = 原始分最高）。与池大小无关，比"分差"更适合做赋分模式的门槛。
 rank_of() { # host ip
-	h="$1"; ip="$2"
-	r=$(num "$(sc_field "$h" "$ip" 9)" 0)
-	n=1
-	for x in $(pool_get "$h"); do
-		[ "$x" = "$ip" ] && continue
+	host="$1"; ip="$2"
+	current_raw_score=$(num "$(sc_field "$host" "$ip" 9)" 0)
+	count=1
+	for item in $(pool_get "$host"); do
+		[ "$item" = "$ip" ] && continue
 		# 未测速且无超时的 IP 在赋分模式里给中性分、不参与排名，这里同样不计入名次
-		_xs=$(num "$(sc_field "$h" "$x" 3)" 0); _xt=$(num "$(sc_field "$h" "$x" 5)" 0)
-		[ "$_xs" -le 0 ] && [ "$_xt" -eq 0 ] && continue
-		[ "$(num "$(sc_field "$h" "$x" 9)" 0)" -gt "$r" ] && n=$((n + 1))
+		speed_value=$(num "$(sc_field "$host" "$item" 3)" 0); timeout_value=$(num "$(sc_field "$host" "$item" 5)" 0)
+		[ "$speed_value" -le 0 ] && [ "$timeout_value" -eq 0 ] && continue
+		[ "$(num "$(sc_field "$host" "$item" 9)" 0)" -gt "$current_raw_score" ] && count=$((count + 1))
 	done
-	echo "$n"
+	echo "$count"
 }
 
 # 为池内每个 IP 补齐评分行，并清掉已离池的记录
 sc_sync() {
 	for ip in $(pool_get "$1"); do sc_add "$1" "$ip"; done
-	f=$(sc_file "$1"); [ -f "$f" ] || return 0
+	score_file=$(sc_file "$1"); [ -f "$score_file" ] || return 0
 	pool=" $(pool_get "$1") "
-	awk -v p="$pool" 'index(p, " " $1 " ") > 0 { print }' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+	awk -v pool_text="$pool" 'index(pool_text, " " $1 " ") > 0 { print }' "$score_file" > "$score_file.tmp" && mv "$score_file.tmp" "$score_file"
 }
 
-# ---- 排名：取"最差的 k 个"（按 metric=score|speed 升序）----
+# ---- 排名：取"最差的 take_count 个"（按 metric=score|speed 升序）----
 # 未测得（0）的 IP 按同一批的中位数参与，避免"没测过"直接垫底被误杀。
-pool_worst() { # host list metric k
-	h="$1"; list="$2"; metric="$3"; k="$(num "$4")"
+pool_worst() { # host list metric take_count
+	host="$1"; list="$2"; metric="$3"; take_count="$(num "$4")"
 	[ -z "$list" ] && return 0
-	cur=$(state_get "$h")
-	pairs=""
+	current_ip=$(state_get "$host")
+	pairs_text=""
 	for ip in $list; do
-		[ "$ip" = "$cur" ] && continue
+		[ "$ip" = "$current_ip" ] && continue
 		if [ "$metric" = speed ]; then
-			v=$(num "$(sc_field "$h" "$ip" 3)" 0); t=$(num "$(sc_field "$h" "$ip" 4)" "$NEUTRAL_SCORE")
+			value=$(num "$(sc_field "$host" "$ip" 3)" 0); timestamp=$(num "$(sc_field "$host" "$ip" 4)" "$NEUTRAL_SCORE")
 		else
-			v=$(num "$(sc_field "$h" "$ip" 4)" "$NEUTRAL_SCORE"); t=$(num "$(sc_field "$h" "$ip" 3)" 0)
+			value=$(num "$(sc_field "$host" "$ip" 4)" "$NEUTRAL_SCORE"); timestamp=$(num "$(sc_field "$host" "$ip" 3)" 0)
 		fi
-		pairs="${pairs}${v}:${t}:$ip "
+		pairs_text="${pairs_text}${value}:${timestamp}:$ip "
 	done
-	awk -v p="$pairs" -v k="$k" -v md="$metric" 'BEGIN{
-		n = split(p, A, " ")
-		if (n == 0) exit
-		for (i = 1; i <= n; i++) { split(A[i], B, ":"); V[i] = B[1] + 0; T[i] = B[2] + 0; I[i] = B[3] }
-		if (md == "speed") {
-			nm = 0
-			for (i = 1; i <= n; i++) if (V[i] > 0) { nm++; M[nm] = V[i] }
-			if (nm > 0) {
-				for (i = 1; i <= nm; i++) for (j = i + 1; j <= nm; j++)
-					if (M[j] < M[i]) { x = M[i]; M[i] = M[j]; M[j] = x }
-				med = (nm % 2) ? M[int(nm / 2) + 1] : (M[int(nm / 2)] + M[int(nm / 2) + 1]) / 2
-				for (i = 1; i <= n; i++) if (V[i] <= 0) V[i] = med
+	awk -v pairs_text="$pairs_text" -v take_count="$take_count" -v metric_mode="$metric" 'BEGIN{
+		count = split(pairs_text, items, " ")
+		if (count == 0) exit
+		for (idx = 1; idx <= count; idx++) { split(items[idx], parts, ":"); values[idx] = parts[1] + 0; tie_values[idx] = parts[2] + 0; ip_list[idx] = parts[3] }
+		if (metric_mode == "speed") {
+			measured_count = 0
+			for (idx = 1; idx <= count; idx++) if (values[idx] > 0) { measured_count++; measured_values[measured_count] = values[idx] }
+			if (measured_count > 0) {
+				for (idx = 1; idx <= measured_count; idx++) for (inner_idx = idx + 1; inner_idx <= measured_count; inner_idx++)
+					if (measured_values[inner_idx] < measured_values[idx]) { swap_value = measured_values[idx]; measured_values[idx] = measured_values[inner_idx]; measured_values[inner_idx] = swap_value }
+				median = (measured_count % 2) ? measured_values[int(measured_count / 2) + 1] : (measured_values[int(measured_count / 2)] + measured_values[int(measured_count / 2) + 1]) / 2
+				for (idx = 1; idx <= count; idx++) if (values[idx] <= 0) values[idx] = median
 			}
 		}
-		for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++)
-			if (V[j] < V[i] || (V[j] == V[i] && T[j] < T[i])) {
-				x = V[i]; V[i] = V[j]; V[j] = x
-				x = T[i]; T[i] = T[j]; T[j] = x
-				x = I[i]; I[i] = I[j]; I[j] = x
+		for (idx = 1; idx <= count; idx++) for (inner_idx = idx + 1; inner_idx <= count; inner_idx++)
+			if (values[inner_idx] < values[idx] || (values[inner_idx] == values[idx] && tie_values[inner_idx] < tie_values[idx])) {
+				swap_value = values[idx]; values[idx] = values[inner_idx]; values[inner_idx] = swap_value
+				swap_value = tie_values[idx]; tie_values[idx] = tie_values[inner_idx]; tie_values[inner_idx] = swap_value
+				swap_value = ip_list[idx]; ip_list[idx] = ip_list[inner_idx]; ip_list[inner_idx] = swap_value
 			}
-		if (k > n) k = n
-		for (i = 1; i <= k; i++) printf "%s ", I[i]
+		if (take_count > count) take_count = count
+		for (idx = 1; idx <= take_count; idx++) printf "%s ", ip_list[idx]
 	}'
 }
 
 # 池内参与排名的地址数 = 池大小 − 当前钉住的地址（若在池内）。
-# pool_worst 内部总是跳过当前地址，k 应按这个数量取一半，而不是含 cur 的池大小。
+# pool_worst 内部总是跳过当前地址，take_count 应按这个数量取一半，而不是含 current_ip 的池大小。
 pool_cand_count() { # host
-	_l=$(pool_get "$1"); _n=$(wcount "$_l"); _c=$(state_get "$1")
-	if [ -n "$_c" ]; then
-		case " $_l " in *" $_c "*) _n=$((_n - 1)) ;; esac
+	pool_list=$(pool_get "$1"); candidate_count=$(wcount "$pool_list"); current_state=$(state_get "$1")
+	if [ -n "$current_state" ]; then
+		case " $pool_list " in *" $current_state "*) candidate_count=$((candidate_count - 1)) ;; esac
 	fi
-	echo "$_n"
+	echo "$candidate_count"
 }
 
 # 池顺序 = 优先级：当前钉住的排第一，其余按评分降序（同分延迟低者在前）
 pool_reorder() {
-	h="$1"; list=$(pool_get "$h"); [ -z "$list" ] && return 0
-	cur=$(state_get "$h")
-	pairs=""
+	host="$1"; list=$(pool_get "$host"); [ -z "$list" ] && return 0
+	current_ip=$(state_get "$host")
+	pairs_text=""
 	for ip in $list; do
-		[ "$ip" = "$cur" ] && continue
-		pairs="${pairs}$(num "$(sc_field "$h" "$ip" 4)" "$NEUTRAL_SCORE"):$(num "$(sc_field "$h" "$ip" 2)" 9999):$ip "
+		[ "$ip" = "$current_ip" ] && continue
+		pairs_text="${pairs_text}$(num "$(sc_field "$host" "$ip" 4)" "$NEUTRAL_SCORE"):$(num "$(sc_field "$host" "$ip" 2)" 9999):$ip "
 	done
-	new=$(awk -v p="$pairs" -v c="$cur" 'BEGIN{
-		n = split(p, A, " ")
-		for (i = 1; i <= n; i++) { split(A[i], B, ":"); S[i] = B[1] + 0; L[i] = B[2] + 0; I[i] = B[3] }
-		for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++)
-			if (S[j] > S[i] || (S[j] == S[i] && L[j] < L[i])) {
-				x = S[i]; S[i] = S[j]; S[j] = x
-				x = L[i]; L[i] = L[j]; L[j] = x
-				x = I[i]; I[i] = I[j]; I[j] = x
+	updated_list=$(awk -v pairs_text="$pairs_text" -v current_ip="$current_ip" 'BEGIN{
+		count = split(pairs_text, items, " ")
+		for (idx = 1; idx <= count; idx++) { split(items[idx], parts, ":"); score_list[idx] = parts[1] + 0; latency_list[idx] = parts[2] + 0; ip_list[idx] = parts[3] }
+		for (idx = 1; idx <= count; idx++) for (inner_idx = idx + 1; inner_idx <= count; inner_idx++)
+			if (score_list[inner_idx] > score_list[idx] || (score_list[inner_idx] == score_list[idx] && latency_list[inner_idx] < latency_list[idx])) {
+				swap_value = score_list[idx]; score_list[idx] = score_list[inner_idx]; score_list[inner_idx] = swap_value
+				swap_value = latency_list[idx]; latency_list[idx] = latency_list[inner_idx]; latency_list[inner_idx] = swap_value
+				swap_value = ip_list[idx]; ip_list[idx] = ip_list[inner_idx]; ip_list[inner_idx] = swap_value
 			}
-		out = c
-		for (i = 1; i <= n; i++) out = (out == "" ? I[i] : out " " I[i])
-		print out
+		joined = current_ip
+		for (idx = 1; idx <= count; idx++) joined = (joined == "" ? ip_list[idx] : joined " " ip_list[idx])
+		print joined
 	}')
-	[ "$new" = "$list" ] || pool_set "$h" "$new"
+	[ "$updated_list" = "$list" ] || pool_set "$host" "$updated_list"
 }
 
 # ---- 池策略 ----
@@ -510,152 +510,152 @@ pool_reorder() {
 pool_drop_set() { # host "ip ip ..."
 	[ -z "$2" ] && return 0
 	list=$(pool_get "$1")
-	new=$(list_minus "$list" "$2")
-	[ "$new" = "$list" ] && return 0
+	updated_list=$(list_minus "$list" "$2")
+	[ "$updated_list" = "$list" ] && return 0
 	say "pool drop $1: $2"
-	pool_set "$1" "$new"
+	pool_set "$1" "$updated_list"
 	for ip in $2; do sc_del "$1" "$ip"; done
 }
 
 pool_expand() { # host [已拿到的 DoH 结果]
-	h="$1"; list=$(pool_get "$h"); cur=$(state_get "$h")
+	host="$1"; list=$(pool_get "$host"); current_ip=$(state_get "$host")
 	ips="$2"
 	# 没带结果时自己问：池 ≤ POOL_MULTI_MAX 问两个源（随机顺序），否则只问腾讯。
 	# 两个源返回完全一样的 IP 且池 > DUP_RETRY_POOL_MIN 时，向先请求的源再要一次。
 	if [ -z "$ips" ]; then
-		_pc=$(wcount "$list")
-		_first_src=""; _first_ans=""; _second_ans=""; _qn=0
-		for _src in $(doh_sources "$_pc"); do
-			_ans="$(doh_query "$_src" "$h")"
-			_qn=$((_qn + 1))
-			if [ "$_qn" = 1 ]; then
-				_first_src="$_src"; _first_ans="$_ans"
+		pool_count=$(wcount "$list")
+		first_source=""; first_answer=""; second_answer=""; query_index=0
+		for doh_source in $(doh_sources "$pool_count"); do
+			doh_answer="$(doh_query "$doh_source" "$host")"
+			query_index=$((query_index + 1))
+			if [ "$query_index" = 1 ]; then
+				first_source="$doh_source"; first_answer="$doh_answer"
 			else
-				_second_ans="$_ans"
+				second_answer="$doh_answer"
 			fi
-			[ -n "$_ans" ] && ips="${ips:+$ips }$_ans"
+			[ -n "$doh_answer" ] && ips="${ips:+$ips }$doh_answer"
 		done
-		if [ -n "$_second_ans" ] && [ "$_pc" -gt "$DUP_RETRY_POOL_MIN" ] \
-			&& same_ips "$_first_ans" "$_second_ans"; then
-			_ans="$(doh_query "$_first_src" "$h")"
-			[ -n "$_ans" ] && ips="${ips:+$ips }$_ans"
+		if [ -n "$second_answer" ] && [ "$pool_count" -gt "$DUP_RETRY_POOL_MIN" ] \
+			&& same_ips "$first_answer" "$second_answer"; then
+			doh_answer="$(doh_query "$first_source" "$host")"
+			[ -n "$doh_answer" ] && ips="${ips:+$ips }$doh_answer"
 		fi
 	fi
 	[ -z "$ips" ] && return 0
-	add=""; n=0
+	additions=""; count=0
 	for ip in $ips; do
-		[ "$n" -ge "$POOL_GROW" ] && break
-		[ "$ip" = "$cur" ] && continue
+		[ "$count" -ge "$POOL_GROW" ] && break
+		[ "$ip" = "$current_ip" ] && continue
 		case " $list " in *" $ip "*) continue ;; esac
-		case " $add " in *" $ip "*) continue ;; esac
+		case " $additions " in *" $ip "*) continue ;; esac
 		# 硬上限 16：扩张不越界。要"换血"走 pool_rotate，超过 16 只可能来自配置播种
-		[ $(( $(wcount "$list") + $(wcount "$add") )) -ge "$POOL_MAX" ] && break
-		add="${add:+$add }$ip"; n=$((n + 1))
+		[ $(( $(wcount "$list") + $(wcount "$additions") )) -ge "$POOL_MAX" ] && break
+		additions="${additions:+$additions }$ip"; count=$((count + 1))
 	done
-	[ -z "$add" ] && return 0
-	say "pool expand $h +$add"
-	pool_set "$h" "$(echo $list $add)"
-	for ip in $add; do sc_add "$h" "$ip"; done
-	log "pool expand $h +$add -> $(wcount "$(pool_get "$h")")"
+	[ -z "$additions" ] && return 0
+	say "pool expand $host +$additions"
+	pool_set "$host" "$(echo $list $additions)"
+	for ip in $additions; do sc_add "$host" "$ip"; done
+	log "pool expand $host +$additions -> $(wcount "$(pool_get "$host")")"
 }
 
 pool_shrink() { # 稳定轮 −1，下限 POOL_MIN
-	h="$1"; list=$(pool_get "$h")
-	n=$(wcount "$list"); [ "$n" -le "$POOL_MIN" ] && return 0
-	worst=$(echo $(pool_worst "$h" "$list" score 1))
-	[ -z "$worst" ] && return 0
-	pool_drop_set "$h" "$worst"
-	log "pool shrink $h -$worst -> $(wcount "$(pool_get "$h")")"
+	host="$1"; list=$(pool_get "$host")
+	count=$(wcount "$list"); [ "$count" -le "$POOL_MIN" ] && return 0
+	worst_ip=$(echo $(pool_worst "$host" "$list" score 1))
+	[ -z "$worst_ip" ] && return 0
+	pool_drop_set "$host" "$worst_ip"
+	log "pool shrink $host -$worst_ip -> $(wcount "$(pool_get "$host")")"
 }
 
 # 满额且还要换血（全不通时）：砍掉评分最差的一半，给新地址腾位置。
 # 只封顶不淘汰的话，池满且全死会永久卡住，模块卡在"每轮全不通"。
 pool_rotate() { # host
-	h="$1"; list=$(pool_get "$h"); n=$(wcount "$list")
-	[ "$n" -lt "$POOL_MAX" ] && return 0
-	allow=$(( n - POOL_MIN )); [ "$allow" -le 0 ] && return 0
-	drops=$(pool_worst "$h" "$list" score $(( n / 2 )))
-	drops=$(echo $drops)
-	[ -z "$drops" ] && return 0
-	pool_drop_set "$h" "$drops"
-	log "pool rotate $h -[$drops] (full & all dead) -> $(wcount "$(pool_get "$h")")"
+	host="$1"; list=$(pool_get "$host"); count=$(wcount "$list")
+	[ "$count" -lt "$POOL_MAX" ] && return 0
+	max_drop_count=$(( count - POOL_MIN )); [ "$max_drop_count" -le 0 ] && return 0
+	drop_ips=$(pool_worst "$host" "$list" score $(( count / 2 )))
+	drop_ips=$(echo $drop_ips)
+	[ -z "$drop_ips" ] && return 0
+	pool_drop_set "$host" "$drop_ips"
+	log "pool rotate $host -[$drop_ips] (full & all dead) -> $(wcount "$(pool_get "$host")")"
 }
 
 # 规则 1（每 SCORE_EVERY 轮）：淘汰「有超时记录 且 速度排名后 50%」的 IP，其余全留
 pool_prune_rule1() {
-	h="$1"; list=$(pool_get "$h"); n=$(wcount "$list")
-	[ "$n" -le 1 ] && return 0
-	allow=$(( n - POOL_MIN )); [ "$allow" -le 0 ] && return 0
-	slow=$(pool_worst "$h" "$list" speed $(( $(pool_cand_count "$h") / 2 )))
-	drops=""
-	for ip in $slow; do
-		[ "$(num "$(sc_field "$h" "$ip" 5)" 0)" -gt 0 ] || continue
-		[ "$(wcount "$drops")" -ge "$allow" ] && break
-		drops="${drops:+$drops }$ip"
+	host="$1"; list=$(pool_get "$host"); count=$(wcount "$list")
+	[ "$count" -le 1 ] && return 0
+	max_drop_count=$(( count - POOL_MIN )); [ "$max_drop_count" -le 0 ] && return 0
+	slow_ips=$(pool_worst "$host" "$list" speed $(( $(pool_cand_count "$host") / 2 )))
+	drop_ips=""
+	for ip in $slow_ips; do
+		[ "$(num "$(sc_field "$host" "$ip" 5)" 0)" -gt 0 ] || continue
+		[ "$(wcount "$drop_ips")" -ge "$max_drop_count" ] && break
+		drop_ips="${drop_ips:+$drop_ips }$ip"
 	done
-	[ -z "$drops" ] && return 0
-	pool_drop_set "$h" "$drops"
-	log "prune(rule1) $h dropped [$drops] (timeout & bottom-half speed) -> $(wcount "$(pool_get "$h")")"
+	[ -z "$drop_ips" ] && return 0
+	pool_drop_set "$host" "$drop_ips"
+	log "prune(rule1) $host dropped [$drop_ips] (timeout & bottom-half speed) -> $(wcount "$(pool_get "$host")")"
 }
 
 # 规则 2（池 > POOL_MAX）：按评分末尾淘汰一半；若无超时记录的占多数，
 # 则只淘汰全部有超时记录的，并按 OVERFLOW_SHRINK 再补掉几个末尾
 pool_prune_overflow() {
-	h="$1"; list=$(pool_get "$h"); n=$(wcount "$list")
-	[ "$n" -le "$POOL_MAX" ] && return 0
-	allow=$(( n - POOL_MIN )); [ "$allow" -le 0 ] && return 0
-	to_n=0
+	host="$1"; list=$(pool_get "$host"); count=$(wcount "$list")
+	[ "$count" -le "$POOL_MAX" ] && return 0
+	max_drop_count=$(( count - POOL_MIN )); [ "$max_drop_count" -le 0 ] && return 0
+	timeout_count=0
 	for ip in $list; do
-		[ "$(num "$(sc_field "$h" "$ip" 5)" 0)" -gt 0 ] && to_n=$((to_n + 1))
+		[ "$(num "$(sc_field "$host" "$ip" 5)" 0)" -gt 0 ] && timeout_count=$((timeout_count + 1))
 	done
-	first=""; extra=""
-	# 第一支同样跳过当前钉住的地址，否则 cur 会被删出池、state 悬空
-	_cur=$(state_get "$h")
-	if [ $(( to_n * 2 )) -lt "$n" ]; then
+	timeout_ips=""; overflow_ips=""
+	# 第一支同样跳过当前钉住的地址，否则 current_ip 会被删出池、state 悬空
+	current_state_ip=$(state_get "$host")
+	if [ $(( timeout_count * 2 )) -lt "$count" ]; then
 		for ip in $list; do
-			[ "$ip" = "$_cur" ] && continue
-			[ "$(num "$(sc_field "$h" "$ip" 5)" 0)" -gt 0 ] && first="${first:+$first }$ip"
+			[ "$ip" = "$current_state_ip" ] && continue
+			[ "$(num "$(sc_field "$host" "$ip" 5)" 0)" -gt 0 ] && timeout_ips="${timeout_ips:+$timeout_ips }$ip"
 		done
-		extra=$(echo $(pool_worst "$h" "$(list_minus "$list" "$first")" score "$OVERFLOW_SHRINK"))
+		overflow_ips=$(echo $(pool_worst "$host" "$(list_minus "$list" "$timeout_ips")" score "$OVERFLOW_SHRINK"))
 	else
-		first=$(pool_worst "$h" "$list" score $(( $(pool_cand_count "$h") / 2 )))
+		timeout_ips=$(pool_worst "$host" "$list" score $(( $(pool_cand_count "$host") / 2 )))
 	fi
-	drops=""
-	for ip in $first $extra; do
+	drop_ips=""
+	for ip in $timeout_ips $overflow_ips; do
 		[ -z "$ip" ] && continue
-		[ "$(wcount "$drops")" -ge "$allow" ] && break
-		case " $drops " in *" $ip "*) continue ;; esac
-		drops="${drops:+$drops }$ip"
+		[ "$(wcount "$drop_ips")" -ge "$max_drop_count" ] && break
+		case " $drop_ips " in *" $ip "*) continue ;; esac
+		drop_ips="${drop_ips:+$drop_ips }$ip"
 	done
-	[ -z "$drops" ] && return 0
-	pool_drop_set "$h" "$drops"
-	log "prune(overflow) $h n=$n to=$to_n dropped [$drops] -> $(wcount "$(pool_get "$h")")"
+	[ -z "$drop_ips" ] && return 0
+	pool_drop_set "$host" "$drop_ips"
+	log "prune(overflow) $host n=$count to=$timeout_count dropped [$drop_ips] -> $(wcount "$(pool_get "$host")")"
 }
 
 # ---- 节拍：每域名独立的间隔（1 min/次步进，60–1800 s）----
 
 iv_get() {
-	v=$(cat "$IVDIR/$1" 2>/dev/null)
-	echo "$(num "$v" "$IV_INIT")"
+	value=$(cat "$IVDIR/$1" 2>/dev/null)
+	echo "$(num "$value" "$IV_INIT")"
 }
 
 iv_step() { # host stable|switch|fail
-	iv=$(iv_get "$1")
+	interval=$(iv_get "$1")
 	case "$2" in
-		stable) iv=$((iv + IV_STEP)); [ "$iv" -gt "$IV_MAX" ] && iv=$IV_MAX ;;
-		switch) iv=$((iv - IV_STEP)); [ "$iv" -lt "$IV_MIN" ] && iv=$IV_MIN ;;
-		fail)   iv=$IV_MIN ;;
+		stable) interval=$((interval + IV_STEP)); [ "$interval" -gt "$IV_MAX" ] && interval=$IV_MAX ;;
+		switch) interval=$((interval - IV_STEP)); [ "$interval" -lt "$IV_MIN" ] && interval=$IV_MIN ;;
+		fail)   interval=$IV_MIN ;;
 	esac
 	mkdir -p "$IVDIR" 2>/dev/null
-	echo "$iv" > "$IVDIR/$1"
-	IV_NOW=$iv
+	echo "$interval" > "$IVDIR/$1"
+	interval_now=$interval
 }
 
 # 抖动 ±15%：精确节拍 + 同一 SNI + 同一 TLS 指纹比流量本身更像自动化
 sched_next() {
-	iv=$(iv_get "$1")
-	j=$(rnd -15 15 2>/dev/null) || j=0
-	gap=$(( iv + iv * j / 100 ))
+	interval=$(iv_get "$1")
+	jitter=$(rnd -15 15 2>/dev/null) || jitter=0
+	gap=$(( interval + interval * jitter / 100 ))
 	[ "$gap" -lt "$IV_MIN" ] && gap=$IV_MIN
 	say "next $1 in ${gap}s"
 	mkdir -p "$SCHEDDIR" 2>/dev/null
@@ -663,68 +663,68 @@ sched_next() {
 }
 
 sched_due() { # 0 = 到期该探
-	t=$(cat "$SCHEDDIR/$1" 2>/dev/null)
-	case "$t" in ''|*[!0-9]*) return 0 ;; esac
-	[ "$NOW" -lt "$t" ] && return 1
+	timestamp=$(cat "$SCHEDDIR/$1" 2>/dev/null)
+	case "$timestamp" in ''|*[!0-9]*) return 0 ;; esac
+	[ "$NOW" -lt "$timestamp" ] && return 1
 	return 0
 }
 
 # 1 小时窗口内的切换次数（面板看的"抖不抖"）
 vol_get() {
-	c=0; t=0
-	[ -f "$VOLDIR/$1" ] && read -r c t < "$VOLDIR/$1" 2>/dev/null
-	c=$(num "$c" 0); t=$(num "$t" 0)
-	[ $(( NOW - t )) -gt 3600 ] && { echo 0; return; }
-	echo "$c"
+	cursor=0; timestamp=0
+	[ -f "$VOLDIR/$1" ] && read -r cursor timestamp < "$VOLDIR/$1" 2>/dev/null
+	cursor=$(num "$cursor" 0); timestamp=$(num "$timestamp" 0)
+	[ $(( NOW - timestamp )) -gt 3600 ] && { echo 0; return; }
+	echo "$cursor"
 }
 
 vol_bump() {
-	c=$(( $(vol_get "$1") + 1 ))
+	cursor=$(( $(vol_get "$1") + 1 ))
 	mkdir -p "$VOLDIR" 2>/dev/null || return 0
-	printf '%s %s\n' "$c" "$NOW" > "$VOLDIR/$1" 2>/dev/null || true
+	printf '%s %s\n' "$cursor" "$NOW" > "$VOLDIR/$1" 2>/dev/null || true
 }
 
 # ---- 探测 ----
 
-probe() { # host url ip → 0 通 / 1 不通；成功时 P_MS = TLS 建连耗时（ms）
+probe() { # host url ip → 0 通 / 1 不通；成功时 probe_ms = TLS 建连耗时（ms）
 	if [ -n "$FAKE" ]; then
-		set -- "$1" "$2" "$3" $(awk -v h="$1" -v i="$3" '$1 == h && $2 == i { print $3, $4, $5; exit }' "$FAKE" 2>/dev/null)
-		P_MS=$(num "$4" 0)
+		set -- "$1" "$2" "$3" $(awk -v host="$1" -v ip="$3" '$1 == host && $2 == ip { print $3, $4, $5; exit }' "$FAKE" 2>/dev/null)
+		probe_ms=$(num "$4" 0)
 		[ "$(num "$6" 0)" = 1 ]
 		return
 	fi
 	# 必须发完整 HTTPS：只测 TCP 会被透明代理骗过（time_connect 恒 0.5 ms，见 rules.md §2.1）
 	# 先 HEAD（几百字节响应头），失败再 GET 前 1 KB；只判可达性，不看状态码
-	_w=$(curl -sS -I -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
+	curl_output=$(curl -sS -I -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
 		-w '%{time_appconnect} %{time_total}' --resolve "$1:443:$3" "$2" 2>/dev/null) || \
-	_w=$(curl -sS -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
+	curl_output=$(curl -sS -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
 		--range 0-1023 -w '%{time_appconnect} %{time_total}' --resolve "$1:443:$3" "$2" 2>/dev/null) || return 1
-	set -- $_w
-	P_MS=$(awk -v a="${1:-0}" -v t="${2:-0}" 'BEGIN{ if (a + 0 > 0) printf "%d", a * 1000; else printf "%d", t * 1000 }')
+	set -- $curl_output
+	probe_ms=$(awk -v appconnect_seconds="${1:-0}" -v total_seconds="${2:-0}" 'BEGIN{ if (appconnect_seconds + 0 > 0) printf "%d", appconnect_seconds * 1000; else printf "%d", total_seconds * 1000 }')
 	return 0
 }
 
-measure() { # host url ip → 0/1；成功时 M_LAT（ms）、M_SPD（KB/s，按有效传输段折算）
+measure() { # host url ip → 0/1；成功时 measure_latency_ms（ms）、measure_speed_kbps（KB/s，按有效传输段折算）
 	if [ -n "$FAKE" ]; then
 		# 桩行：host ip lat spd ok [meas_ok]；第 6 列可单独控制测速成败（缺省同 ok）
-		set -- "$1" "$2" "$3" $(awk -v h="$1" -v i="$3" '$1 == h && $2 == i { print $3, $4, $5, $6; exit }' "$FAKE" 2>/dev/null)
-		M_LAT=$(num "$4" 0); M_SPD=$(num "$5" 0)
-		_mok="${7:-}"
-		[ -z "$_mok" ] && _mok="$6"
-		[ "$(num "$_mok" 0)" = 1 ]
+		set -- "$1" "$2" "$3" $(awk -v host="$1" -v ip="$3" '$1 == host && $2 == ip { print $3, $4, $5, $6; exit }' "$FAKE" 2>/dev/null)
+		measure_latency_ms=$(num "$4" 0); measure_speed_kbps=$(num "$5" 0)
+		measure_ok="${7:-}"
+		[ -z "$measure_ok" ] && measure_ok="$6"
+		[ "$(num "$measure_ok" 0)" = 1 ]
 		return
 	fi
-	_w=$(curl -sS -o /dev/null --connect-timeout 4 --max-time "$MEASURE_TIMEOUT" \
+	curl_output=$(curl -sS -o /dev/null --connect-timeout 4 --max-time "$MEASURE_TIMEOUT" \
 		--range "0-$((MEASURE_BYTES - 1))" \
 		-w '%{time_appconnect} %{time_total} %{size_download}' \
 		--resolve "$1:443:$3" "$2" 2>/dev/null) || return 1
-	set -- $_w
-	M_LAT=$(awk -v a="${1:-0}" -v t="${2:-0}" 'BEGIN{ if (a + 0 > 0) printf "%d", a * 1000; else printf "%d", t * 1000 }')
+	set -- $curl_output
+	measure_latency_ms=$(awk -v appconnect_seconds="${1:-0}" -v total_seconds="${2:-0}" 'BEGIN{ if (appconnect_seconds + 0 > 0) printf "%d", appconnect_seconds * 1000; else printf "%d", total_seconds * 1000 }')
 	# 吞吐只算"握手之后"的那段：total - appconnect。小于 512 B 的响应不足以谈速度
-	M_SPD=$(awk -v c="${1:-0}" -v t="${2:-0}" -v s="${3:-0}" 'BEGIN{
-		d = t - c; if (d < 0.05) d = 0.05
-		if (s + 0 < 512) { print 0; exit }
-		printf "%d", s / d / 1024
+	measure_speed_kbps=$(awk -v appconnect_seconds="${1:-0}" -v total_seconds="${2:-0}" -v download_bytes="${3:-0}" 'BEGIN{
+		transfer_seconds = total_seconds - appconnect_seconds; if (transfer_seconds < 0.05) transfer_seconds = 0.05
+		if (download_bytes + 0 < 512) { print 0; exit }
+		printf "%d", download_bytes / transfer_seconds / 1024
 	}')
 	return 0
 }
@@ -735,23 +735,23 @@ doh_query() { # $1 源（tencent|aliyun） $2 域名 → 输出该 DoH 给出的
 	# alidns 必须用 /resolve（JSON 接口）；/dns-query 只收 wireformat，会报
 	# "no 'dns' query parameter found"。
 	if [ -n "$DOH_FAKE" ] && [ -f "$DOH_FAKE" ]; then
-		_cf="$DOH_FAKE.cnt.$1.$2"
-		_n=$(num "$(cat "$_cf" 2>/dev/null)" 0); _n=$((_n + 1))
-		echo "$_n" > "$_cf" 2>/dev/null
-		awk -v s="$1" -v h="$2" -v n="$_n" '
-			$1 == s && $2 == h {
-				c++
-				if (c == n) { for (i = 3; i <= NF; i++) print $i; exit }
+		counter_file="$DOH_FAKE.cnt.$1.$2"
+		query_count=$(num "$(cat "$counter_file" 2>/dev/null)" 0); query_count=$((query_count + 1))
+		echo "$query_count" > "$counter_file" 2>/dev/null
+		awk -v source="$1" -v host="$2" -v query_number="$query_count" '
+			$1 == source && $2 == host {
+				matched_count++
+				if (matched_count == query_number) { for (idx = 3; idx <= NF; idx++) print $idx; exit }
 			}
 		' "$DOH_FAKE" 2>/dev/null
 		return 0
 	fi
 	[ "$DISCOVER_OFF" = 1 ] && return 0
 	case "$1" in
-		aliyun) _url="$DOH_ALIYUN?name=$2&type=A" ;;
-		*)      _url="$DOH?name=$2&type=A" ;;
+		aliyun) doh_url="$DOH_ALIYUN?name=$2&type=A" ;;
+		*)      doh_url="$DOH?name=$2&type=A" ;;
 	esac
-	curl -sS --max-time 6 -H 'accept: application/dns-json' "$_url" 2>/dev/null \
+	curl -sS --max-time 6 -H 'accept: application/dns-json' "$doh_url" 2>/dev/null \
 		| grep -oE '"data":"[0-9]{1,3}(\.[0-9]{1,3}){3}"' \
 		| sed 's/.*"data":"//; s/"$//'
 }
@@ -763,8 +763,8 @@ discover() { # host → 腾讯 DoH 给出的 A 记录（不同解析器视角可
 doh_pair_order() {
 	# 两个 DoH 源的随机请求顺序（先腾讯还是先阿里）。
 	# 随机数来自 rnd（/dev/urandom）；拿不到熵时回落固定顺序（先腾讯），不退回伪随机。
-	_r=$(rnd 0 1 2>/dev/null) || _r=""
-	case "$_r" in
+	random_pick=$(rnd 0 1 2>/dev/null) || random_pick=""
+	case "$random_pick" in
 		1) echo "aliyun tencent" ;;
 		*) echo "tencent aliyun" ;;
 	esac
@@ -782,24 +782,24 @@ doh_sources() {
 same_ips() {
 	# $1 $2 两个 IP 列表：去重排序后完全相同才返回 0（"两个源返回了一样的 IP"）
 	[ -n "$1" ] && [ -n "$2" ] || return 1
-	_a="$(printf '%s\n' $1 | sort -u | tr '\n' ' ')"
-	_b="$(printf '%s\n' $2 | sort -u | tr '\n' ' ')"
-	[ "$_a" = "$_b" ]
+	first_set="$(printf '%s\n' $1 | sort -u | tr '\n' ' ')"
+	second_set="$(printf '%s\n' $2 | sort -u | tr '\n' ' ')"
+	[ "$first_set" = "$second_set" ]
 }
 
 try_doh_ips() {
 	# $1 host $2 url $3 "ip ip ..."：逐个探测池外且非当前的地址（短路 + 二次确认）。
-	# 同一轮里已探过的地址（如两个 DoH 源返回同一个 IP）不重复探测；tried 由 round_one 初始化。
-	# 找到可用地址写入全局 found 并返回 0；probed 同步累加。
-	_h="$1"; _u="$2"; _list="$(pool_get "$_h")"
+	# 同一轮里已探过的地址（如两个 DoH 源返回同一个 IP）不重复探测；tried_ips 由 round_one 初始化。
+	# 找到可用地址写入全局 found_ip 并返回 0；probed_count 同步累加。
+	host="$1"; probe_url="$2"; pool_list="$(pool_get "$host")"
 	for ip in $3; do
-		case " $_list " in *" $ip "*) continue ;; esac
-		[ "$ip" = "$cur" ] && continue
-		case " $tried " in *" $ip "*) continue ;; esac
-		tried="${tried:+$tried }$ip"
-		probed=$((probed + 1))
-		probe "$_h" "$_u" "$ip" || continue
-		probe "$_h" "$_u" "$ip" && { found="$ip"; return 0; }
+		case " $pool_list " in *" $ip "*) continue ;; esac
+		[ "$ip" = "$current_ip" ] && continue
+		case " $tried_ips " in *" $ip "*) continue ;; esac
+		tried_ips="${tried_ips:+$tried_ips }$ip"
+		probed_count=$((probed_count + 1))
+		probe "$host" "$probe_url" "$ip" || continue
+		probe "$host" "$probe_url" "$ip" && { found_ip="$ip"; return 0; }
 	done
 	return 1
 }
@@ -829,11 +829,11 @@ reload_dns() {
 # 已钉住的域名：把池内全部 IP 都写成 A 记录（同域名多行），客户端解析到多条 A 后可自行回退；
 # state 仍记录当前主用 IP，供探测、评分与面板使用
 hosts_lines() {
-	while read -r h ip; do
-		[ -z "$h" ] && continue
-		pl=$(pool_get "$h")
-		[ -z "$pl" ] && pl="$ip"
-		for _x in $pl; do echo "$_x $h"; done
+	while read -r host ip; do
+		[ -z "$host" ] && continue
+		pool_ips=$(pool_get "$host")
+		[ -z "$pool_ips" ] && pool_ips="$ip"
+		for each_ip in $pool_ips; do echo "$each_ip $host"; done
 	done < "$STATE"
 }
 
@@ -845,24 +845,24 @@ rebuild_hosts() {
 	} > "$HOSTS.tmp" && mv "$HOSTS.tmp" "$HOSTS"
 
 	[ "$NO_RELOAD" = 1 ] && return 0
-	i=0; ok=0
-	while [ "$i" -lt 3 ]; do
+	index=0; stable_rounds=0
+	while [ "$index" -lt 3 ]; do
 		reload_dns
 		sleep 1
-		ok=1
-		while read -r h ip; do
-			[ -z "$h" ] && continue
-			pl=$(pool_get "$h"); [ -z "$pl" ] && pl="$ip"
-			_out=$(nslookup "$h" 127.0.0.1 2>/dev/null)
-			for _x in $pl; do
-				case "$_out" in *"$_x"*) ;; *) ok=0 ;; esac
+		stable_rounds=1
+		while read -r host ip; do
+			[ -z "$host" ] && continue
+			pool_ips=$(pool_get "$host"); [ -z "$pool_ips" ] && pool_ips="$ip"
+			lookup_output=$(nslookup "$host" 127.0.0.1 2>/dev/null)
+			for each_ip in $pool_ips; do
+				case "$lookup_output" in *"$each_ip"*) ;; *) stable_rounds=0 ;; esac
 			done
 		done < "$STATE"
-		[ "$ok" = 1 ] && break
-		i=$((i + 1))
+		[ "$stable_rounds" = 1 ] && break
+		index=$((index + 1))
 	done
 	# 新加的域名可能被 dnsmasq 旧缓存压住，HUP 改不动；兜底重启一次
-	if [ "$ok" != 1 ]; then
+	if [ "$stable_rounds" != 1 ]; then
 		/etc/init.d/dnsmasq restart >/dev/null 2>&1
 		sleep 2
 		log "dnsmasq restart fallback (HUP did not apply)"
@@ -871,16 +871,16 @@ rebuild_hosts() {
 
 # ---- 状态输出 ----
 
-status_emit() { # host st ip n c
-	sc=0
-	[ -n "${3:-}" ] && sc=$(num "$(sc_field "$1" "$3" 4)" 0)
-	line=$(printf '{"h":"%s","st":"%s","ip":"%s","n":%s,"c":%s,"sc":%s,"iv":%s,"po":%s,"v":%s,"ts":%s}' \
-		"$1" "$2" "${3:-}" "$(num "${4:-0}")" "$(num "${5:-0}")" "$sc" \
+status_emit() { # host status ip fail_rounds probed_count
+	current_score=0
+	[ -n "${3:-}" ] && current_score=$(num "$(sc_field "$1" "$3" 4)" 0)
+	status_line=$(printf '{"h":"%s","st":"%s","ip":"%s","n":%s,"c":%s,"sc":%s,"iv":%s,"po":%s,"v":%s,"ts":%s}' \
+		"$1" "$2" "${3:-}" "$(num "${4:-0}")" "$(num "${5:-0}")" "$current_score" \
 		"$(iv_get "$1")" "$(wcount "$(pool_get "$1")")" "$(vol_get "$1")" "$NOW")
-	echo "$line" >> "$STATUS.tmp"
+	echo "$status_line" >> "$STATUS.tmp"
 	mkdir -p "$STDIR" 2>/dev/null
-	echo "$line" > "$STDIR/$1"
-	say "status $1 $2 ${3:-} sc=$sc iv=$(iv_get "$1") po=$(wcount "$(pool_get "$1")")"
+	echo "$status_line" > "$STDIR/$1"
+	say "status $1 $2 ${3:-} sc=$current_score iv=$(iv_get "$1") po=$(wcount "$(pool_get "$1")")"
 }
 
 status_replay() { # 本轮没探到的域名：原样回放上一轮，面板不会少行，ts 也保持真实
@@ -890,44 +890,44 @@ status_replay() { # 本轮没探到的域名：原样回放上一轮，面板不
 # ---- 评分轮 ----
 
 score_maintain() { # host probe_url [measure_url]
-	h="$1"; u="$2"; mu="${3:-$2}"
-	list=$(pool_get "$h"); n=$(wcount "$list")
-	[ "$n" -eq 0 ] && return 0
+	host="$1"; probe_url="$2"; measure_url="${3:-$2}"
+	list=$(pool_get "$host"); count=$(wcount "$list")
+	[ "$count" -eq 0 ] && return 0
 	# 先判"要不要评分"（只看单 IP + 节拍 + 超时，不花流量），再测速，最后才定模式
-	if score_is_off "$h"; then
+	if score_is_off "$host"; then
 		# 单 IP + 已跑到最长间隔 + 无超时：没有"排名"可言，也没有比较对象。
 		# 不测速、不算分，省下每轮一次 16 KB 的取样；一旦出现超时，这里会立刻恢复评分。
-		echo off > "$MODEDIR/$h" 2>/dev/null
-		sc_score "$h" off
-		log "$h: single ip stable at ${IV_MAX}s, scoring paused"
+		echo off > "$MODEDIR/$host" 2>/dev/null
+		sc_score "$host" off
+		log "$host: single ip stable at ${IV_MAX}s, scoring paused"
 		return 0
 	fi
 	# 轮转测速：每轮最多尝试 MEASURE_BATCH 个，游标按「已尝试数」推进（失败也推进），
 	# 保证测速失败的 IP 不会被跳过、整个池几轮内都过一遍
-	c=$(num "$(cat "$CURSORDIR/$h" 2>/dev/null)" 0)
-	[ "$c" -ge "$n" ] && c=0
-	i=0; k=0
+	cursor=$(num "$(cat "$CURSORDIR/$host" 2>/dev/null)" 0)
+	[ "$cursor" -ge "$count" ] && cursor=0
+	index=0; measured_count=0
 	for ip in $list; do
-		i=$((i + 1))
-		[ "$i" -le "$c" ] && continue
-		[ "$k" -ge "$MEASURE_BATCH" ] && break
-		k=$((k + 1))
-		if measure "$h" "$mu" "$ip"; then
-			sc_upd "$h" "$ip" meas "$M_LAT" "$M_SPD"
+		index=$((index + 1))
+		[ "$index" -le "$cursor" ] && continue
+		[ "$measured_count" -ge "$MEASURE_BATCH" ] && break
+		measured_count=$((measured_count + 1))
+		if measure "$host" "$measure_url" "$ip"; then
+			sc_upd "$host" "$ip" meas "$measure_latency_ms" "$measure_speed_kbps"
 		else
 			# 测速失败不改分，但连续失败达 MEAS_FAIL_MAX 次按一次超时记录处理
-			sc_upd "$h" "$ip" mfail
+			sc_upd "$host" "$ip" mfail
 		fi
 	done
 	mkdir -p "$CURSORDIR" 2>/dev/null
-	echo $(( (c + k) % n )) > "$CURSORDIR/$h"
-	mode=$(score_mode "$h")     # 测速之后才定模式：要看本轮新鲜的速度
-	sc_decay "$h"
-	sc_score "$h" "$mode"
-	pool_prune_rule1 "$h"
-	pool_prune_overflow "$h"
-	pool_reorder "$h"
-	[ "$OPT_SWITCH" = 1 ] && opt_switch "$h" "$u" "$mode"
+	echo $(( (cursor + measured_count) % count )) > "$CURSORDIR/$host"
+	score_mode_name=$(score_mode "$host")     # 测速之后才定模式：要看本轮新鲜的速度
+	sc_decay "$host"
+	sc_score "$host" "$score_mode_name"
+	pool_prune_rule1 "$host"
+	pool_prune_overflow "$host"
+	pool_reorder "$host"
+	[ "$OPT_SWITCH" = 1 ] && opt_switch "$host" "$probe_url" "$score_mode_name"
 	return 0
 }
 
@@ -935,168 +935,168 @@ score_maintain() { # host probe_url [measure_url]
 #   abs  ：分差 ≥ SWITCH_MARGIN（绝对刻度下分差有意义）
 #   rank ：名次差 ≥ RANK_STEP（赋分下分差随池大小缩放，用名次才稳）
 # 两模式都要求候选无超时记录：别为了"分高"换到一个正在超时的地址上。
-opt_switch() { # host url mode
-	h="$1"; u="$2"; mode="$3"; cur=$(state_get "$h")
-	[ -z "$cur" ] && return 0
-	cs=$(num "$(sc_field "$h" "$cur" 4)" 0)
-	[ "$cs" -lt 0 ] && return 0        # 不评分状态，不折腾
-	best=""
-	if [ "$mode" = rank ]; then
-		cr=$(rank_of "$h" "$cur")
-		[ "$cr" -le 1 ] && return 0
-		want=$((cr - RANK_STEP))
-		for ip in $(pool_get "$h"); do
-			[ "$ip" = "$cur" ] && continue
-			[ "$(num "$(sc_field "$h" "$ip" 5)" 0)" -gt 0 ] && continue
-			[ "$(rank_of "$h" "$ip")" -le "$want" ] && { best=$ip; break; }
+opt_switch() { # host probe_url score_mode
+	host="$1"; probe_url="$2"; score_mode_name="$3"; current_ip=$(state_get "$host")
+	[ -z "$current_ip" ] && return 0
+	current_score_value=$(num "$(sc_field "$host" "$current_ip" 4)" 0)
+	[ "$current_score_value" -lt 0 ] && return 0        # 不评分状态，不折腾
+	best_ip=""
+	if [ "$score_mode_name" = rank ]; then
+		current_rank=$(rank_of "$host" "$current_ip")
+		[ "$current_rank" -le 1 ] && return 0
+		required_rank=$((current_rank - RANK_STEP))
+		for ip in $(pool_get "$host"); do
+			[ "$ip" = "$current_ip" ] && continue
+			[ "$(num "$(sc_field "$host" "$ip" 5)" 0)" -gt 0 ] && continue
+			[ "$(rank_of "$host" "$ip")" -le "$required_rank" ] && { best_ip=$ip; break; }
 		done
 	else
-		[ "$cs" -ge "$OPT_CEIL" ] && return 0
-		bs=$((cs + SWITCH_MARGIN))
-		for ip in $(pool_get "$h"); do
-			[ "$ip" = "$cur" ] && continue
-			[ "$(num "$(sc_field "$h" "$ip" 5)" 0)" -gt 0 ] && continue
-			s=$(num "$(sc_field "$h" "$ip" 4)" 0)
-			[ "$s" -ge "$MIN_SCORE" ] || continue
-			[ "$s" -gt "$bs" ] && { bs=$s; best=$ip; }
+		[ "$current_score_value" -ge "$OPT_CEIL" ] && return 0
+		best_score=$((current_score_value + SWITCH_MARGIN))
+		for ip in $(pool_get "$host"); do
+			[ "$ip" = "$current_ip" ] && continue
+			[ "$(num "$(sc_field "$host" "$ip" 5)" 0)" -gt 0 ] && continue
+			candidate_score=$(num "$(sc_field "$host" "$ip" 4)" 0)
+			[ "$candidate_score" -ge "$MIN_SCORE" ] || continue
+			[ "$candidate_score" -gt "$best_score" ] && { best_score=$candidate_score; best_ip=$ip; }
 		done
 	fi
-	[ -z "$best" ] && return 0
-	probe "$h" "$u" "$best" || return 0
-	probe "$h" "$u" "$best" || return 0   # 二次确认：一次超时不等于这个地址死了
-	OPT_NEW="$best"
-	say "optimize $h: $cur($cs) -> $best"
-	state_set "$h" "$best"
-	sc_upd "$h" "$best" ok "$P_MS"
-	dirty=1
-	log "optimize $h: $cur($cs) -> $best"
-	iv_step "$h" switch
-	vol_bump "$h"
-	pool_reorder "$h"
+	[ -z "$best_ip" ] && return 0
+	probe "$host" "$probe_url" "$best_ip" || return 0
+	probe "$host" "$probe_url" "$best_ip" || return 0   # 二次确认：一次超时不等于这个地址死了
+	optimize_new_ip="$best_ip"
+	say "optimize $host: $current_ip($current_score_value) -> $best_ip"
+	state_set "$host" "$best_ip"
+	sc_upd "$host" "$best_ip" ok "$probe_ms"
+	hosts_dirty=1
+	log "optimize $host: $current_ip($current_score_value) -> $best_ip"
+	iv_step "$host" switch
+	vol_bump "$host"
+	pool_reorder "$host"
 }
 
 # ---- 一轮：单个域名 ----
 
 round_one() { # host probe_url [measure_url]
-	h="$1"; u="$2"; mu="${3:-$2}"
-	cur=$(state_get "$h")
-	probed=0
-	[ -n "$cur" ] && probed=1
-	OPT_NEW=""
+	host="$1"; probe_url="$2"; measure_url="${3:-$2}"
+	current_ip=$(state_get "$host")
+	probed_count=0
+	[ -n "$current_ip" ] && probed_count=1
+	optimize_new_ip=""
 
-	ROUND=$(( $(num "$(cat "$ROUNDDIR/$h" 2>/dev/null)" 0) + 1 ))
+	ROUND=$(( $(num "$(cat "$ROUNDDIR/$host" 2>/dev/null)" 0) + 1 ))
 	mkdir -p "$ROUNDDIR" 2>/dev/null
-	echo "$ROUND" > "$ROUNDDIR/$h"
-	score_now=0
-	[ $(( ROUND % SCORE_EVERY )) -eq 0 ] && score_now=1
+	echo "$ROUND" > "$ROUNDDIR/$host"
+	is_score_round=0
+	[ $(( ROUND % SCORE_EVERY )) -eq 0 ] && is_score_round=1
 
 	# ① 当前地址通 → 稳定轮：失败计数清零；每连续 SHRINK_ROUNDS 个稳定轮才缩池 1 个
-	if [ -n "$cur" ] && probe "$h" "$u" "$cur"; then
-		sc_upd "$h" "$cur" ok "$P_MS"
-		fail_set "$h" 0
-		iv_step "$h" stable
-		status_pending=pinned
-		_ok=$(ok_get "$h")
-		ok=$((_ok + 1))
-		if [ "$ok" -ge "$SHRINK_ROUNDS" ]; then
-			pool_shrink "$h"
-			ok_set "$h" 0
+	if [ -n "$current_ip" ] && probe "$host" "$probe_url" "$current_ip"; then
+		sc_upd "$host" "$current_ip" ok "$probe_ms"
+		fail_set "$host" 0
+		iv_step "$host" stable
+		pending_status=pinned
+		previous_stable_rounds=$(ok_get "$host")
+		stable_rounds=$((previous_stable_rounds + 1))
+		if [ "$stable_rounds" -ge "$SHRINK_ROUNDS" ]; then
+			pool_shrink "$host"
+			ok_set "$host" 0
 		else
-			ok_set "$h" "$ok"
+			ok_set "$host" "$stable_rounds"
 		fi
 	else
 		# 不是稳定轮：连续稳定计数归零（缩池要求"连续" SHRINK_ROUNDS 个稳定轮）
-		ok_set "$h" 0
-		[ -n "$cur" ] && log "$h: current $cur unreachable, scan pool ($(wcount "$(pool_get "$h")"))"
-		[ -n "$cur" ] && { sc_upd "$h" "$cur" fail; }
-		found=""
-		for ip in $(pool_get "$h"); do
-			[ "$ip" = "$cur" ] && continue
-			probed=$((probed + 1))
-			if probe "$h" "$u" "$ip" && { probe "$h" "$u" "$ip"; }; then
-				found=$ip; sc_upd "$h" "$ip" ok "$P_MS"; break
+		ok_set "$host" 0
+		[ -n "$current_ip" ] && log "$host: current $current_ip unreachable, scan pool ($(wcount "$(pool_get "$host")"))"
+		[ -n "$current_ip" ] && { sc_upd "$host" "$current_ip" fail; }
+		found_ip=""
+		for ip in $(pool_get "$host"); do
+			[ "$ip" = "$current_ip" ] && continue
+			probed_count=$((probed_count + 1))
+			if probe "$host" "$probe_url" "$ip" && { probe "$host" "$probe_url" "$ip"; }; then
+				found_ip=$ip; sc_upd "$host" "$ip" ok "$probe_ms"; break
 			fi
-			sc_upd "$h" "$ip" fail
+			sc_upd "$host" "$ip" fail
 		done
 		# 池全废才问 DoH：它给的是另一批边缘节点，顺带喂给奖惩机制。
 		# 池 ≤ POOL_MULTI_MAX 时用多源（腾讯/阿里随机顺序）：第一个源给出的地址里只要
-		# 有一个可用（found 非空）就不再请求第二个源；两个源都问了仍全不通时，
-		# 两边的应答都记进 doh 交给 pool_expand。
+		# 有一个可用（found_ip 非空）就不再请求第二个源；两个源都问了仍全不通时，
+		# 两边的应答都记进 doh_ips 交给 pool_expand。
 		# 两个源返回完全一样的 IP 且池 > DUP_RETRY_POOL_MIN：向先请求的源再请求一次。
-		doh=""
-		tried=""
-		if [ -z "$found" ]; then
-			_pc=$(wcount "$(pool_get "$h")")
-			_first_src=""; _first_ans=""; _second_ans=""; _qn=0
-			for src in $(doh_sources "$_pc"); do
-				ans="$(doh_query "$src" "$h")"
-				_qn=$((_qn + 1))
-				if [ "$_qn" = 1 ]; then
-					_first_src="$src"; _first_ans="$ans"
+		doh_ips=""
+		tried_ips=""
+		if [ -z "$found_ip" ]; then
+			pool_count=$(wcount "$(pool_get "$host")")
+			first_source=""; first_answer=""; second_answer=""; query_index=0
+			for source in $(doh_sources "$pool_count"); do
+				answer="$(doh_query "$source" "$host")"
+				query_index=$((query_index + 1))
+				if [ "$query_index" = 1 ]; then
+					first_source="$source"; first_answer="$answer"
 				else
-					_second_ans="$ans"
+					second_answer="$answer"
 				fi
-				[ -z "$ans" ] && continue
-				doh="${doh:+$doh }$ans"
-				try_doh_ips "$h" "$u" "$ans" && break
+				[ -z "$answer" ] && continue
+				doh_ips="${doh_ips:+$doh_ips }$answer"
+				try_doh_ips "$host" "$probe_url" "$answer" && break
 			done
-			if [ -z "$found" ] && [ -n "$_second_ans" ] && [ "$_pc" -gt "$DUP_RETRY_POOL_MIN" ] \
-				&& same_ips "$_first_ans" "$_second_ans"; then
-				ans="$(doh_query "$_first_src" "$h")"
-				if [ -n "$ans" ]; then
-					doh="${doh:+$doh }$ans"
-					try_doh_ips "$h" "$u" "$ans"
+			if [ -z "$found_ip" ] && [ -n "$second_answer" ] && [ "$pool_count" -gt "$DUP_RETRY_POOL_MIN" ] \
+				&& same_ips "$first_answer" "$second_answer"; then
+				answer="$(doh_query "$first_source" "$host")"
+				if [ -n "$answer" ]; then
+					doh_ips="${doh_ips:+$doh_ips }$answer"
+					try_doh_ips "$host" "$probe_url" "$answer"
 				fi
 			fi
 		fi
 
-		if [ -n "$found" ]; then
-			sc_add "$h" "$found"
-			sc_upd "$h" "$found" ok "$P_MS"
-			state_set "$h" "$found"
-			dirty=1; cur=$found
-			fail_set "$h" 0
-			iv_step "$h" switch
-			vol_bump "$h"
-			log "pinned $h -> $found"
-			status_pending=pinned
-			pool_expand "$h" "$doh"
-			pool_prune_overflow "$h"
+		if [ -n "$found_ip" ]; then
+			sc_add "$host" "$found_ip"
+			sc_upd "$host" "$found_ip" ok "$probe_ms"
+			state_set "$host" "$found_ip"
+			hosts_dirty=1; current_ip=$found_ip
+			fail_set "$host" 0
+			iv_step "$host" switch
+			vol_bump "$host"
+			log "pinned $host -> $found_ip"
+			pending_status=pinned
+			pool_expand "$host" "$doh_ips"
+			pool_prune_overflow "$host"
 		else
-			n=$(( $(fail_get "$h") + 1 ))
-			iv_step "$h" fail
-			if [ "$n" -ge "$FAIL_ROUNDS" ]; then
+			count=$(( $(fail_get "$host") + 1 ))
+			iv_step "$host" fail
+			if [ "$count" -ge "$FAIL_ROUNDS" ]; then
 				# 继续指着一个死 IP 比回落到上游更糟：只解绑这一个域名
-				echo $(( NOW + BACKOFF )) > "$SKIPDIR/$h" 2>/dev/null
-				state_del "$h"
-				dirty=1
-				log "ALL-FAIL $h after $n rounds: unpinned, fallback upstream; backoff ${BACKOFF}s"
-				status_pending=unpinned
-				fail_set "$h" 0
+				echo $(( NOW + BACKOFF )) > "$SKIPDIR/$host" 2>/dev/null
+				state_del "$host"
+				hosts_dirty=1
+				log "ALL-FAIL $host after $count rounds: unpinned, fallback upstream; backoff ${BACKOFF}s"
+				pending_status=unpinned
+				fail_set "$host" 0
 			else
-				fail_set "$h" "$n"
-				log "$h: all candidates failed ($n/$FAIL_ROUNDS), keep pinned $cur (tried $probed)"
-				status_pending=failing
-				FAIL_N=$n
+				fail_set "$host" "$count"
+				log "$host: all candidates failed ($count/$FAIL_ROUNDS), keep pinned $current_ip (tried $probed_count)"
+				pending_status=failing
+				pending_fail_rounds=$count
 			fi
 			# 全不通更要换一批：满额先轮换（砍最差一半）再补，否则池满会卡死
-			pool_rotate "$h"
-			pool_expand "$h" "$doh"
-			pool_prune_overflow "$h"
+			pool_rotate "$host"
+			pool_expand "$host" "$doh_ips"
+			pool_prune_overflow "$host"
 		fi
 	fi
 
 	# ② 评分轮：测速 → 打分 → 淘汰 → 重排（→ 择优）
-	[ "$score_now" = 1 ] && score_maintain "$h" "$u" "$mu"
-	[ -n "$OPT_NEW" ] && cur=$OPT_NEW
+	[ "$is_score_round" = 1 ] && score_maintain "$host" "$probe_url" "$measure_url"
+	[ -n "$optimize_new_ip" ] && current_ip=$optimize_new_ip
 
 	# ③ 出状态 + 排下一次
-	case "$status_pending" in
-		pinned)   status_emit "$h" pinned "$cur" 0 0 ;;
-		failing)  status_emit "$h" failing "$cur" "$FAIL_N" "$probed" ;;
-		unpinned) status_emit "$h" unpinned "" 0 0 ;;
+	case "$pending_status" in
+		pinned)   status_emit "$host" pinned "$current_ip" 0 0 ;;
+		failing)  status_emit "$host" failing "$current_ip" "$pending_fail_rounds" "$probed_count" ;;
+		unpinned) status_emit "$host" unpinned "" 0 0 ;;
 	esac
-	sched_next "$h"
+	sched_next "$host"
 }
 
 # ---- 前置：锁、静默、有网 ----
@@ -1104,23 +1104,23 @@ round_one() { # host probe_url [measure_url]
 # 残留锁：进程被强杀会留下目录，之后所有运行都直接退出（"脚本再也不干活"）。
 # busybox 没有 stat 读不了目录 mtime，时间戳写进 $LOCK/ts；超 10 分钟视为残留。
 if [ -d "$LOCK" ]; then
-	_t=$(cat "$LOCK/ts" 2>/dev/null)
-	_t=$(num "$_t" 0)
-	[ "$_t" -eq 0 ] && _t=$(date +%s)
-	[ $(( $(date +%s) - _t )) -gt 600 ] && rm -rf "$LOCK" 2>/dev/null
+	lock_timestamp=$(cat "$LOCK/ts" 2>/dev/null)
+	lock_timestamp=$(num "$lock_timestamp" 0)
+	[ "$lock_timestamp" -eq 0 ] && lock_timestamp=$(date +%s)
+	[ $(( $(date +%sample_value) - lock_timestamp )) -gt 600 ] && rm -rf "$LOCK" 2>/dev/null
 fi
 mkdir "$LOCK" 2>/dev/null && { date +%s > "$LOCK/ts" 2>/dev/null; } || exit 0
 trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM HUP
 
 # 夜间静默（默认关；需要"整夜零周期流量"时设 EDNS_NIGHT_QUIET=00-07，见 rules.md §6.2）
 if [ -n "$NIGHT_QUIET" ]; then
-	h="$(date +%H)"
-	lo=${NIGHT_QUIET%-*}; hi=${NIGHT_QUIET#*-}
-	lo=$(num "$lo" 0); hi=$(num "$hi" 0)
-	if [ "$lo" -le "$hi" ]; then
-		[ "$h" -ge "$lo" ] && [ "$h" -le "$hi" ] && exit 0
+	host="$(date +%H)"
+	quiet_start_hour=${NIGHT_QUIET%-*}; quiet_end_hour=${NIGHT_QUIET#*-}
+	quiet_start_hour=$(num "$quiet_start_hour" 0); quiet_end_hour=$(num "$quiet_end_hour" 0)
+	if [ "$quiet_start_hour" -le "$quiet_end_hour" ]; then
+		[ "$host" -ge "$quiet_start_hour" ] && [ "$host" -le "$quiet_end_hour" ] && exit 0
 	else
-		{ [ "$h" -ge "$lo" ] || [ "$h" -le "$hi" ]; } && exit 0
+		{ [ "$host" -ge "$quiet_start_hour" ] || [ "$host" -le "$quiet_end_hour" ]; } && exit 0
 	fi
 fi
 
@@ -1164,7 +1164,7 @@ mkdir -p "$SCOREDIR" "$ROUNDDIR" "$SCHEDDIR" "$IVDIR" "$CURSORDIR" "$VOLDIR" "$S
 rm -f "$STATE.tmp" "$HOSTS.tmp" "$POOL.tmp" "$STATUS.tmp"
 : > "$STATUS.tmp"
 
-dirty=0
+hosts_dirty=0
 
 while IFS='|' read -r host url cands murl; do
 	case "$host" in ''|\#*) continue ;; esac
@@ -1177,24 +1177,24 @@ while IFS='|' read -r host url cands murl; do
 
 	# 首次见到：用 conf 候选播种；超过 SEED_MAX 只取前几个，超出 POOL_MAX 的交给溢出规则
 	if [ -z "$(pool_get "$host")" ]; then
-		seed=$(printf '%s\n' $cands | head -n "$SEED_MAX" | tr '\n' ' ')
-		seed=$(echo $seed)
-		pool_set "$host" "$seed"
-		for ip in $seed; do sc_add "$host" "$ip"; done
-		log "pool seeded $host ($(wcount "$seed") ip)"
-		say "pool seeded $host ($(wcount "$seed") ip)"
+		seed_list=$(printf '%s\n' $cands | head -n "$SEED_MAX" | tr '\n' ' ')
+		seed_list=$(echo $seed_list)
+		pool_set "$host" "$seed_list"
+		for ip in $seed_list; do sc_add "$host" "$ip"; done
+		log "pool seeded $host ($(wcount "$seed_list") ip)"
+		say "pool seeded $host ($(wcount "$seed_list") ip)"
 	fi
 	[ -f "$IVDIR/$host" ] || echo "$IV_INIT" > "$IVDIR/$host"
 	sc_sync "$host" 2>/dev/null
 
 	# 退避期不探测：面板保持「直连」，这是退避的语义，不是"此刻刚探过"
-	skipf="$SKIPDIR/$host"
-	t=$(cat "$skipf" 2>/dev/null)
-	if [ -n "$t" ] && [ "$NOW" -lt "$(num "$t" 0)" ]; then
+	skip_file="$SKIPDIR/$host"
+	timestamp=$(cat "$skip_file" 2>/dev/null)
+	if [ -n "$timestamp" ] && [ "$NOW" -lt "$(num "$timestamp" 0)" ]; then
 		status_emit "$host" unpinned "" 0 0
 		continue
 	fi
-	[ -n "$t" ] && rm -f "$skipf" 2>/dev/null
+	[ -n "$timestamp" ] && rm -f "$skip_file" 2>/dev/null
 
 	# 节拍：没到点就回放上一轮状态，不动 hosts、不探测
 	sched_due "$host" || { status_replay "$host"; continue; }
@@ -1208,25 +1208,25 @@ mv "$STATUS.tmp" "$STATUS"
 # 清理 conf 里已删除的域名
 if [ -s "$STATE" ]; then
 	cp "$STATE" "$STATE.scan"
-	while read -r h ip; do
-		[ -z "$h" ] && continue
-		if ! grep -q "^$h|" "$CONF" 2>/dev/null; then
-			state_del "$h"; dirty=1
-			rm -f "$OKDIR/$h"
-			log "unpinned $h (removed from conf)"
+	while read -r host ip; do
+		[ -z "$host" ] && continue
+		if ! grep -q "^$host|" "$CONF" 2>/dev/null; then
+			state_del "$host"; hosts_dirty=1
+			rm -f "$OKDIR/$host"
+			log "unpinned $host (removed from conf)"
 		fi
 	done < "$STATE.scan"
 	rm -f "$STATE.scan"
 fi
 if [ -s "$POOL" ]; then
 	cp "$POOL" "$POOL.scan"
-	while read -r h rest; do
-		[ -z "$h" ] && continue
-		if ! grep -q "^$h|" "$CONF" 2>/dev/null; then
-			pool_set "$h" ""
-			rm -f "$FAILDIR/$h" "$SKIPDIR/$h" "$OKDIR/$h" "$SCOREDIR/$h" "$SCHEDDIR/$h" \
-				"$IVDIR/$h" "$ROUNDDIR/$h" "$CURSORDIR/$h" "$VOLDIR/$h" "$STDIR/$h"
-			log "pool dropped $h (removed from conf)"
+	while read -r host second_field; do
+		[ -z "$host" ] && continue
+		if ! grep -q "^$host|" "$CONF" 2>/dev/null; then
+			pool_set "$host" ""
+			rm -f "$FAILDIR/$host" "$SKIPDIR/$host" "$OKDIR/$host" "$SCOREDIR/$host" "$SCHEDDIR/$host" \
+				"$IVDIR/$host" "$ROUNDDIR/$host" "$CURSORDIR/$host" "$VOLDIR/$host" "$STDIR/$host"
+			log "pool dropped $host (removed from conf)"
 		fi
 	done < "$POOL.scan"
 	rm -f "$POOL.scan"
@@ -1235,15 +1235,15 @@ fi
 # hosts 与 state/pool 不一致时重建（防手工改文件造成漂移）
 # 期望内容 = 每个已钉住域名 × 池内全部 IP，按排序后集合比较（顺序不敏感）
 if [ -s "$STATE" ]; then
-	_exp="$(hosts_lines | sort)"
-	_act="$(awk 'NF == 2' "$HOSTS" 2>/dev/null | sort)"
-	if [ "$_exp" != "$_act" ]; then
-		dirty=1
+	expected_hosts="$(hosts_lines | sort)"
+	actual_hosts="$(awk 'NF == 2' "$HOSTS" 2>/dev/null | sort)"
+	if [ "$expected_hosts" != "$actual_hosts" ]; then
+		hosts_dirty=1
 		log "hosts/pool mismatch: hosts drift detected"
 	fi
 fi
 
-if [ "$dirty" = 1 ]; then
+if [ "$hosts_dirty" = 1 ]; then
 	rebuild_hosts
 	log "hosts rebuilt"
 fi

@@ -955,6 +955,15 @@ printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' 
 **客户端侧还有三个隐形坑**（第二个解析器绕过钉住、加速器的 DNS 优选覆盖、IPv6 DNS 白等 2 秒），
 以及故障注入测试和回滚命令，见 `reference/dns-pin.md`。
 
+### 替代实现：EdgeDNS（评分 + 多 A）
+
+`scripts/edge-dns.sh` 是同一问题的另一套实现：按「延迟 30% + 速度 70%」给池内每个地址打分并择优，
+已钉住域名把池内**全部地址**写成多条 A 记录（客户端在 TCP 层自行回退），节拍按域名自适应（60–1800 s），
+状态行字段为 `sc`/`iv`/`po`/`v`。**同一台路由器上只跑其中一套**，切换时先注释掉旧脚本的 crontab 行。
+部署命令、状态行契约、与 `dns-pin.sh` 的差异、共存与回滚注意见 `reference/edge-dns.md`；
+示例配置见 `scripts/edge-dns.conf.example` 与 `scripts/edge-dns.env.example`（现场改路径写 `/etc/edge-dns.env`，不要改脚本默认值）。
+监控面板两套字段都兼容：详情页池大小读 `p` 或 `po`，更换次数读 `ch`（`X 次/天`）或 `v`（近 1 小时，`X 次/时`）。
+
 ## 第 12 步（可选）：现场卫生——把"装过但没用"的东西收掉
 
 一台跑了大半年的路由器，真正拖后腿的往往不是主链路，是这些沉积物。**每一条都只读就能查，删之前先看一眼。**

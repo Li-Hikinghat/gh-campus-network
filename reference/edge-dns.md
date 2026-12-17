@@ -1,0 +1,112 @@
+# EdgeDNS：评分机制 + 多 A 钉住
+
+> 配套脚本：`scripts/edge-dns.sh`，示例配置：`scripts/edge-dns.conf.example`、`scripts/edge-dns.env.example`。
+> 本文描述的是 `scripts/dns-pin.sh` 之外的**另一套** DNS 钉住实现，两者目的相同（把域名钉到能通的边缘 IP），
+> 但选路策略、状态字段和落盘文件都不同。**同一台路由器上只跑其中一套**。
+
+## 1. 与 dns-pin 的差别
+
+| 维度 | `dns-pin.sh` | `edge-dns.sh` |
+| --- | --- | --- |
+| 选路依据 | 可达性优先，池按「不通 +2 / 稳定 -1」奖惩 | 每个地址按「延迟 30% + 速度 70%」打分，按分排序择优 |
+| hosts 写法 | 每个域名只写当前钉住的一个地址 | 已钉住域名把池内**全部地址**写成多条 A 记录（multi-A），由客户端在 TCP 层自行回退 |
+| 池大小 | 2–8 | 2–16（`EDNS_POOL_MAX`，现场可调小） |
+| 节拍 | 固定随机 120–360 s | 每域名自适应 60–1800 s（稳定变慢、切换变快、全不通最快） |
+| 测速 | 无 | 每评分轮抽样测速（`--range` 取 16 KB，<512 B 记 0；可配独立测速 URL） |
+| 状态字段 | `p` / `ch` / `ct` | `sc` / `iv` / `po` / `v` |
+| 运行期目录 | `/tmp/dns-pin-*` | `/tmp/edge-dns/`（`score`/`round`/`sched`/`iv`/`vol`/`st` 等） |
+| 状态文件 | `/tmp/dns-pin.status` | `EDNS_STATUS`（默认 `/tmp/edge-dns.status`） |
+
+两者**状态行前 5 个字段相同**（`h`/`st`/`ip`/`n`/`c`），监控面板采集器只做字符串拼接，所以都能直接接面板；
+详情页对两套字段做了兼容：池大小读 `p` 或 `po`，更换次数读 `ch`（累计，显示 `X 次/天`）或 `v`（近 1 小时切换次数，显示 `X 次/时`）。
+
+## 2. 评分规则
+
+- **原始分** = 0.30 × 延迟分 + 0.70 × 速度分
+  - 延迟分：≤80 ms 满分、≥1200 ms 零分，线性插值；
+  - 速度分：8–800 KB/s 对数插值；响应 <512 B 时速度记 0。
+- **分组赋分**：池 ≥7 时按名次赋分（好组 100→30，差组 20→0）；池 <7 时用绝对分，有超时记录的封顶 20；
+  「未测速且无超时」给中性分 65，不参与排名。
+- **测点老化**：测点 1800 s 过期后向 50 收敛；连续成功 ≥3 轮后超时记录逐轮衰减。
+- **淘汰规则 1**：每 3 轮打分一次，淘汰「有超时记录 且 速度排名后 50%」的地址（跳过当前钉住地址）。
+- **修剪规则 2**：池 > `EDNS_POOL_MAX` 时按评分末尾淘汰；若「无超时记录占多数」只淘汰全部有超时记录的再补删末尾若干个，
+  两种分支都跳过当前钉住地址。
+- **测速失败**：连续 `EDNS_MEAS_FAIL_MAX` 次（默认 3）按记一次超时处理并清零，避免「能探测、测不完」的慢地址永远赖在池里。
+- **失败回落**：当前地址不通 → 按评分顺序扫池（短路）→ 池全废才问 DoH（腾讯 / 阿里双源，随机顺序）→ 连续 3 轮全不通解绑 + 退避。
+
+规则总表与实现细节以 `scripts/edge-dns.sh` 头部注释为准；本仓库只同步脚本与配置样例，不复制上游规则文档。
+
+## 3. 多 A（multi-A）行为
+
+- `rebuild_hosts` 把 `/etc/edge-dns.state` 里每个已钉住域名对应的**池内全部地址**逐行写入 hosts；
+- `dnsmasq` 一次应答返回全部 A 记录，**按查询轮转顺序**（dnsmasq 2.85 实测：无优先级字段，轮转顺序不可控）；
+- hosts TTL=0，`kill -HUP $(pidof dnsmasq)` 生效；新增域名可能被旧缓存压住，校验失败时 `restart` 兜底；
+- 漂移检测按「期望集合 vs 实际集合」排序后比较（顺序不敏感），任何一条 A 缺失都会触发重建；
+- 解绑 / 退避期不写 hosts → 自动回落上游解析。
+
+**客户端差异**：浏览器等会自行尝试后续 A 记录；`curl` 只连第一条 A 记录，不回退。所以 multi-A 只对「会回退的客户端」有效，
+评估时需按客户端行为分别统计（首地址 vs 任一地址）。
+
+## 4. 状态行契约
+
+`$EDNS_STATUS` 每行一个 JSON，前 5 个字段顺序固定，新增字段只追加在末尾：
+
+```json
+{"h":"<域名>","st":"pinned|failing|unpinned|silent","ip":"<当前地址>","n":<连续失败轮数>,"c":<本轮实探数>,"sc":<决策分>,"iv":<当前节拍秒>,"po":<池大小>,"v":<近1小时切换次数>,"ts":<时刻>}
+```
+
+- `sc`：当前地址决策分（0–100；负数表示该域名当前不评分）；
+- `iv`：该域名当前探测间隔；
+- `po`：池内地址数；
+- `v`：最近 1 小时窗口内的切换次数（`/tmp/edge-dns/vol/<host>`，重启归零）。
+
+## 5. 部署
+
+```sh
+cp scripts/edge-dns.sh /usr/libexec/edge-dns.sh && chmod 755 /usr/libexec/edge-dns.sh
+cp scripts/edge-dns.conf.example /etc/edge-dns.conf      # 按 §1 的判定结果填种子候选
+touch /etc/edge-dns.hosts /etc/edge-dns.state /etc/edge-dns.pool
+uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/edge-dns.hosts'
+uci commit dhcp
+/etc/init.d/dnsmasq reload
+echo '* * * * * /usr/libexec/edge-dns.sh' >> /etc/crontabs/root
+/etc/init.d/cron restart
+EDNS_DRY=1 /usr/libexec/edge-dns.sh    # 干跑：落点前移到 /tmp/edge-dns/dry，不碰线上
+/usr/libexec/edge-dns.sh               # 实跑
+```
+
+**现场路径与默认值不同时不要改脚本**：写 `/etc/edge-dns.env`，脚本启动会 source 它。
+例如沿用现场已有的 `/etc/wb-pin.*` 文件名：
+
+```sh
+printf '%s\n' 'EDNS_CONF=/etc/wb-pin.conf' 'EDNS_STATE=/etc/wb-pin.state' \
+  'EDNS_HOSTS=/etc/wb-pin.hosts' 'EDNS_POOL=/etc/wb-pin.pool' \
+  'EDNS_STATUS=/tmp/dns-pin.status' > /etc/edge-dns.env
+```
+
+注意：`EDNS_STATUS` 若指向旧状态文件，面板无需改配置即可读到新数据，但字段含义按 §4 的 `po`/`v` 解释。
+
+**与 dns-pin 共存注意**：
+
+1. 同一域名不能同时被两套脚本写 hosts；切换时先注释掉 crontab 里旧脚本那一行，再启用新脚本；
+2. 两套脚本的 state / hosts / pool 文件不要共用（字段格式不同，共用会互相破坏）；
+3. 旧脚本与旧配置切换前先备份，回滚就是把 crontab 改回去并恢复备份文件。
+
+## 6. 验证
+
+```sh
+cat /tmp/edge-dns.status                 # 每行一个域名：st / ip / sc / iv / po / v / ts
+awk 'NF==2' /etc/edge-dns.hosts | sort  # 多 A：同一域名应有多行
+nslookup <域名> 127.0.0.1               # 应返回池内全部地址
+tail -n 30 /tmp/edge-dns.log            # 评分、淘汰、切换、DoH 记录
+```
+
+面板：`/monitor/` 的 DNS 钉住卡与详情页（`detail.html`）直接读取状态行；详情页「当前IP池大小」读 `po`，
+「IP更换」在 edge-dns 模式下显示近 1 小时切换次数（`X 次/时`）。
+
+## 7. 已知边界
+
+- **域名级（SNI）封锁**下换地址无效，钉住是负功——放进来之前先按 `reference/dns-pin.md` §1 判封锁层级；
+- 测速与探测默认共用 `/robots.txt`，小响应域名（<512 B）速度分恒 0，速度维度失效，需要时在配置第 4 段配独立测速 URL；
+- dnsmasq 多 A 轮转顺序不可控，慢地址会拖慢轮转到它的请求，只能靠评分淘汰；
+- 状态行没有累计更换次数（只有近 1 小时窗口计数），面板不显示 `X 次/天`。

@@ -83,7 +83,7 @@
 
 ## 6. 参考资料
 
-[探测间隔与实测记录](reference/probe-cadence.md) · [DNS 配置示例](scripts/dns-pin.conf.example) · [OpenWrt](https://openwrt.org/) · [ImmortalWrt](https://immortalwrt.org/) · [UA3F](https://github.com/SunBK201/UA3F)
+[探测间隔与实测记录](reference/probe-cadence.md) · [DNS 配置示例](scripts/dns-pin.conf.example) · [EdgeDNS（评分 + 多 A）](reference/edge-dns.md) · [OpenWrt](https://openwrt.org/) · [ImmortalWrt](https://immortalwrt.org/) · [UA3F](https://github.com/SunBK201/UA3F)
 
 ## 7. 安全与合规
 

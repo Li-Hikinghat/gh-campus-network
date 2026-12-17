@@ -100,7 +100,7 @@
   <code>直连</code> 已解除钉住，回落上游解析并退避 10 分钟；
   <code>静默</code> 夜间静默（00:00–07:59）或无网静默，本轮未探测，已钉住的 hosts 保持不变。<br>
   合并行按服务或主域（eTLD+1）分组；详情页保留每个子域各自的 IP 与状态，卡片页只显示合并后的名称与最差状态。<br>
-  <code>当前IP池大小</code> 该域名可切换的候选地址数（含当前钉住地址）；<code>IP更换</code> 本次开机以来平均每天的 IP 更换次数（X 次/天），悬停可看累计次数与最近更换 / 首次钉住时间。
+  <code>当前IP池大小</code> 该域名可切换的候选地址数（含当前钉住地址）；<code>IP更换</code> 本次开机以来平均每天的 IP 更换次数（X 次/天），悬停可看累计次数与最近更换 / 首次钉住时间；edge-dns 模式下显示近 1 小时切换次数（X 次/时）。
 </div>
 
 <script>
@@ -282,16 +282,25 @@ function render(list, now) {
       c[1].className = 'st ' + sev(st);
       if (c[1].title !== stateTitle(p)) c[1].title = stateTitle(p);
       setText(c[2], (p.ip || '').trim() || '—');
-      const psz = (p.p === undefined || p.p === null || p.p === '') ? null : (+p.p || 0);
+      // 池大小：旧 dns-pin 写 p；edge-dns 写 po
+      const pszRaw = (p.p !== undefined && p.p !== null && p.p !== '') ? p.p
+                   : ((p.po !== undefined && p.po !== null && p.po !== '') ? p.po : null);
+      const psz = pszRaw === null ? null : (+pszRaw || 0);
       setText(c[3], psz === null ? '—' : psz);
       if (c[3].title !== '当前 IP 池内候选地址数（含当前钉住地址）') c[3].title = '当前 IP 池内候选地址数（含当前钉住地址）';
-      const ch = (p.ch === undefined || p.ch === null || p.ch === '') ? null : (+p.ch || 0);
+      // IP 更换：旧 dns-pin 写 ch(累计次数)/ct(最近更换或首次钉住时刻)；edge-dns 写 v(近 1 小时切换次数)
+      const legacyCh = (p.ch !== undefined && p.ch !== null && p.ch !== '');
+      const ch = legacyCh ? (+p.ch || 0)
+                 : ((p.v !== undefined && p.v !== null && p.v !== '') ? (+p.v || 0) : null);
       const ct = +p.ct || 0;
-      setText(c[4], fmtChangeRate(ch, upSec));
+      setText(c[4], legacyCh ? fmtChangeRate(ch, upSec)
+                 : (ch === null ? '—' : (ch > 0 ? ch + ' 次/时' : '0 次/时')));
       const days = Math.max((+upSec || 0) / 86400, 1);
-      const chTitle = ch === null ? ''
-        : (ct ? (ch > 0 ? '最近更换：' : '首次钉住：') + timeText(ct) + '；' : '')
-          + '累计 ' + ch + ' 次 / 运行 ' + days.toFixed(1) + ' 天';
+      const chTitle = legacyCh
+        ? (ch === null ? ''
+            : (ct ? (ch > 0 ? '最近更换：' : '首次钉住：') + timeText(ct) + '；' : '')
+              + '累计 ' + ch + ' 次 / 运行 ' + days.toFixed(1) + ' 天')
+        : (ch === null ? '' : '近 1 小时切换 ' + ch + ' 次（edge-dns vol 计数）');
       if (c[4].title !== chTitle) c[4].title = chTitle;
       setText(c[5], timeText(+p.ts || 0));
     }

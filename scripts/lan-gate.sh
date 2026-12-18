@@ -1,12 +1,12 @@
 #!/bin/sh
 # 只管理路由型 LAN 的出站权限。由 campus-guard、disguise-gate 和认证服务共用。
 # 两份独立的内核许可。任何一方停更，数据包都不能靠上次的放行状态出网。
-LG_AUTH=GH_CAMPUS_AUTH
-LG_READY=GH_LAN_READY
-LG_PANEL=GH_LAN_PANEL
+LG_AUTH=LAN_GATE_AUTH
+LG_READY=LAN_GATE_READY
+LG_PANEL=LAN_GATE_PANEL
 LG_PORT=18081
-LG_HOLD=/tmp/gh-lan-installing
-LG_EPOCH=/tmp/gh-lan-revoked
+LG_HOLD=/tmp/lan-gate-installing
+LG_EPOCH=/tmp/lan-gate-revoked
 
 lg_device() {
     ubus call "network.interface.$1" status 2>/dev/null |
@@ -65,7 +65,7 @@ lg_can_auth() {
 lg_publish() {
     if [ "$1" = 204 ] && [ -n "$2" ] && [ -n "$3" ] && lg_can_auth && lg_lan &&
        [ "$2" = "$(lg_uplink)" ] && [ "$3" = "$(cat "$LG_EPOCH" 2>/dev/null)" ] &&
-       printf '%s\n' "$2" > /tmp/gh-lan-uplink &&
+       printf '%s\n' "$2" > /tmp/lan-gate-uplink &&
        ipset add "$LG_AUTH" "$LG_NET" timeout 40 -exist &&
        [ "$3" = "$(cat "$LG_EPOCH" 2>/dev/null)" ] && lg_can_auth; then
         return 0
@@ -77,7 +77,7 @@ lg_publish() {
 lg_authorized() {
     local current
     lg_can_auth && [ -n "$LG_IP" ] && current=$(lg_uplink) &&
-        [ "$current" = "$(cat /tmp/gh-lan-uplink 2>/dev/null)" ] &&
+        [ "$current" = "$(cat /tmp/lan-gate-uplink 2>/dev/null)" ] &&
         ipset test "$LG_AUTH" "$LG_IP" >/dev/null 2>&1
 }
 
@@ -97,7 +97,7 @@ lg_hold_rule() {
     if [ "$table" = raw ]; then
         set -- "$@" -m addrtype ! --dst-type LOCAL,BROADCAST
     fi
-    iptables -t "$table" "$action" "$hook" "$@" -m comment --comment GH_LAN_HOLD -j DROP
+    iptables -t "$table" "$action" "$hook" "$@" -m comment --comment LAN_GATE_HOLD -j DROP
 }
 
 lg_block() {
@@ -153,11 +153,11 @@ lg_check() {
         ip6tables -C FORWARD -i "$LG_IF" -j DROP 2>/dev/null &&
             ip6tables -t raw -C PREROUTING -i "$LG_IF" ! -d ff02::/16 -m addrtype ! --dst-type LOCAL -j DROP 2>/dev/null || return 1
     fi
-    iptables -t raw -C PREROUTING -i "$LG_IF" -j GH_LAN_IN 2>/dev/null &&
-        iptables -t raw -C GH_LAN_IN -j DROP 2>/dev/null &&
-        iptables -C FORWARD -i "$LG_IF" -j GH_LAN_FWD 2>/dev/null &&
-        iptables -C INPUT -i "$LG_IF" -m addrtype ! --dst-type LOCAL,BROADCAST -j GH_LAN_FWD 2>/dev/null &&
-        iptables -C GH_LAN_FWD -j DROP 2>/dev/null &&
+    iptables -t raw -C PREROUTING -i "$LG_IF" -j LAN_GATE_IN 2>/dev/null &&
+        iptables -t raw -C LAN_GATE_IN -j DROP 2>/dev/null &&
+        iptables -C FORWARD -i "$LG_IF" -j LAN_GATE_FWD 2>/dev/null &&
+        iptables -C INPUT -i "$LG_IF" -m addrtype ! --dst-type LOCAL,BROADCAST -j LAN_GATE_FWD 2>/dev/null &&
+        iptables -C LAN_GATE_FWD -j DROP 2>/dev/null &&
         ! lg_hold_rule -C filter FORWARD 2>/dev/null &&
         ! lg_hold_rule -C raw PREROUTING 2>/dev/null
 }
@@ -172,10 +172,10 @@ lg_arm() {
         ipset create "$setname" hash:net family inet timeout 40 -exist && ipset flush "$setname" || return 1
     done
     # INPUT 补拦被透明代理接收的非本机数据。真正重定向到本机的包已变为 LOCAL。
-    lg_chain raw GH_LAN_IN && lg_chain filter GH_LAN_FWD &&
-        lg_first filter FORWARD GH_LAN_FWD -i "$LG_IF" -j GH_LAN_FWD &&
-        lg_first filter INPUT GH_LAN_FWD -i "$LG_IF" -m addrtype ! --dst-type LOCAL,BROADCAST -j GH_LAN_FWD &&
-        lg_first raw PREROUTING GH_LAN_IN -i "$LG_IF" -j GH_LAN_IN || return 1
+    lg_chain raw LAN_GATE_IN && lg_chain filter LAN_GATE_FWD &&
+        lg_first filter FORWARD LAN_GATE_FWD -i "$LG_IF" -j LAN_GATE_FWD &&
+        lg_first filter INPUT LAN_GATE_FWD -i "$LG_IF" -m addrtype ! --dst-type LOCAL,BROADCAST -j LAN_GATE_FWD &&
+        lg_first raw PREROUTING LAN_GATE_IN -i "$LG_IF" -j LAN_GATE_IN || return 1
     lg_hold_rule -D raw PREROUTING && lg_hold_rule -D filter FORWARD && lg_check
 }
 
@@ -186,9 +186,9 @@ lg_http() {
 
 lg_panel_ok() {
     local target status age sample now path
-    [ ! -e /tmp/gh-monitor-stopped ] && [ -n "$LG_IP" ] &&
+    [ ! -e /tmp/monitor-stopped ] && [ -n "$LG_IP" ] &&
         [ -s /www/monitor/index.html ] && [ -x /www/cgi-bin/monitor ] &&
-        [ -s /tmp/monitor.json ] && [ -x /usr/libexec/gh-monitor-jump/jump ] || return 1
+        [ -s /tmp/monitor.json ] && [ -x /usr/libexec/monitor-jump/jump ] || return 1
     target="http://$LG_IP/monitor/"
     status=$(lg_http -o /dev/null -w '%{http_code}' "$target") || return 1
     [ "$status" = 200 ] || return 1
@@ -207,7 +207,7 @@ lg_panel_ok() {
 lg_update_panel() {
     # 停用可能发生在 HTTP 自检途中。写入后再次确认，避免覆盖 stop_service 的撤销。
     if lg_panel_ok && lg_redirect && ipset add "$LG_PANEL" "$LG_NET" timeout 25 -exist &&
-       [ ! -e /tmp/gh-monitor-stopped ]; then
+       [ ! -e /tmp/monitor-stopped ]; then
         return 0
     fi
     ipset flush "$LG_PANEL" 2>/dev/null

@@ -1,11 +1,11 @@
 ---
-name: guanghang-campus-network
-description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园网做自动认证与防共享检测（Dr.COM webauth + UA3F）。当用户提到广航校园网、Dr.COM 认证、UA3F 崩溃、路由器认证后断网、内网设备能打开 1.1.1.1:8888 门户页/被人抢认证、或路由器自己有网而所有客户端上不了网（伪装闸门 fail-closed 关闸）时使用。
+name: campus-network
+description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享检测（Dr.COM webauth + UA3F）。当用户提到校园网认证、Dr.COM 认证、UA3F 崩溃、路由器认证后断网、内网设备能打开 1.1.1.1:8888 门户页/被人抢认证、或路由器自己有网而所有客户端上不了网（伪装闸门 fail-closed 关闸）时使用。
 ---
 
-# 广航校园网自动认证（OpenWrt）
+# 校园网自动认证（OpenWrt）
 
-本 skill 是**可执行手册**：面向一台已能 SSH 的 OpenWrt/ImmortalWrt 路由器，把广航校园网的 Dr.COM 认证、UA3F 反检测一次性配好。
+本 skill 是**可执行手册**：面向一台已能 SSH 的 OpenWrt/ImmortalWrt 路由器，把校园网的 Dr.COM 认证、UA3F 反检测一次性配好。
 部署命令、验证、回滚、纪律全在这里；`README.md` 只讲原理、实测结论与踩坑记录；脚本在 `scripts/`。
 
 ## 操作纪律（先读：违反一次就可能让人当场断网）
@@ -28,7 +28,7 @@ description: 在 OpenWrt/ImmortalWrt 上为广航（广州航海学院）校园�
 
 ## 提交纪律（每次 commit 前必做）
 
-**这个仓库是公开的（`github.com/Li-Hikinghat/gh-campus-network`），提交即公开，而且 git 历史不可撤回。** 一次疏忽，真实参数就永久留在 `git log` 里；事后改工作区**没用**，只能重写全部历史 + `force push`，GitHub 上旧对象还可能被缓存。
+**这个仓库是公开的，提交即公开，而且 git 历史不可撤回。** 一次疏忽，真实参数就永久留在 `git log` 里；事后改工作区**没用**，只能重写全部历史 + `force push`，GitHub 上旧对象还可能被缓存。
 
 提交前逐条过：
 
@@ -150,7 +150,7 @@ opkg update 2>&1 | tail -3      # 或 apk update
 
 ## 何时使用
 
-- 用户是广航（广州航海学院）学生，想让路由器/软路由自动登录校园网
+- 用户想让路由器/软路由自动登录校园网
 - 认证成功后路由器断网、或校园网被"多设备检测"限制
 - 每天 00:00 左右掉线一次，怀疑脚本坏了（见第 3 步：正常现象，会自动重登）
 - 内网设备（手机/电脑）能打开 `1.1.1.1:8888` 门户页，担心被别人的账号"抢认证"（第 3 步末）
@@ -579,9 +579,9 @@ IPID 无法改写（内核无 `xt_IPID`/`NET_ACT_PEDIT`），实测每条流随�
 仅支持单个 `lan` 接口的主 IPv4 网段和 `fw3`。需要 `ipset` 的 `hash:net` 超时支持，以及 `iptables` 的 `raw`、`addrtype`、`set` 和 `comment` 模块。系统启用 IPv6 时还需要 `ip6tables`。安装前确认没有绕过防火墙的流量分载或 HNAT。脚本检测到已启用的分载配置或 HNAT 开关会中止，但检测范围不覆盖所有厂商固件。
 
 ```sh
-mkdir -p /usr/libexec/gh-monitor-jump
-cp scripts/monitor-jump.sh /usr/libexec/gh-monitor-jump/jump || exit 1
-chmod 755 /usr/libexec/gh-monitor-jump/jump
+mkdir -p /usr/libexec/monitor-jump
+cp scripts/monitor-jump.sh /usr/libexec/monitor-jump/jump || exit 1
+chmod 755 /usr/libexec/monitor-jump/jump
 cp scripts/disguise-gate.sh   /usr/libexec/disguise-gate.sh
 cp scripts/disguise-gate.init /etc/init.d/disguise-gate
 cp scripts/disguise-gate.dsh  /etc/disguise-gate.dsh
@@ -958,8 +958,8 @@ printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' 
 ### 替代实现：EdgeDNS（评分 + 多 A）
 
 `scripts/edge-dns.sh` 是同一问题的另一套实现：按「延迟 30% + 速度 70%」给池内每个地址打分并择优，
-已钉住域名把池内**全部地址**写成多条 A 记录（客户端在 TCP 层自行回退），节拍按域名自适应（60–1800 s），
-状态行字段为 `sc`/`iv`/`po`/`v`。**同一台路由器上只跑其中一套**，切换时先注释掉旧脚本的 crontab 行。
+已钉住域名把池内**全部地址**写成多条 A 记录（客户端在 TCP 层自行回退），节拍按域名自适应（60–300 s），
+状态行字段为 `sc`/`iv`/`po`/`v`/`ch`/`cv`（`st` 另有 `offline` 无网态）。**同一台路由器上只跑其中一套**，切换时先注释掉旧脚本的 crontab 行。
 部署命令、状态行契约、与 `dns-pin.sh` 的差异、共存与回滚注意见 `reference/edge-dns.md`；
 示例配置见 `scripts/edge-dns.conf.example` 与 `scripts/edge-dns.env.example`（现场改路径写 `/etc/edge-dns.env`，不要改脚本默认值）。
 监控面板两套字段都兼容：详情页池大小读 `p` 或 `po`，更换次数读 `ch`（`X 次/天`）或 `v`（近 1 小时，`X 次/时`）。
@@ -1097,7 +1097,7 @@ logread | grep 'login attempt' | tail -3
 
 - **root 能读，这是协议决定的**。本步只保证"除 root 之外的进程、日志、备份、共享盘"拿不到。
 - **口令里不能有换行**。换行会把 `-K` 配置切成两行、发出半截表单；脚本现在直接拒绝并记 `password contains a newline`，看到这行就是口令里混了换行/粘贴带出的 `\r`。
-- **第三方插件同名风险**：审计里的 `/etc/config/campus-auth-guardian` 属于深澜 ePortal 插件，广航是 Dr.COM（`/eportal/portal/login` 404）。先确认它有没有在跑（`ps w | grep -i guardian`）；**没跑就卸掉**——比加固一个永不成功的配置彻底，但口令照样要换。
+- **第三方插件同名风险**：审计里的 `/etc/config/campus-auth-guardian` 属于深澜 ePortal 插件，该校园网是 Dr.COM（`/eportal/portal/login` 404）。先确认它有没有在跑（`ps w | grep -i guardian`）；**没跑就卸掉**——比加固一个永不成功的配置彻底，但口令照样要换。
 
 ## 第 13 步（可选）：2.4G 做备用出口（手机热点 / 另一台 AP 当备份上行）
 

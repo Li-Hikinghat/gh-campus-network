@@ -3,7 +3,7 @@
 [返回项目首页](README.md) · [历史变更记录](CHANGELOG.md)
 
 ```
-gh-campus-network/
+campus-network/
 ├── README.md                      # 项目概览、整体架构和断网排查
 ├── CHANGELOG.md                   # 历史变更记录
 ├── AGENTS.md                      # AGENT 贡献纪律（文档脱敏 / 提交规范）

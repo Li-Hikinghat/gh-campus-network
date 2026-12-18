@@ -136,6 +136,10 @@ POOL_MULTI_MAX="${EDNS_POOL_MULTI_MAX:-$POOL_MAX}"
 DUP_RETRY_POOL_MIN="${EDNS_DUP_RETRY_POOL_MIN:-3}"
 # 连续几个稳定轮才缩池 1 个（中途出现不通轮则计数归零）
 SHRINK_ROUNDS="${EDNS_SHRINK_ROUNDS:-4}"
+# 客户端侧多 A 池：除当前钉住地址外，只把最近 MULTI_A_MAX_AGE 秒内有过成功探测/测速记录
+# 的池内地址一并写入 hosts（从未成功/只有超时/过期的不下发，避免客户端轮转时拿到坏 IP）。
+# 0 = 不设年龄上限（回退为下发全部池内地址）。
+MULTI_A_MAX_AGE="${EDNS_MULTI_A_MAX_AGE:-3600}"
 
 # ---- 域名变动分（独立于 IP 质量分；只驱动池策略与可观测，不并入 raw/score）----
 # 事件只认"外部强制变动"：故障后找到替代地址 = switch；池全不可达按连续轮数计
@@ -1111,14 +1115,39 @@ reload_dns() {
 	fi
 }
 
-# 已钉住的域名：把池内全部 IP 都写成 A 记录（同域名多行），客户端解析到多条 A 后可自行回退；
-# state 仍记录当前主用 IP，供探测、评分与面板使用
+# 某域名本次应写进 hosts 的地址（一行一个）：当前钉住地址排最前，其后是池内
+# 最近 MULTI_A_MAX_AGE 秒内有过成功探测/测速记录的候选（按池内优先级顺序）。
+# 从未成功、只有超时记录或测点过期的地址不下发，客户端轮转/回退时不会拿到坏 IP。
+hosts_ips_for() { # host current_ip
+	host="$1"; current_ip="$2"
+	echo "$current_ip"
+	pool_ips=$(pool_get "$host")
+	[ -z "$pool_ips" ] && return 0
+	age_limit=$(num "$MULTI_A_MAX_AGE" 3600)
+	score_file=$(sc_file "$host")
+	[ -f "$score_file" ] || return 0
+	awk -v now="$NOW" -v max_age="$age_limit" -v current_ip="$current_ip" -v pool_ips="$pool_ips" '
+		{
+			last_probe_value = $7 + 0
+			if (last_probe_value > 0 && (max_age <= 0 || now - last_probe_value <= max_age)) recent[$1] = 1
+		}
+		END {
+			count = split(pool_ips, items, " ")
+			for (idx = 1; idx <= count; idx++) {
+				ip = items[idx]
+				if (ip == "" || ip == current_ip) continue
+				if (ip in recent) print ip
+			}
+		}
+	' "$score_file" 2>/dev/null
+}
+
+# 已钉住的域名：当前钉住地址 + 近期验证过的池内候选，逐行写成同域名多 A（客户端侧池）。
+# state 仍记录当前主用 IP，供探测、评分与面板使用。
 hosts_lines() {
 	while read -r host ip; do
 		[ -z "$host" ] && continue
-		pool_ips=$(pool_get "$host")
-		[ -z "$pool_ips" ] && pool_ips="$ip"
-		for each_ip in $pool_ips; do echo "$each_ip $host"; done
+		for each_ip in $(hosts_ips_for "$host" "$ip"); do echo "$each_ip $host"; done
 	done < "$STATE"
 }
 
@@ -1137,9 +1166,8 @@ rebuild_hosts() {
 		stable_rounds=1
 		while read -r host ip; do
 			[ -z "$host" ] && continue
-			pool_ips=$(pool_get "$host"); [ -z "$pool_ips" ] && pool_ips="$ip"
 			lookup_output=$(nslookup "$host" 127.0.0.1 2>/dev/null)
-			for each_ip in $pool_ips; do
+			for each_ip in $(hosts_ips_for "$host" "$ip"); do
 				case "$lookup_output" in *"$each_ip"*) ;; *) stable_rounds=0 ;; esac
 			done
 		done < "$STATE"

@@ -79,3 +79,6 @@
   - **变动分口径**：池全不可达第 1 轮 +15、连续第 2 轮起每轮 +20（已钉住域名）；删除「连续全不通解绑 +30」；唯一减分来源是 1 小时半衰期时间衰减。
   - **探测分批冷却**：每批最多 3 个不同 IP，超过时批间真随机冷却 3–7 秒（`EDNS_PROBE_BATCH` / `EDNS_PROBE_COOLDOWN_MIN/MAX`）。
   - 同步 `reference/edge-dns.md`、`scripts/edge-dns.env.example`、`scripts/edge-dns.conf.example` 与脚本内注释。
+- 2026-12-18 **EdgeDNS 同步 v1.1.12：客户端侧多 A 池只下发验证过的地址，当前 IP 排第一**：
+  - `hosts_ips_for()` 输出当前钉住 IP（排第一）+ 池内最近 `EDNS_MULTI_A_MAX_AGE`（默认 3600 s）内有成功探测/测速记录的候选；从未成功/只有超时/过期的地址不下发，避免 dnsmasq 轮转时客户端先拿到坏 IP。
+  - `rebuild_hosts` 校验与漂移检测改用同一期望集合；同步 `reference/edge-dns.md`、`SKILL.md`、`scripts/edge-dns.env.example`。

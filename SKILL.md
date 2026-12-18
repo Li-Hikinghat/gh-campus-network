@@ -958,7 +958,7 @@ printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' 
 ### 替代实现：EdgeDNS（评分 + 多 A）
 
 `scripts/edge-dns.sh` 是同一问题的另一套实现：按「延迟 30% + 速度 70%」给池内每个地址打分并择优，
-已钉住域名把池内**全部地址**写成多条 A 记录（客户端在 TCP 层自行回退），节拍按域名自适应（60–300 s），
+把当前钉住 IP（排第一）+ 近期验证过的池内候选写成多条 A（客户端侧多 A 池；默认只下发 3600 s 内有成功探测/测速记录的地址，坏 IP 不下发），节拍按域名自适应（60–300 s），
 状态行字段为 `sc`/`iv`/`po`/`v`/`ch`/`cv`（`st` 另有 `offline` 无网态）。**同一台路由器上只跑其中一套**，切换时先注释掉旧脚本的 crontab 行。
 部署命令、状态行契约、与 `dns-pin.sh` 的差异、共存与回滚注意见 `reference/edge-dns.md`；
 示例配置见 `scripts/edge-dns.conf.example` 与 `scripts/edge-dns.env.example`（现场改路径写 `/etc/edge-dns.env`，不要改脚本默认值）。

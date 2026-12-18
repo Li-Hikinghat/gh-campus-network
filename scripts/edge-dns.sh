@@ -88,6 +88,16 @@ DOH_ALIYUN="${EDNS_DOH_ALIYUN:-https://dns.alidns.com/resolve}" # 阿里 DoH（�
 
 # ---- 探测 ----
 PROBE_TIMEOUT="${EDNS_PROBE_TIMEOUT:-8}"
+# 探测节流：每批最多探测 EDNS_PROBE_BATCH 个不同 IP；超过一批时，批间冷却
+# [EDNS_PROBE_COOLDOWN_MIN, EDNS_PROBE_COOLDOWN_MAX] 秒（/dev/urandom 真随机）。
+# 一轮内需要探测的 IP 数 ≤ 一批时不触发冷却。
+PROBE_BATCH="${EDNS_PROBE_BATCH:-3}"
+PROBE_COOLDOWN_MIN="${EDNS_PROBE_COOLDOWN_MIN:-3}"
+PROBE_COOLDOWN_MAX="${EDNS_PROBE_COOLDOWN_MAX:-7}"
+# 全池不可达时随机 DoH 搜索：新探测 IP 数上限 = 池大小 × PCT%（达到或超过即停），
+# 连续无新候选应答达 NO_NEW_LIMIT 次即停（防应答重复导致空转）。
+DOH_BUDGET_PCT="${EDNS_DOH_BUDGET_PCT:-60}"
+DOH_NO_NEW_LIMIT="${EDNS_DOH_NO_NEW_LIMIT:-3}"
 MEASURE_TIMEOUT="${EDNS_MEASURE_TIMEOUT:-12}"
 MEASURE_BYTES="${EDNS_MEASURE_BYTES:-16384}"  # 测速取样体积；见 rules.md §2.2
 MEASURE_BATCH="${EDNS_MEASURE_BATCH:-6}"      # 每评分轮最多测速几个 IP
@@ -128,12 +138,14 @@ DUP_RETRY_POOL_MIN="${EDNS_DUP_RETRY_POOL_MIN:-3}"
 SHRINK_ROUNDS="${EDNS_SHRINK_ROUNDS:-4}"
 
 # ---- 域名变动分（独立于 IP 质量分；只驱动池策略与可观测，不并入 raw/score）----
-# 事件只认"外部强制变动"：故障后找到替代地址 = switch；连续全不通解绑 = unpin。
-# 首次钉住与主动择优（opt_switch）都不计入，避免模块自身择优抖动被当成域名在变。
+# 事件只认"外部强制变动"：故障后找到替代地址 = switch；池全不可达按连续轮数计
+# unreach_first / unreach_next（已钉住域名）。首次钉住与主动择优（opt_switch）都不计入，
+# 避免模块自身择优抖动被当成域名在变；连续全不通解绑本身不再额外加分。
 CHURN_ENABLED="${EDNS_CHURN_ENABLED:-1}"                 # 0 = 关闭：全域名按中性档处理
 CHURN_HALF_LIFE="${EDNS_CHURN_HALF_LIFE:-3600}"          # 衰减半衰期（秒）
 CHURN_WEIGHT_SWITCH="${EDNS_CHURN_WEIGHT_SWITCH:-50}"    # 故障后找到替代：+50
-CHURN_WEIGHT_UNPIN="${EDNS_CHURN_WEIGHT_UNPIN:-30}"      # 连续全不通解绑：+30
+CHURN_WEIGHT_UNREACH_1="${EDNS_CHURN_WEIGHT_UNREACH_1:-15}" # 池全不可达第 1 轮：+15
+CHURN_WEIGHT_UNREACH_2="${EDNS_CHURN_WEIGHT_UNREACH_2:-20}" # 连续不可达第 2 轮起：+20
 CHURN_HIGH_ENTER="${EDNS_CHURN_HIGH_ENTER:-60}"          # 进高变档（分）
 CHURN_HIGH_EXIT="${EDNS_CHURN_HIGH_EXIT:-40}"            # 出高变档（滞回）
 CHURN_LOW_ENTER="${EDNS_CHURN_LOW_ENTER:-15}"            # 进低变档（分）
@@ -154,6 +166,7 @@ SWITCH_MARGIN="${EDNS_SWITCH_MARGIN:-10}"  # abs 模式：择优需要领先的�
 RANK_STEP="${EDNS_RANK_STEP:-2}"      # rank 模式：候选要比当前高至少几个名次
 OPT_SWITCH="${EDNS_OPTIMIZE:-1}"      # 1 = 评分轮允许"当前明显更差时"择优换 IP
 OPT_CEIL="${EDNS_OPT_CEIL:-85}"       # 当前分 ≥ 此值就不折腾
+PRUNE_OVER_PCT="${EDNS_PRUNE_OVER_PCT:-80}" # 规则 1 仅在池数量 > POOL_MAX × 此百分比时生效
 
 # ---- 节拍 ----
 IV_MIN="${EDNS_IV_MIN:-60}"      # 最短：每次 cron 唤醒都探
@@ -599,7 +612,7 @@ pool_expand() { # host [已拿到的 DoH 结果] [no_query]
 		[ "$ip" = "$current_ip" ] && continue
 		case " $list " in *" $ip "*) continue ;; esac
 		case " $additions " in *" $ip "*) continue ;; esac
-		# 硬上限 16：扩张不越界。要"换血"走 pool_rotate，超过 16 只可能来自配置播种
+		# 硬上限 16：扩张不越界。超过 16 只可能来自配置播种
 		[ $(( $(wcount "$list") + $(wcount "$additions") )) -ge "$POOL_MAX" ] && break
 		additions="${additions:+$additions }$ip"; count=$((count + 1))
 	done
@@ -620,23 +633,30 @@ pool_shrink() { # 稳定轮 −1，下限 POOL_MIN
 	log "pool shrink $host -$worst_ip -> $(wcount "$(pool_get "$host")")"
 }
 
-# 满额且还要换血（全不通时）：砍掉评分最差的一半，给新地址腾位置。
-# 只封顶不淘汰的话，池满且全死会永久卡住，模块卡在"每轮全不通"。
-pool_rotate() { # host
-	host="$1"; list=$(pool_get "$host"); count=$(wcount "$list")
-	[ "$count" -lt "$POOL_MAX" ] && return 0
-	max_drop_count=$(( count - POOL_MIN )); [ "$max_drop_count" -le 0 ] && return 0
-	drop_ips=$(pool_worst "$host" "$list" score $(( count / 2 )))
-	drop_ips=$(echo $drop_ips)
-	[ -z "$drop_ips" ] && return 0
-	pool_drop_set "$host" "$drop_ips"
-	log "pool rotate $host -[$drop_ips] (full & all dead) -> $(wcount "$(pool_get "$host")")"
+# 把一个新探到可用的地址加入池（用于全池不可达时 DoH 探到的地址）。
+# 池满时先淘汰评分最差的一个旧地址腾位，保证池不超过 POOL_MAX 且新钉住地址在池内。
+pool_add_pinned_ip() { # host ip
+	pin_host="$1"; pin_ip="$2"; pool_list=$(pool_get "$pin_host")
+	case " $pool_list " in *" $pin_ip "*) return 0 ;; esac
+	pool_count=$(wcount "$pool_list")
+	if [ "$pool_count" -ge "$POOL_MAX" ]; then
+		drop_ip=$(echo $(pool_worst "$pin_host" "$pool_list" score 1))
+		[ -z "$drop_ip" ] && drop_ip=$(printf '%s\n' $pool_list | tail -n 1)
+		[ -n "$drop_ip" ] && pool_drop_set "$pin_host" "$drop_ip"
+		pool_list=$(pool_get "$pin_host")
+	fi
+	say "pool add pinned $pin_host +$pin_ip"
+	pool_set "$pin_host" "${pool_list:+$pool_list }$pin_ip"
+	sc_add "$pin_host" "$pin_ip"
 }
 
-# 规则 1（每 SCORE_EVERY 轮）：淘汰「有超时记录 且 速度排名后 50%」的 IP，其余全留
+# 规则 1（每 SCORE_EVERY 轮）：仅当池数量超过池上限的 80% 时，淘汰
+# 「有超时记录 且 速度排名后 50%」的 IP，其余全留
 pool_prune_rule1() {
 	host="$1"; list=$(pool_get "$host"); count=$(wcount "$list")
 	[ "$count" -le 1 ] && return 0
+	prune_pct=$(num "$PRUNE_OVER_PCT" 80)
+	[ $(( count * 100 )) -gt $(( POOL_MAX * prune_pct )) ] || return 0
 	max_drop_count=$(( count - POOL_MIN )); [ "$max_drop_count" -le 0 ] && return 0
 	slow_ips=$(pool_worst "$host" "$list" speed $(( $(pool_cand_count "$host") / 2 )))
 	drop_ips=""
@@ -749,7 +769,7 @@ vol_bump() {
 # ---- 域名变动分（tmpfs）：C ∈ [0,100]，指数衰减 + 分档滞回 + 最短驻留 ----
 # 文件格式：score updated_at first_seen churn_mode pending_mode pending_count
 #   churn_mode ∈ low | neutral | high；未知/新域名从中性起步（行为 = 原现状）
-#   仅记录外部强制变动（故障后换到替代、连续全不通解绑）；首次钉住与主动择优不计入
+#   仅记录外部强制变动（故障后换到替代、池全不可达按连续轮数）；首次钉住与主动择优不计入
 
 churn_path() { echo "$CHURNDIR/$1"; }
 
@@ -779,12 +799,13 @@ churn_mode_get() { # host → low|neutral|high
 	esac
 }
 
-churn_event() { # host switch|unpin
+churn_event() { # host switch|unreach_first|unreach_next
 	[ "$CHURN_ENABLED" = 1 ] || return 0
 	host="$1"; event_type="$2"
 	case "$event_type" in
-		switch) event_weight="$CHURN_WEIGHT_SWITCH" ;;
-		unpin)  event_weight="$CHURN_WEIGHT_UNPIN" ;;
+		switch)        event_weight="$CHURN_WEIGHT_SWITCH" ;;
+		unreach_first) event_weight="$CHURN_WEIGHT_UNREACH_1" ;;
+		unreach_next)  event_weight="$CHURN_WEIGHT_UNREACH_2" ;;
 		*) return 0 ;;
 	esac
 	churn_file=$(churn_path "$host")
@@ -878,7 +899,34 @@ churn_update() { # host → 每轮衰减并判档（滞回 + 驻留），输出�
 
 # ---- 探测 ----
 
+probe_cooldown() { # ip
+	cooldown_ip="$1"
+	case " $ROUND_PROBE_SEEN " in
+		*" $cooldown_ip "*) return 0 ;;
+	esac
+	batch_limit=$(num "$PROBE_BATCH" 3)
+	[ "$batch_limit" -lt 1 ] && batch_limit=1
+	if [ "$ROUND_PROBE_COUNT" -ge "$batch_limit" ] \
+		&& [ $(( ROUND_PROBE_COUNT % batch_limit )) -eq 0 ]; then
+		cool_low=$(num "$PROBE_COOLDOWN_MIN" 3)
+		cool_high=$(num "$PROBE_COOLDOWN_MAX" 7)
+		[ "$cool_high" -lt "$cool_low" ] && cool_high="$cool_low"
+		cool_seconds=$(rnd "$cool_low" "$cool_high" 2>/dev/null) || cool_seconds=""
+		case "$cool_seconds" in
+			''|*[!0-9]*) cool_seconds=$(( (cool_low + cool_high) / 2 )) ;;
+		esac
+		if [ "$cool_seconds" -gt 0 ]; then
+			log "probe cooldown ${cool_seconds}s after $ROUND_PROBE_COUNT ip"
+			say "probe cooldown ${cool_seconds}s"
+			sleep "$cool_seconds"
+		fi
+	fi
+	ROUND_PROBE_SEEN="${ROUND_PROBE_SEEN:+$ROUND_PROBE_SEEN }$cooldown_ip"
+	ROUND_PROBE_COUNT=$(( ROUND_PROBE_COUNT + 1 ))
+}
+
 probe() { # host url ip → 0 通 / 1 不通；成功时 probe_ms = TLS 建连耗时（ms）
+	probe_cooldown "$3"
 	if [ -n "$FAKE" ]; then
 		set -- "$1" "$2" "$3" $(awk -v host="$1" -v ip="$3" '$1 == host && $2 == ip { print $3, $4, $5; exit }' "$FAKE" 2>/dev/null)
 		probe_ms=$(num "$4" 0)
@@ -962,6 +1010,22 @@ doh_pair_order() {
 	esac
 }
 
+doh_random_source() {
+	# 每次请求独立真随机选源（/dev/urandom）；拿不到熵时回落腾讯，不退回伪随机序列
+	random_source_pick=$(rnd 0 1 2>/dev/null) || random_source_pick=""
+	case "$random_source_pick" in
+		1) echo aliyun ;;
+		*) echo tencent ;;
+	esac
+}
+
+doh_other_source() {
+	case "$1" in
+		aliyun) echo tencent ;;
+		*) echo aliyun ;;
+	esac
+}
+
 doh_sources() {
 	# $1 当前池大小：池 ≤ POOL_MULTI_MAX 用两个源（随机顺序），否则只问腾讯
 	if [ "$1" -le "$POOL_MULTI_MAX" ]; then
@@ -979,21 +1043,50 @@ same_ips() {
 	[ "$first_set" = "$second_set" ]
 }
 
-try_doh_ips() {
-	# $1 host $2 url $3 "ip ip ..."：逐个探测池外且非当前的地址（短路 + 二次确认）。
-	# 同一轮里已探过的地址（如两个 DoH 源返回同一个 IP）不重复探测；tried_ips 由 round_one 初始化。
-	# 找到可用地址写入全局 found_ip 并返回 0；probed_count 同步累加。
-	host="$1"; probe_url="$2"; pool_list="$(pool_get "$host")"
-	for ip in $3; do
-		case " $pool_list " in *" $ip "*) continue ;; esac
-		[ "$ip" = "$current_ip" ] && continue
-		case " $tried_ips " in *" $ip "*) continue ;; esac
-		tried_ips="${tried_ips:+$tried_ips }$ip"
-		probed_count=$((probed_count + 1))
-		probe "$host" "$probe_url" "$ip" || continue
-		probe "$host" "$probe_url" "$ip" && { found_ip="$ip"; return 0; }
+# 全池不可达：持续向随机 DoH 服务器请求，直到探到一个可用 IP，或本轮新探测的
+# 池外 IP 数达到池大小的 DOH_BUDGET_PCT%（默认 60%，按 doh_probed_count*100 < pool*pct 判定）为止。
+# 新探测且不通的 IP 直接丢弃，不进入池。结果写全局 found_ip，doh_probed_count 为本轮新探测（已尝试）的池外 IP 数。
+doh_probe_until_available() { # host probe_url pool_size
+	search_host="$1"; search_url="$2"; search_pool_size="$3"
+	budget_pct=$(num "$DOH_BUDGET_PCT" 60)
+	no_new_limit=$(num "$DOH_NO_NEW_LIMIT" 3)
+	[ "$no_new_limit" -lt 1 ] && no_new_limit=1
+	doh_probed_count=0
+	no_new_count=0
+	found_ip=""
+	pool_list=$(pool_get "$search_host")
+	source_name=$(doh_random_source)
+	while [ -z "$found_ip" ] \
+		&& [ $(( doh_probed_count * 100 )) -lt $(( search_pool_size * budget_pct )) ]; do
+		answer_list=$(doh_query "$source_name" "$search_host")
+		new_in_answer=0
+		for candidate_ip in $answer_list; do
+			[ $(( doh_probed_count * 100 )) -lt $(( search_pool_size * budget_pct )) ] || break
+			[ "$candidate_ip" = "$current_ip" ] && continue
+			case " $pool_list " in *" $candidate_ip "*) continue ;; esac
+			case " $tried_ips " in *" $candidate_ip "*) continue ;; esac
+			tried_ips="${tried_ips:+$tried_ips }$candidate_ip"
+			new_in_answer=1
+			doh_probed_count=$(( doh_probed_count + 1 ))
+			probed_count=$(( probed_count + 1 ))
+			if probe "$search_host" "$search_url" "$candidate_ip" \
+				&& probe "$search_host" "$search_url" "$candidate_ip"; then
+				found_ip="$candidate_ip"
+				break
+			fi
+			# 新探测且不通：直接丢弃，绝不进池
+		done
+		[ -n "$found_ip" ] && break
+		if [ "$new_in_answer" = 1 ]; then
+			no_new_count=0
+			source_name=$(doh_random_source)
+		else
+			no_new_count=$(( no_new_count + 1 ))
+			[ "$no_new_count" -ge "$no_new_limit" ] && break
+			source_name=$(doh_other_source "$source_name")
+		fi
 	done
-	return 1
+	[ -n "$found_ip" ] && log "$search_host: doh found $found_ip (new ip probed $doh_probed_count, pool $search_pool_size)"
 }
 
 # ---- 失败计数与稳定轮计数（tmpfs，重启归零 = 重新开始数）----
@@ -1221,6 +1314,9 @@ round_one() { # host probe_url [measure_url]
 	probed_count=0
 	[ -n "$current_ip" ] && probed_count=1
 	optimize_new_ip=""
+	ROUND_PROBE_SEEN=""
+	ROUND_PROBE_COUNT=0
+	all_dead_round=0
 
 	ROUND=$(( $(num "$(cat "$ROUNDDIR/$host" 2>/dev/null)" 0) + 1 ))
 	mkdir -p "$ROUNDDIR" 2>/dev/null
@@ -1272,50 +1368,10 @@ round_one() { # host probe_url [measure_url]
 			fi
 			sc_upd "$host" "$ip" fail
 		done
-		# 池全废才问 DoH：它给的是另一批边缘节点，顺带喂给奖惩机制。
-		# 池 ≤ POOL_MULTI_MAX 时用多源（腾讯/阿里随机顺序）：第一个源给出的地址里只要
-		# 有一个可用（found_ip 非空）就不再请求第二个源；两个源都问了仍全不通时，
-		# 两边的应答都记进 doh_ips 交给 pool_expand。
-		# 两个源返回完全一样的 IP 且池 > DUP_RETRY_POOL_MIN：向先请求的源再请求一次。
-		doh_ips=""
-		tried_ips=""
-		doh_queried=0
-		if [ -z "$found_ip" ]; then
-			doh_queried=1
-			pool_count=$(wcount "$(pool_get "$host")")
-			first_source=""; first_answer=""; second_answer=""; query_index=0
-			for source in $(doh_sources "$pool_count"); do
-				answer="$(doh_query "$source" "$host")"
-				query_index=$((query_index + 1))
-				if [ "$query_index" = 1 ]; then
-					first_source="$source"; first_answer="$answer"
-				else
-					second_answer="$answer"
-				fi
-				[ -z "$answer" ] && continue
-				doh_ips="${doh_ips:+$doh_ips }$answer"
-				try_doh_ips "$host" "$probe_url" "$answer" && break
-			done
-			if [ -z "$found_ip" ] && [ -n "$second_answer" ] && [ "$pool_count" -gt "$DUP_RETRY_POOL_MIN" ] \
-				&& same_ips "$first_answer" "$second_answer"; then
-				answer="$(doh_query "$first_source" "$host")"
-				if [ -n "$answer" ]; then
-					doh_ips="${doh_ips:+$doh_ips }$answer"
-					try_doh_ips "$host" "$probe_url" "$answer"
-				fi
-			fi
-		fi
 
 		if [ -n "$found_ip" ]; then
+			# 当前地址不通但池内找到替代（并非全池不可达）
 			previous_pin="$current_ip"    # 空 = 首次钉住（不计变动）；非空 = 故障后换地址（计外部变动）
-			# DoH 发现的 found_ip 不在池里，必须先进池：state 会钉住它，而 hosts 只写池内 IP，
-			# 漏掉它就会出现「state 钉着 A，hosts 里只有旧 IP」的悬空状态。
-			# 把它放最前交给 pool_expand，让它占用本次扩容名额；发现阶段问过 DoH 就不再重复请求。
-			if [ "$doh_queried" = 1 ]; then
-				pool_expand "$host" "$found_ip $doh_ips" 1
-			else
-				pool_expand "$host"
-			fi
 			sc_add "$host" "$found_ip"
 			sc_upd "$host" "$found_ip" ok "$probe_ms"
 			state_set "$host" "$found_ip"
@@ -1326,34 +1382,59 @@ round_one() { # host probe_url [measure_url]
 			[ -n "$previous_pin" ] && churn_event "$host" switch
 			log "pinned $host -> $found_ip"
 			pending_status=pinned
+			pool_expand "$host"
 			pool_prune_overflow "$host"
 		else
-			count=$(( $(fail_get "$host") + 1 ))
-			iv_step "$host" fail
-			if [ "$count" -ge "$FAIL_ROUNDS" ]; then
-				# 继续指着一个死 IP 比回落到上游更糟：只解绑这一个域名
-				echo $(( NOW + BACKOFF )) > "$SKIPDIR/$host" 2>/dev/null
-				state_del "$host"
-				hosts_dirty=1
-				log "ALL-FAIL $host after $count rounds: unpinned, fallback upstream; backoff ${BACKOFF}s"
-				pending_status=unpinned
+			# 全池不可达：持续向随机 DoH 请求，直到找到可用 IP 或新探测 IP 数
+			# 达到池大小的 60%；新探测且不通的 IP 直接丢弃，本轮动作到此结束（不轮换/不扩池/不评分）
+			tried_ips=""
+			pool_size=$(wcount "$(pool_get "$host")")
+			log "$host: pool all unreachable ($pool_size ip), random DoH search"
+			doh_probe_until_available "$host" "$probe_url" "$pool_size"
+			if [ -n "$found_ip" ]; then
+				previous_pin="$current_ip"
+				pool_add_pinned_ip "$host" "$found_ip"
+				sc_upd "$host" "$found_ip" ok "$probe_ms"
+				state_set "$host" "$found_ip"
+				hosts_dirty=1; current_ip=$found_ip
 				fail_set "$host" 0
-				[ -n "$current_ip" ] && churn_event "$host" unpin
+				iv_step "$host" switch
+				vol_bump "$host"
+				[ -n "$previous_pin" ] && churn_event "$host" switch
+				log "pinned $host -> $found_ip (doh, new probed $doh_probed_count)"
+				pending_status=pinned
 			else
-				fail_set "$host" "$count"
-				log "$host: all candidates failed ($count/$FAIL_ROUNDS), keep pinned $current_ip (tried $probed_count)"
-				pending_status=failing
-				pending_fail_rounds=$count
+				fail_rounds_now=$(( $(fail_get "$host") + 1 ))
+				iv_step "$host" fail
+				if [ -n "$current_ip" ]; then
+					if [ "$fail_rounds_now" -eq 1 ]; then
+						churn_event "$host" unreach_first
+					else
+						churn_event "$host" unreach_next
+					fi
+				fi
+				if [ "$fail_rounds_now" -ge "$FAIL_ROUNDS" ]; then
+					# 继续指着一个死 IP 比回落到上游更糟：只解绑这一个域名
+					echo $(( NOW + BACKOFF )) > "$SKIPDIR/$host" 2>/dev/null
+					state_del "$host"
+					hosts_dirty=1
+					log "ALL-FAIL $host after $fail_rounds_now rounds: unpinned, fallback upstream; backoff ${BACKOFF}s"
+					pending_status=unpinned
+					fail_set "$host" 0
+				else
+					fail_set "$host" "$fail_rounds_now"
+					log "$host: all candidates failed ($fail_rounds_now/$FAIL_ROUNDS), keep pinned $current_ip (tried $probed_count)"
+					pending_status=failing
+					pending_fail_rounds=$fail_rounds_now
+				fi
 			fi
-			# 全不通更要换一批：满额先轮换（砍最差一半）再补，否则池满会卡死
-			pool_rotate "$host"
-			pool_expand "$host" "$doh_ips" "$doh_queried"
-			pool_prune_overflow "$host"
+			all_dead_round=1
 		fi
 	fi
 
 	# ② 评分轮：测速 → 打分 → 淘汰 → 重排（→ 择优）
-	[ "$is_score_round" = 1 ] && score_maintain "$host" "$probe_url" "$measure_url"
+	# 全池不可达轮的动作已在 ① 结束，不再进入测速评分
+	[ "$is_score_round" = 1 ] && [ "$all_dead_round" != 1 ] && score_maintain "$host" "$probe_url" "$measure_url"
 	[ -n "$optimize_new_ip" ] && current_ip=$optimize_new_ip
 
 	# ③ 出状态 + 排下一次

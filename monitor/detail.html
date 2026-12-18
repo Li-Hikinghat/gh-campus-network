@@ -305,7 +305,8 @@ function render(list, now) {
         ? (changeCount === null ? ''
             : (changeTime ? (changeCount > 0 ? '最近更换：' : '首次钉住：') + timeText(changeTime) + '；' : '')
               + '累计 ' + changeCount + ' 次 / 运行 ' + uptimeDays.toFixed(1) + ' 天')
-        : (changeCount === null ? '' : '近 1 小时切换 ' + changeCount + ' 次（edge-dns vol 计数）');
+        : (changeCount === null ? '' : '近 1 小时切换 ' + changeCount + ' 次（edge-dns vol 计数）' +
+           (entry.ch ? '；变动档 ' + entry.ch + '（' + (+entry.cv || 0).toFixed(1) + ' 分）' : ''));
       if (cells[4].title !== changeTitle) cells[4].title = changeTitle;
       setText(cells[5], timeText(+entry.ts || 0));
     }

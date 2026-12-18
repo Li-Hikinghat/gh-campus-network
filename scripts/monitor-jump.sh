@@ -7,7 +7,7 @@ esac
 case "${SERVER_ADDR:-}" in
     ''|*[!0-9.]*) exit 1 ;;
 esac
-if [ -e /tmp/gh-monitor-stopped ] || [ ! -s /www/monitor/index.html ] ||
+if [ -e /tmp/monitor-stopped ] || [ ! -s /www/monitor/index.html ] ||
    [ ! -x /www/cgi-bin/monitor ] || [ ! -s /tmp/monitor.json ] ||
    ! awk -F '[,:]' 'NR==FNR { now=int($1); next }
        /^\{"t":[0-9]+,"up":[0-9]+,/ { age=now-$4; ok=(age>=-1 && age<=10) }

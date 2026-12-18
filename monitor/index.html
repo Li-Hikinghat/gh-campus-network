@@ -265,14 +265,14 @@ function draw(id, series) {
 
 // ---- DNS 钉住状态（dns-pin.sh 每轮写 /tmp/dns-pin.status，采集器拼成 d.pin）----
 // 四态：pinned=当前地址探测通过；failing=新旧候选全不通但还没到连续阈值，仍钉旧地址；
-//       unpinned=已解绑、回落上游解析（并退避）；silent=夜间静默 / 无网静默，本轮未探测。
+//       unpinned=已解绑、回落上游解析（并退避）；silent=夜间静默 / 无网静默；offline=当前无网，本轮未探测。
 // 稳态不显示"几个 IP 可达"：短路探测下那个分母恒为 1，是假信息。
 // 只有"全不通"那一轮没有可短路的目标，脚本报上来的 c 是实探地址数，才敢当 N 显示。
 const pinCard = document.getElementById('pin_card');
 const pinList = document.getElementById('pin_list');
 const pinAge  = document.getElementById('pin_age');
 const PIN_STALE = 1200;                         // 夜间静默 + 6 分钟抖动，超过 20 分钟必是旧数据
-const PIN_LABEL = { pinned: '正常', failing: '异常', unpinned: '直连', silent: '静默' };
+const PIN_LABEL = { pinned: '正常', failing: '异常', unpinned: '直连', silent: '静默', offline: '无网' };
 
 // 只在内容真的变化时改写已有文本节点。
 // 不能用 el.textContent = ...：即使值没变它也会换掉整个文本节点，页面每 2 秒刷新一次，
@@ -323,7 +323,7 @@ function pinGroupInfo(host) {
   const root = rootDomain(h);
   return { key: 'dom:' + root, root };
 }
-const PIN_SEV = { pinned: 0, silent: 1, failing: 2, unpinned: 3 };
+const PIN_SEV = { pinned: 0, silent: 1, offline: 1, failing: 2, unpinned: 3 };
 function pinState(p) { return PIN_LABEL[p.st] ? p.st : 'unpinned'; }
 
 function groupPins(list) {
@@ -374,7 +374,7 @@ function renderPin(list, now) {
       pinRows.set(g.key, r);
     }
     const cls = 'stat pin-row ' + (g.st === 'pinned' ? 'good'
-      : (g.st === 'silent' ? 'quiet' : (g.st === 'failing' ? 'warn' : 'bad')));
+      : ((g.st === 'silent' || g.st === 'offline') ? 'quiet' : (g.st === 'failing' ? 'warn' : 'bad')));
     if (r.row.className !== cls) r.row.className = cls;
     setText(r.name, g.label);                       // 卡片上只显示域名，不显示 IP
     const title = g.members.map(m => m.h + ' -> ' + PIN_LABEL[pinState(m)]).join('\n');
@@ -384,6 +384,7 @@ function renderPin(list, now) {
     const c = +g.worst.c || 0;
     const stTitle = g.st === 'pinned' ? '当前钉住的地址探测通过'
             : g.st === 'silent' ? '静默中（夜间静默或无网静默），本轮未探测'
+            : g.st === 'offline' ? '当前无网，本轮未探测'
             : g.st === 'failing' ? (c ? '新旧 ' + c + ' 个IP全不可达qwq'
                                        : '新旧全部候选IP不可达qwq')
             : '已解除钉住，回落上游解析';

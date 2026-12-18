@@ -1,4 +1,4 @@
-# 广航门户协议实录（Dr.COM / 城市热点 BOSS）
+# 校园网门户协议实录（Dr.COM / 城市热点 BOSS）
 
 > 本文是 2026-10 在一台 MTK Filogic 系列运营商定制路由器（ImmortalWrt 21.02, 内核 5.4.284）上的实测记录。
 > 目的：以后门户若改版，照着这里的"证据"重新比对，能快速判断改了哪一环。
@@ -20,7 +20,7 @@ Location: http://1.1.1.1:8888/webauth.do?wlanacip=1.1.1.1&wlanacname=hhxy&wlanus
 | 参数 | 含义 | 备注 |
 |---|---|---|
 | `wlanacip=1.1.1.1` | 网关（AC）地址 | 固定 |
-| `wlanacname=hhxy` | 航海学院 | **缺了会报"未知网关"** |
+| `wlanacname=hhxy` | 学校侧网关标识（按现场抓包值填） | **缺了会报"未知网关"** |
 | `wlanuserip` | 客户端 IP | 会变（DHCP 后重抓） |
 | `mac` | 客户端 MAC | 小写冒号 |
 | `vlan=<楼栋VLAN>` | 业务 VLAN | 四位数字，每栋不同，换楼重抓 |

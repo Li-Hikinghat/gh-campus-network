@@ -1,0 +1,37 @@
+# edge-dns.conf — 每行一个域名：域名|探测URL|候选IP[|测速URL]
+#
+# 候选 IP 怎么来（三步）：
+#   1) 先看本机/内网 DNS 给什么：  nslookup <域名>
+#   2) 再看不同解析器视角（常给出不同边缘节点）：
+#      curl -s -H 'accept: application/dns-json' \
+#        'https://doh.pub/dns-query?name=<域名>&type=A'
+#      curl -s -H 'accept: application/dns-json' \
+#        'https://dns.alidns.com/resolve?name=<域名>&type=A'
+#   3) 逐个验活——必须带 SNI 发完整 HTTPS，不能只测 TCP：
+#      curl -s -o /dev/null -w '%{http_code}\n' \
+#        --resolve <域名>:443:<IP> https://<域名>/robots.txt
+#   保留能完成一次往返的（200/30x/403/404 都算通），其余丢掉。
+#
+# 放进来的前提：该域名是 **IP 级封锁**（同一 SNI 换 IP 结果不同）。
+# 按 SNI 重置的域名（换 IP 仍被断）放进来没有意义——钉住是负功。
+#
+# 探测 URL 统一用 https://<域名>/robots.txt —— 静态、几百字节、几乎所有站点都有，
+# 且不依赖业务接口（业务接口改版/下线会让探针变成 404 或超时，那是"配置过期"不是"线路坏了"）。
+#
+# 测速 URL（可选第 4 段）：缺省与探测 URL 相同。robots.txt 往往只有几百字节，
+# 响应 < 512 B 时速度分恒 0；需要速度维度时，在第 4 段配一个支持 Range、稳定返回 >= 16 KB 的静态资源 URL。
+#
+# 候选数量：这里的候选只是「种子」，首次见到域名时灌进 /etc/edge-dns.pool，
+# 之后由模块自己奖惩（不通 +2 个 DoH 新地址、每连续 4 个稳定轮 −1 个，池子恒在 4–16 之间）。
+# 默认对所有池大小（≤16）做 DoH 发现/扩池时都会同时问腾讯 doh.pub 与阿里 dns.alidns.com/resolve（随机顺序、探到可用即短路）。
+# 所以种子写 2–4 个够用；写多了第一轮会多探几个（上限 24，超出 16 的部分由溢出规则修剪）。
+# 探测超时用 EDNS_PROBE_TIMEOUT 调（默认 8 秒）。
+
+# 例：主站是 IP 级封锁，不同边缘 IP 有的通有的不通（IP 为文档保留段，仅为格式示意）
+# 默认全部注释掉——装了但没配的模块应该是"什么都不做"，不能拿示例 IP 去钉真域名
+# example.com|https://example.com/robots.txt|203.0.113.10 203.0.113.11 203.0.113.12
+
+# 例：接口域名同样用 robots.txt（HEAD 只取响应头，不碰业务接口）
+# api.example.com|https://api.example.com/robots.txt|198.51.100.10 198.51.100.11
+# 例：需要测速维度时单独给第 4 段测速 URL
+# static.example.com|https://static.example.com/robots.txt|203.0.113.20 203.0.113.21|https://static.example.com/static/app.js

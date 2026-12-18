@@ -1,5 +1,5 @@
 #!/bin/sh
-# 广航校园网自动认证 —— 一键安装（默认只安装，不切换出口）
+# 校园网自动认证 —— 一键安装（默认只安装，不切换出口）
 #
 # 用法:
 #   sh install.sh <账号> <密码> --vlan <楼栋VLAN> [--switch] [--iface eth0.2]
@@ -110,8 +110,8 @@ say "安装脚本"
 install_script() {
     cp "$HERE/$1" "$2" && chmod 755 "$2" || die "安装 $1 失败"
 }
-mkdir -p /usr/libexec/gh-monitor-jump || die "无法创建跳转站点目录"
-install_script monitor-jump.sh /usr/libexec/gh-monitor-jump/jump
+mkdir -p /usr/libexec/monitor-jump || die "无法创建跳转站点目录"
+install_script monitor-jump.sh /usr/libexec/monitor-jump/jump
 for lib in wan-probe.sh urandom.sh net-state.sh boot-order.sh lan-gate.sh; do
     install_script "$lib" "/usr/libexec/$lib"
 done

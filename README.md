@@ -1,6 +1,6 @@
-# 广航校园网 × OpenWrt / ImmortalWrt
+# 校园网 × OpenWrt / ImmortalWrt
 
-广州航海学院校园网的 Dr.COM 自动认证、掉线诊断和路由器监控脚本。实测环境为一台 MTK Filogic 路由器、ImmortalWrt 21.02-SNAPSHOT 和中国移动线路。电信线路未验证。
+高校校园网的 Dr.COM 自动认证、掉线诊断和路由器监控脚本。实测环境为一台 MTK Filogic 路由器、ImmortalWrt 21.02-SNAPSHOT 和中国移动线路。电信线路未验证。
 
 [部署手册](SKILL.md) · [验收清单](SKILL.md#验收清单) · [回滚](SKILL.md#回滚) · [网络状态说明](reference/net-state.md) · [目录树](TREE.md) · [历史变更记录](CHANGELOG.md)
 
@@ -83,7 +83,7 @@
 
 ## 6. 参考资料
 
-[探测间隔与实测记录](reference/probe-cadence.md) · [DNS 配置示例](scripts/dns-pin.conf.example) · [OpenWrt](https://openwrt.org/) · [ImmortalWrt](https://immortalwrt.org/) · [UA3F](https://github.com/SunBK201/UA3F)
+[探测间隔与实测记录](reference/probe-cadence.md) · [DNS 配置示例](scripts/dns-pin.conf.example) · [EdgeDNS（评分 + 多 A）](reference/edge-dns.md) · [OpenWrt](https://openwrt.org/) · [ImmortalWrt](https://immortalwrt.org/) · [UA3F](https://github.com/SunBK201/UA3F)
 
 ## 7. 安全与合规
 

@@ -72,6 +72,7 @@
   <span class="chip">域名<b id="c_hosts">—</b></span>
   <span class="chip good">正常<b id="c_good">—</b></span>
   <span class="chip quiet">静默<b id="c_silent">—</b></span>
+  <span class="chip quiet">无网<b id="c_offline">—</b></span>
   <span class="chip warn">异常<b id="c_warn">—</b></span>
   <span class="chip bad">直连<b id="c_bad">—</b></span>
 </div>
@@ -98,14 +99,15 @@
   <code>正常</code> 当前钉住的地址本轮探测通过；
   <code>异常</code> 新旧候选全不通但还没到连续 3 轮阈值，仍钉着旧地址（悬停状态可看「新旧 N 个IP全不可达qwq」）；
   <code>直连</code> 已解除钉住，回落上游解析并退避 10 分钟；
-  <code>静默</code> 夜间静默（00:00–07:59）或无网静默，本轮未探测，已钉住的 hosts 保持不变。<br>
+  <code>静默</code> 夜间静默（00:00–07:59）或无网静默，本轮未探测，已钉住的 hosts 保持不变；
+  <code>无网</code> 路由器判定当前无网，本轮未探测（edge-dns）。<br>
   合并行按服务或主域（eTLD+1）分组；详情页保留每个子域各自的 IP 与状态，卡片页只显示合并后的名称与最差状态。<br>
-  <code>当前IP池大小</code> 该域名可切换的候选地址数（含当前钉住地址）；<code>IP更换</code> 本次开机以来平均每天的 IP 更换次数（X 次/天），悬停可看累计次数与最近更换 / 首次钉住时间。
+  <code>当前IP池大小</code> 该域名可切换的候选地址数（含当前钉住地址）；<code>IP更换</code> 本次开机以来平均每天的 IP 更换次数（X 次/天），悬停可看累计次数与最近更换 / 首次钉住时间；edge-dns 模式下显示近 1 小时切换次数（X 次/时）。
 </div>
 
 <script>
-const PIN_LABEL = { pinned: '正常', failing: '异常', unpinned: '直连', silent: '静默' };
-const PIN_SEV = { pinned: 0, silent: 1, failing: 2, unpinned: 3 };
+const PIN_LABEL = { pinned: '正常', failing: '异常', unpinned: '直连', silent: '静默', offline: '无网' };
+const PIN_SEV = { pinned: 0, silent: 1, offline: 1, failing: 2, unpinned: 3 };
 const PIN_SERVICE_GROUPS = [
   { name: 'GitHub', suffixes: ['github.com', 'github.dev', 'github.io', 'githubapp.com',
                                'githubassets.com', 'githubusercontent.com'] },
@@ -117,38 +119,38 @@ const TWO_LEVEL_SUFFIX = new Set(['com.cn','net.cn','org.cn','gov.cn','edu.cn','
   'co.uk','org.uk','ac.uk','com.hk','com.tw','com.au','co.jp','com.sg']);
 const PIN_STALE = 1200;
 
-function setText(el, txt) {
-  txt = String(txt);
-  const n = el.firstChild;
-  if (n && n.nodeType === 3 && !n.nextSibling) {
-    if (n.nodeValue !== txt) n.nodeValue = txt;
-  } else if (el.textContent !== txt) {
-    el.textContent = txt;
+function setText(element, text) {
+  text = String(text);
+  const firstNode = element.firstChild;
+  if (firstNode && firstNode.nodeType === 3 && !firstNode.nextSibling) {
+    if (firstNode.nodeValue !== text) firstNode.nodeValue = text;
+  } else if (element.textContent !== text) {
+    element.textContent = text;
   }
 }
 
 function rootDomain(host) {
   host = String(host || '').toLowerCase().replace(/\.$/, '');
-  const p = host.split('.');
-  if (p.length <= 2) return host;
-  const last2 = p.slice(-2).join('.');
-  if (TWO_LEVEL_SUFFIX.has(last2) && p.length >= 3) return p.slice(-3).join('.');
-  return last2;
+  const labels = host.split('.');
+  if (labels.length <= 2) return host;
+  const lastTwo = labels.slice(-2).join('.');
+  if (TWO_LEVEL_SUFFIX.has(lastTwo) && labels.length >= 3) return labels.slice(-3).join('.');
+  return lastTwo;
 }
 
 function pinGroupInfo(host) {
-  const h = String(host || '').toLowerCase().replace(/\.$/, '');
-  for (const g of PIN_SERVICE_GROUPS) {
-    for (const s of g.suffixes) {
-      if (h === s || h.endsWith('.' + s)) return { key: 'svc:' + g.name, name: g.name };
+  const hostName = String(host || '').toLowerCase().replace(/\.$/, '');
+  for (const serviceGroup of PIN_SERVICE_GROUPS) {
+    for (const suffix of serviceGroup.suffixes) {
+      if (hostName === suffix || hostName.endsWith('.' + suffix)) return { key: 'svc:' + serviceGroup.name, name: serviceGroup.name };
     }
   }
-  const root = rootDomain(h);
+  const root = rootDomain(hostName);
   return { key: 'dom:' + root, root };
 }
 
-function pinState(p) { return PIN_LABEL[p.st] ? p.st : 'unpinned'; }
-function sev(st) { return st === 'pinned' ? 'good' : (st === 'silent' ? 'quiet' : (st === 'failing' ? 'warn' : 'bad')); }
+function pinState(entry) { return PIN_LABEL[entry.st] ? entry.st : 'unpinned'; }
+function sev(state) { return state === 'pinned' ? 'good' : ((state === 'silent' || state === 'offline') ? 'quiet' : (state === 'failing' ? 'warn' : 'bad')); }
 
 function ageText(sec) {
   if (sec < 90) return '刚刚更新';
@@ -162,45 +164,46 @@ function timeText(ts) {
 }
 
 // IP 更换频率：按开机天数平均（不足 1 天按 1 天算，避免刚重启时数字失真）
-function fmtChangeRate(ch, up) {
-  if (ch === null) return '—';
-  if (ch === 0) return '0 次/天';
-  const days = Math.max((+up || 0) / 86400, 1);
-  const r = ch / days;
-  const s = (r >= 1 ? r.toFixed(1) : r.toFixed(2)).replace(/\.?0+$/, '');
-  return s + ' 次/天';
+function fmtChangeRate(changeCount, uptimeSeconds) {
+  if (changeCount === null) return '—';
+  if (changeCount === 0) return '0 次/天';
+  const uptimeDays = Math.max((+uptimeSeconds || 0) / 86400, 1);
+  const perDay = changeCount / uptimeDays;
+  const text = (perDay >= 1 ? perDay.toFixed(1) : perDay.toFixed(2)).replace(/\.?0+$/, '');
+  return text + ' 次/天';
 }
 
-function stateTitle(p) {
-  const st = pinState(p);
-  const c = +p.c || 0;
-  return st === 'pinned' ? '当前钉住的地址探测通过'
-       : st === 'silent' ? '静默中（夜间静默或无网静默），本轮未探测'
-       : st === 'failing' ? (c ? '新旧 ' + c + ' 个IP全不可达qwq' : '新旧全部候选IP不可达qwq')
+function stateTitle(entry) {
+  const state = pinState(entry);
+  const failCount = +entry.c || 0;
+  return state === 'pinned' ? '当前钉住的地址探测通过'
+       : state === 'silent' ? '静默中（夜间静默或无网静默），本轮未探测'
+       : state === 'offline' ? '当前无网，本轮未探测'
+       : state === 'failing' ? (failCount ? '新旧 ' + failCount + ' 个IP全不可达qwq' : '新旧全部候选IP不可达qwq')
        : '已解除钉住，回落上游解析';
 }
 
 function groupPins(list) {
   const groups = new Map();
-  for (const p of list) {
-    const gi = pinGroupInfo(p.h);
-    let g = groups.get(gi.key);
-    if (!g) { g = { key: gi.key, name: gi.name || '', root: gi.root || '', members: [] }; groups.set(gi.key, g); }
-    g.members.push(p);
+  for (const entry of list) {
+    const groupInfo = pinGroupInfo(entry.h);
+    let group = groups.get(groupInfo.key);
+    if (!group) { group = { key: groupInfo.key, name: groupInfo.name || '', root: groupInfo.root || '', members: [] }; groups.set(groupInfo.key, group); }
+    group.members.push(entry);
   }
-  const out = [];
-  for (const g of groups.values()) {
-    let worst = g.members[0];
-    for (const m of g.members) if (PIN_SEV[pinState(m)] > PIN_SEV[pinState(worst)]) worst = m;
-    out.push({
-      key: g.key,
-      members: g.members,
-      label: g.name || (g.members.length > 1 ? g.root : (g.members[0].h || '')),
+  const result = [];
+  for (const group of groups.values()) {
+    let worst = group.members[0];
+    for (const member of group.members) if (PIN_SEV[pinState(member)] > PIN_SEV[pinState(worst)]) worst = member;
+    result.push({
+      key: group.key,
+      members: group.members,
+      label: group.name || (group.members.length > 1 ? group.root : (group.members[0].h || '')),
       st: pinState(worst),
       worst,
     });
   }
-  return out;
+  return result;
 }
 
 const tbody = document.getElementById('tbody');
@@ -209,21 +212,21 @@ const rows = new Map();       // key -> {tr, ...}
 let upSec = 0;                // 路由器开机时长（秒），用于算 IP 更换频率
 
 function makeRow(kind) {
-  const tr = document.createElement('tr');
+  const rowElement = document.createElement('tr');
   if (kind === 'group') {
-    const td = document.createElement('td');
-    td.colSpan = 6; td.className = 'grp';
-    const gname = document.createElement('span'); gname.className = 'gname';
-    const gmeta = document.createElement('span'); gmeta.className = 'gmeta';
-    td.appendChild(gname); td.appendChild(gmeta);
-    tr.appendChild(td);
-    return {tr, gname, gmeta};
+    const cellElement = document.createElement('td');
+    cellElement.colSpan = 6; cellElement.className = 'grp';
+    const groupName = document.createElement('span'); groupName.className = 'gname';
+    const groupMeta = document.createElement('span'); groupMeta.className = 'gmeta';
+    cellElement.appendChild(groupName); cellElement.appendChild(groupMeta);
+    rowElement.appendChild(cellElement);
+    return {rowElement, groupName, groupMeta};
   }
   const cells = [];
-  for (let i = 0; i < 6; i++) {
-    const td = document.createElement('td');
-    tr.appendChild(td);
-    cells.push(td);
+  for (let index = 0; index < 6; index++) {
+    const cellElement = document.createElement('td');
+    rowElement.appendChild(cellElement);
+    cells.push(cellElement);
   }
   cells[0].className = 'host';
   cells[1].className = 'st';
@@ -231,80 +234,91 @@ function makeRow(kind) {
   cells[3].className = 'num';
   cells[4].className = 'num';
   cells[5].className = 'time';
-  return {tr, cells};
+  return {rowElement, cells};
 }
 
 function render(list, now) {
   const groups = groupPins(list);
   const items = [];
-  for (const g of groups) {
-    if (g.members.length > 1) items.push({key: 'g:' + g.key, kind: 'group', g});
-    for (const p of g.members) items.push({key: 'm:' + p.h, kind: 'member', p});
+  for (const group of groups) {
+    if (group.members.length > 1) items.push({key: 'g:' + group.key, kind: 'group', group});
+    for (const entry of group.members) items.push({key: 'm:' + entry.h, kind: 'member', entry});
   }
   emptyEl.hidden = list.length > 0;
   let newest = 0;
-  let nGood = 0, nSilent = 0, nWarn = 0, nBad = 0;
-  for (const p of list) {
-    const st = pinState(p);
-    if (st === 'pinned') nGood++;
-    else if (st === 'silent') nSilent++;
-    else if (st === 'failing') nWarn++;
+  let nGood = 0, nSilent = 0, nOffline = 0, nWarn = 0, nBad = 0;
+  for (const entry of list) {
+    const state = pinState(entry);
+    if (state === 'pinned') nGood++;
+    else if (state === 'silent') nSilent++;
+    else if (state === 'offline') nOffline++;
+    else if (state === 'failing') nWarn++;
     else nBad++;
-    if ((+p.ts || 0) > newest) newest = +p.ts || 0;
+    if ((+entry.ts || 0) > newest) newest = +entry.ts || 0;
   }
   setText(document.getElementById('c_groups'), groups.length);
   setText(document.getElementById('c_hosts'), list.length);
   setText(document.getElementById('c_good'), nGood);
   setText(document.getElementById('c_silent'), nSilent);
+  setText(document.getElementById('c_offline'), nOffline);
   setText(document.getElementById('c_warn'), nWarn);
   setText(document.getElementById('c_bad'), nBad);
 
   const order = [];
-  for (const it of items) {
-    order.push(it.key);
-    let r = rows.get(it.key);
-    if (!r) {
-      r = makeRow(it.kind);
-      rows.set(it.key, r);
+  for (const item of items) {
+    order.push(item.key);
+    let row = rows.get(item.key);
+    if (!row) {
+      row = makeRow(item.kind);
+      rows.set(item.key, row);
     }
-    if (it.kind === 'group') {
-      const g = it.g;
-      const cls = 'grp ' + sev(g.st);
-      if (r.tr.className !== cls) r.tr.className = cls;
-      setText(r.gname, g.label);
-      setText(r.gmeta, g.members.length + ' 个域名 · ' + PIN_LABEL[g.st]);
+    if (item.kind === 'group') {
+      const group = item.group;
+      const rowClass = 'grp ' + sev(group.st);
+      if (row.rowElement.className !== rowClass) row.rowElement.className = rowClass;
+      setText(row.groupName, group.label);
+      setText(row.groupMeta, group.members.length + ' 个域名 · ' + PIN_LABEL[group.st]);
     } else {
-      const p = it.p;
-      const st = pinState(p);
-      const c = r.cells;
-      setText(c[0], p.h);
-      setText(c[1], PIN_LABEL[st]);
-      c[1].className = 'st ' + sev(st);
-      if (c[1].title !== stateTitle(p)) c[1].title = stateTitle(p);
-      setText(c[2], (p.ip || '').trim() || '—');
-      const psz = (p.p === undefined || p.p === null || p.p === '') ? null : (+p.p || 0);
-      setText(c[3], psz === null ? '—' : psz);
-      if (c[3].title !== '当前 IP 池内候选地址数（含当前钉住地址）') c[3].title = '当前 IP 池内候选地址数（含当前钉住地址）';
-      const ch = (p.ch === undefined || p.ch === null || p.ch === '') ? null : (+p.ch || 0);
-      const ct = +p.ct || 0;
-      setText(c[4], fmtChangeRate(ch, upSec));
-      const days = Math.max((+upSec || 0) / 86400, 1);
-      const chTitle = ch === null ? ''
-        : (ct ? (ch > 0 ? '最近更换：' : '首次钉住：') + timeText(ct) + '；' : '')
-          + '累计 ' + ch + ' 次 / 运行 ' + days.toFixed(1) + ' 天';
-      if (c[4].title !== chTitle) c[4].title = chTitle;
-      setText(c[5], timeText(+p.ts || 0));
+      const entry = item.entry;
+      const state = pinState(entry);
+      const cells = row.cells;
+      setText(cells[0], entry.h);
+      setText(cells[1], PIN_LABEL[state]);
+      cells[1].className = 'st ' + sev(state);
+      if (cells[1].title !== stateTitle(entry)) cells[1].title = stateTitle(entry);
+      setText(cells[2], (entry.ip || '').trim() || '—');
+      // 池大小：旧 dns-pin 写 p；edge-dns 写 po
+      const poolSizeRaw = (entry.p !== undefined && entry.p !== null && entry.p !== '') ? entry.p
+                        : ((entry.po !== undefined && entry.po !== null && entry.po !== '') ? entry.po : null);
+      const poolSize = poolSizeRaw === null ? null : (+poolSizeRaw || 0);
+      setText(cells[3], poolSize === null ? '—' : poolSize);
+      if (cells[3].title !== '当前 IP 池内候选地址数（含当前钉住地址）') cells[3].title = '当前 IP 池内候选地址数（含当前钉住地址）';
+      // IP 更换：旧 dns-pin 写 ch(累计次数，数字)/ct(最近更换或首次钉住时刻)；edge-dns 写 v(近 1 小时切换次数)，ch 是变动档字符串
+      const hasLegacyChange = (typeof entry.ch === 'number' && isFinite(entry.ch));
+      const changeCount = hasLegacyChange ? (+entry.ch || 0)
+                        : ((entry.v !== undefined && entry.v !== null && entry.v !== '') ? (+entry.v || 0) : null);
+      const changeTime = +entry.ct || 0;
+      setText(cells[4], hasLegacyChange ? fmtChangeRate(changeCount, upSec)
+                 : (changeCount === null ? '—' : (changeCount > 0 ? changeCount + ' 次/时' : '0 次/时')));
+      const uptimeDays = Math.max((+upSec || 0) / 86400, 1);
+      const changeTitle = hasLegacyChange
+        ? (changeCount === null ? ''
+            : (changeTime ? (changeCount > 0 ? '最近更换：' : '首次钉住：') + timeText(changeTime) + '；' : '')
+              + '累计 ' + changeCount + ' 次 / 运行 ' + uptimeDays.toFixed(1) + ' 天')
+        : (changeCount === null ? '' : '近 1 小时切换 ' + changeCount + ' 次（edge-dns vol 计数）');
+      if (cells[4].title !== changeTitle) cells[4].title = changeTitle;
+      setText(cells[5], timeText(+entry.ts || 0));
     }
   }
-  for (const [key, r] of rows) {
-    if (!order.includes(key)) { r.tr.remove(); rows.delete(key); }
+  for (const [key, row] of rows) {
+    if (!order.includes(key)) { row.rowElement.remove(); rows.delete(key); }
   }
-  const cur = tbody.children;
-  let same = cur.length === order.length;
-  if (same) for (let i = 0; i < order.length; i++) {
-    if (cur[i] !== rows.get(order[i]).tr) { same = false; break; }
+  const currentRows = tbody.children;
+  let sameOrder = currentRows.length === order.length;
+  if (sameOrder) for (let index = 0; index < order.length; index++) {
+    if (currentRows[index] !== rows.get(order[index]).rowElement) { sameOrder = false; break; }
   }
-  if (!same) for (const key of order) tbody.appendChild(rows.get(key).tr);
+  if (!sameOrder) for (const key of order) tbody.appendChild(rows.get(key).rowElement);
 
   const age = newest ? Math.max(0, now - newest) : 0;
   setText(document.getElementById('age'), newest ? ageText(age) + (age > PIN_STALE ? ' · 已过时' : '') : '—');
@@ -315,17 +329,17 @@ async function tick() {
   if (busy) return;
   busy = true;
   try {
-    const r = await fetch('/cgi-bin/monitor', {cache: 'no-store'});
-    const d = await r.json();
-    if (d.err) throw new Error(d.err);
+    const response = await fetch('/cgi-bin/monitor', {cache: 'no-store'});
+    const data = await response.json();
+    if (data.err) throw new Error(data.err);
     document.getElementById('dot').className = 'dot ok';
     setText(document.getElementById('state'), '实时');
     setText(document.getElementById('clock'), new Date().toLocaleTimeString('zh-CN'));
-    upSec = +d.up || 0;
-    render(d.pin || [], d.t || 0);
-  } catch (e) {
+    upSec = +data.up || 0;
+    render(data.pin || [], data.t || 0);
+  } catch (error) {
     document.getElementById('dot').className = 'dot';
-    setText(document.getElementById('state'), '数据源断开：' + e.message);
+    setText(document.getElementById('state'), '数据源断开：' + error.message);
   } finally {
     busy = false;
   }

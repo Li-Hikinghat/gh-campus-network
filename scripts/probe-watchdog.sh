@@ -108,7 +108,7 @@ check_one() {
 		campus-drcom)
 			enabled=$(uci -q get campus-drcom.main.enabled 2>/dev/null)
 			case "$enabled" in 0|off|false|no|disabled) return 0 ;; esac ;;
-		monitor) [ ! -e /tmp/gh-monitor-stopped ] || return 0 ;;
+		monitor) [ ! -e /tmp/monitor-stopped ] || return 0 ;;
 	esac
 	load_service || { say "$name 无法读取 procd 状态，跳过"; return 0; }
 	running=$(field "$instance" running)
@@ -138,8 +138,8 @@ check_one() {
 	fi
 	# 仅新版注册的可选跳转实例需要兜底。未装面板、LAN 尚未就绪时没有 jump。
 	if [ "$name" = disguise-gate ] && [ "$(field jump running)" = false ] &&
-		[ ! -e /tmp/gh-monitor-stopped ] && [ -s /www/monitor/index.html ] &&
-		[ -x /www/cgi-bin/monitor ] && [ -x /usr/libexec/gh-monitor-jump/jump ]; then
+		[ ! -e /tmp/monitor-stopped ] && [ -s /www/monitor/index.html ] &&
+		[ -x /www/cgi-bin/monitor ] && [ -x /usr/libexec/monitor-jump/jump ]; then
 		instance=jump
 		recover "$name.jump" reload '跳转进程不在'
 	fi

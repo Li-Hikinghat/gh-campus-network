@@ -30,9 +30,6 @@ campus-network/
 │   ├── urandom.sh                 # 真随机节拍（/dev/urandom + 拒绝采样，无取模偏置）
 │   ├── dns-pin.sh                 # 域名钉到"当前可用"的边缘 IP，向面板上报钉住状态
 │   ├── dns-pin.conf.example       # 候选 IP 配置样例（host|探测URL|候选IP）
-│   ├── edge-dns.sh                # 替代实现：评分选路 + 多 A 钉住（与 dns-pin 二选一）
-│   ├── edge-dns.conf.example      # EdgeDNS 配置样例（域名|探测URL|候选IP[|测速URL]）
-│   ├── edge-dns.env.example       # EdgeDNS 现场覆盖样例（路径与开关）
 │   ├── wifi24off.init             # 关 2.4G AP（等 ra0 出现再 down）
 │   ├── apbridge.init              # 开机把 ra0 挪进 br-campus（一次性任务）
 │   ├── firewall.dsh               # 封 Teredo
@@ -46,8 +43,7 @@ campus-network/
 │   ├── portal-protocol.md         # 门户协议与抓包证据
 │   ├── net-state.md               # "有网/没网"的口径：四态理由、判据顺序、新增模块怎么写
 │   ├── probe-cadence.md           # 探测节拍实测：路由器各脚本的真实间隔 + 小米设备的行为
-│   ├── dns-pin.md                 # DNS 钉住的客户端侧坑、故障注入与回滚
-│   └── edge-dns.md                # EdgeDNS（评分 + 多 A）的规则、状态契约、部署与共存注意
+│   └── dns-pin.md                 # DNS 钉住的客户端侧坑、故障注入与回滚
 └── tools/
     ├── privacy-audit.py           # 发布前自检：手机号/MAC/内网IP/口令/令牌/私钥/身份证/本地路径
     ├── privacy-check.sh           # 用本机 .privacy-terms 黑名单扫暂存区 + 全部历史

@@ -382,7 +382,7 @@ function renderPin(list, now) {
     setText(r.state, PIN_LABEL[g.st]);
     // c = 本轮实探地址数（旧地址 + 池内 + 新解析）。老固件写的状态行没有 c，退回不带数字的说法
     const c = +g.worst.c || 0;
-    const stTitle = g.st === 'pinned' ? '当前钉住的地址探测通过'
+    const stTitle = g.st === 'pinned' ? '当前首选地址探测通过'
             : g.st === 'silent' ? '静默中（夜间静默或无网静默），本轮未探测'
             : g.st === 'offline' ? '当前无网，本轮未探测'
             : g.st === 'failing' ? (c ? '新旧 ' + c + ' 个IP全不可达qwq'

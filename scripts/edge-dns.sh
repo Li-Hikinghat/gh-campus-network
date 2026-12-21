@@ -140,6 +140,8 @@ SHRINK_ROUNDS="${EDNS_SHRINK_ROUNDS:-4}"
 # 的池内地址一并写入 hosts（从未成功/只有超时/过期的不下发，避免客户端轮转时拿到坏 IP）。
 # 0 = 不设年龄上限（回退为下发全部池内地址）。
 MULTI_A_MAX_AGE="${EDNS_MULTI_A_MAX_AGE:-3600}"
+HOSTS_SYNC_INTERVAL="${EDNS_HOSTS_SYNC_INTERVAL:-3600}"
+HOSTS_SYNC_STAMP="${EDNS_HOSTS_SYNC_STAMP:-/tmp/edge-dns/hosts-sync.stamp}"
 
 # ---- 域名变动分（独立于 IP 质量分；只驱动池策略与可观测，不并入 raw/score）----
 # 事件只认"外部强制变动"：故障后找到替代地址 = switch；池全不可达按连续轮数计
@@ -1153,10 +1155,19 @@ hosts_lines() {
 
 rebuild_hosts() {
 	say "rebuild hosts"
+	hosts_candidate_file="/tmp/edge-dns.hosts.new.$$"
 	{
 		echo "# managed by /usr/libexec/edge-dns.sh (multi-A); do not edit"
 		hosts_lines
-	} > "$HOSTS.tmp" && mv "$HOSTS.tmp" "$HOSTS"
+	} > "$hosts_candidate_file" || { rm -f "$hosts_candidate_file"; return 1; }
+	if [ -f "$HOSTS" ] && awk 'NR == FNR { old[++old_count] = $0; next } { new[++new_count] = $0 } END { if (old_count != new_count) exit 1; for (i = 1; i <= old_count; i++) if (old[i] != new[i]) exit 1; exit 0 }' "$HOSTS" "$hosts_candidate_file" 2>/dev/null; then
+		rm -f "$hosts_candidate_file"
+		return 0
+	fi
+	cp "$hosts_candidate_file" "$HOSTS.tmp" && mv "$HOSTS.tmp" "$HOSTS" || { rm -f "$hosts_candidate_file"; return 1; }
+	rm -f "$hosts_candidate_file"
+	mkdir -p "${HOSTS_SYNC_STAMP%/*}" 2>/dev/null
+	date +%s > "$HOSTS_SYNC_STAMP" 2>/dev/null
 
 	[ "$NO_RELOAD" = 1 ] && return 0
 	index=0; stable_rounds=0
@@ -1627,11 +1638,20 @@ fi
 # 期望内容 = 每个已钉住域名 × 池内全部 IP，按排序后集合比较（顺序不敏感）
 # 本轮自己改过池/state（hosts_dirty=1）时 hosts 本来就待重建，不再误报成外部漂移
 if [ "$hosts_dirty" != 1 ] && [ -s "$STATE" ]; then
-	expected_hosts="$(hosts_lines | sort)"
-	actual_hosts="$(awk 'NF == 2' "$HOSTS" 2>/dev/null | sort)"
-	if [ "$expected_hosts" != "$actual_hosts" ]; then
+	if ! awk 'NR == FNR { state_ip[$1] = $2; next } NF == 2 { seen_host[$2] = 1; if ($1 == state_ip[$2]) current_seen[$2] = 1 } END { for (host in state_ip) if (!(host in seen_host) || !(host in current_seen)) exit 1; for (host in seen_host) if (!(host in state_ip)) exit 1; exit 0 }' "$STATE" "$HOSTS" 2>/dev/null; then
 		hosts_dirty=1
-		log "hosts/pool mismatch: hosts drift detected"
+		log "hosts/pool mismatch: state drift detected"
+	else
+		expected_hosts="$(hosts_lines | sort)"
+		actual_hosts="$(awk 'NF == 2' "$HOSTS" 2>/dev/null | sort)"
+		if [ "$expected_hosts" != "$actual_hosts" ]; then
+			last_hosts_sync=$(cat "$HOSTS_SYNC_STAMP" 2>/dev/null)
+			case "$last_hosts_sync" in ''|*[!0-9]*) last_hosts_sync=0 ;; esac
+			if [ $((NOW - last_hosts_sync)) -ge "$HOSTS_SYNC_INTERVAL" ]; then
+				hosts_dirty=1
+				log "hosts/pool mismatch: candidates changed -> rate-limited rebuild"
+			fi
+		fi
 	fi
 fi
 

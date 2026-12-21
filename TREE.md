@@ -6,7 +6,7 @@
 campus-network/
 ├── README.md                      # 项目概览、整体架构和断网排查
 ├── CHANGELOG.md                   # 历史变更记录
-├── AGENTS.md                      # AGENT 贡献纪律（文档脱敏 / 提交规范）
+├── AGENTS.md                      # AGENT 贡献纪律（文档脱敏 / 语言 / 提交规范）
 ├── TREE.md                        # 目录树（本文）
 ├── SKILL.md                       # 可执行手册（部署命令 / 验证 / 回滚 / 纪律）
 ├── LICENSE / LICENSE.zh-CN.md     # PolyForm Noncommercial 1.0.0（禁止商用）

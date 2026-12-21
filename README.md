@@ -2,7 +2,7 @@
 
 高校校园网的 Dr.COM 自动认证、掉线诊断和路由器监控脚本。实测环境为一台 MTK Filogic 路由器、ImmortalWrt 21.02-SNAPSHOT 和中国移动线路。电信线路未验证。
 
-[部署手册](SKILL.md) · [验收清单](SKILL.md#验收清单) · [回滚](SKILL.md#回滚) · [网络状态说明](reference/net-state.md) · [目录树](TREE.md) · [历史变更记录](CHANGELOG.md)
+[部署skill](SKILL.md) · [验收清单](SKILL.md#验收清单) · [回滚](SKILL.md#回滚) · [网络状态说明](reference/net-state.md) · [目录树](TREE.md) · [历史变更记录](CHANGELOG.md)
 
 > **安装前请备份网络和防火墙配置，保留有线 LAN 管理通道。** 即使不传 `--switch`，[安装脚本](scripts/install.sh) 也会暂停 LAN 外发。校园口未成为默认出口时，客户端会一直无法上网。
 

@@ -108,7 +108,7 @@ git push --force --all && git push --force --tags
 | 腾讯云 DNSPod `doh.pub`                                                             | 取真实 A 记录做候选（绕开本地投毒）                              | DoH（RFC 8484，HTTPS 443）        | `dns-pin.sh`                                                                             |
 | 阿里云公共 DNS `dns.alidns.com`                                                     | 第二 DoH 源（池 ≤3 时与 `doh.pub` 随机顺序请求，探到可用即短路） | DoH（HTTPS 443，`/resolve` JSON） | `dns-pin.sh`                                                                             |
 | 阿里云公共 DNS `223.5.5.5`                                                          | 判本地 DNS 是否被投毒 / 线路是否断                               | DNS（UDP 53）                     | `diag-log.sh`                                                                            |
-| 校内门户 `http://1.1.1.1:8888/`                                                     | 用**自己的**账号做认证                                           | HTTP                              | `campus-drcom.sh`                                                                        |
+| 校内门户 `http://1.1.1.1:8888/`                                                     | 用**自己的**账号做认证；外网无响应时判门户是否仍应答             | HTTP                              | `campus-drcom.sh`、`campus-guard.sh`                                                     |
 | `connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com` 的 `generate_204` | 判认证是否真的通了（只认 204）                                   | HTTP                              | `campus-drcom.sh`、`campus-guard.sh`、`wan-probe.sh`、`probe-watchdog.sh`、`diag-log.sh` |
 | 自己在 `dns-pin.conf` 里列出的目标站点                                              | 只判可达性                                                       | HTTPS HEAD，必要时前 1 KB         | `dns-pin.sh`                                                                             |
 | `ua-check.stagoh.com`（UA3F 项目自带的检测页，可改 `DISGUISE_GATE_FUNC_URL`）       | 确认 UA 改写真的生效                                             | HTTP                              | `disguise-gate.sh`                                                                       |
@@ -285,7 +285,7 @@ logread | grep campus-drcom        # 期望 "authenticated OK (probe 204)"
 
 顺带把**空会话号**这条路堵了：`sid` 为空时以前会拼出 `webauth.do;JSESSIONID-BOSS-0=?qs`（带着空的会话号去登录，门户回 200 但不放行，日志里只剩 `http=200`，最难查）。现在拿不到会话号就改走不带 `;JSESSIONID` 后缀的入口，并显式记一条 `WARN: no JSESSIONID`。
 
-**不定期 00:00 全校统一踢下线**：门户清掉所有在线会话。表现是 `generate_204` 由 204 变 302、日志出现 `still blocked after login`、`campus-guard` 可能短暂标 `degraded`。**这是正常现象，不要排障、不要重启服务**——`campus-drcom` 下一轮（≤60s）自动重登，通常只断十几秒。向用户解释一句即可，别去动 `ua3f`/`network`。
+**不定期 00:00 全校统一踢下线**：门户清掉所有在线会话。表现是 `generate_204` 由 204 变 302、日志出现 `still blocked after login`、`campus-guard` 可能短暂标 `degraded`。**这是正常现象，不要排障、不要重启服务**——`campus-drcom` 下一轮（≤60s）自动重登，通常只断十几秒。向用户解释一句即可，别去动 `ua3f`/`network`。若学校属于"认证成功但外网不通"的隐蔽宵禁型，看门狗会标 `curfew`（见第 4 步），那同样不是故障。
 
 **只有确认"整夜都登不上"才开夜间静默**（只是零点踢下线的话，见上一条，别开）：
 
@@ -357,13 +357,21 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 
 看门狗不改路由。它负责更新认证许可，另写缓存、心跳和故障标记。**本轮未确认在线就撤销许可**，无需等到第 3 次失败。只有本轮绑定校园口并返回 `204` 才能续期。
 
-| 探测结果             | 看门狗动作                                                                                                                        |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `204`                | `dead=0`；若之前是 degraded 就清标记并记 `RECOVERED`                                                                              |
-| `302` / `200`        | `dead=0`（线路通、只是被门户劫持）；从 degraded 回来时顺便催一次登录                                                              |
-| 其它（000/404/503…） | `dead+1`；前 3 次记 `strike n/3`，第 3 次写 `/tmp/campus-guard.state`（内容 `degraded`）并记一条 `DEGRADED`，之后保持沉默继续探测 |
+| 探测结果             | 看门狗动作                                                                                                                                    |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `204`                | `dead=0`；若之前有标记就清掉并记 `RECOVERED`                                                                                                  |
+| `302` / `200`        | `dead=0`（线路通、只是被门户劫持）；从 `degraded` 回来时顺便催一次登录；从 `curfew` 回来时先看保留期（见下）                                  |
+| 其它（000/404/503…） | `dead+1`；前 3 次记 `strike n/3`；第 3 次起定性：外网**毫无响应**（`000`）且门户仍应答 → 写 `curfew`，否则写 `degraded`；之后保持沉默继续探测 |
 
-`/tmp/campus-guard.state` 只剩"标记"作用：`diag-log` 的 `st=` 字段、`wb-blackbox` 的 `degraded-enter` 快照读它。**看到 `st=degraded` 表示校园口真的不通了，脚本不会去动路由，也不会假装修好了。**
+`/tmp/campus-guard.state` 只剩"标记"作用：`diag-log` 的 `st=` 字段、`wb-blackbox` 的 `degraded-enter` 快照、`net-state.sh` 的状态词都读它。**看到 `st=degraded` 表示校园口真的不通了，脚本不会去动路由，也不会假装修好了。**
+
+**`curfew`（隐蔽宵禁，2026-12-22 新增）**：有些学校在特定时段只放行认证服务器——登录照常成功，外网全断，会话还会被周期性踢掉。这时探测码是 `000`，和"校园口断了"一模一样，区别只在**门户还应答**。所以第 3 次失败起，看门狗会按限频（默认 60 秒）发一次门户 HTTP 请求来定性：
+
+- 门户有应答 → 写 `curfew`：能认证但外网不通。**不催登录**（催了也白催，还会白刷门户）；标记在 `302`（会话被踢）上保留一段时间（默认 30 分钟，按 uptime 算、有新证据就续期），外网恢复（`204`）才清。
+- 门户也没响应 → 写 `degraded`，和以前一样。
+- `404` / `503` 这类"端点自己答了话"的结果一律算 `degraded`：外网其实是通的，是探针坏了，不能说成学校的策略。
+
+它只是**状态码**，不改登录节奏：认证脚本照旧按自己的退避重试。要不要在夜里彻底静默，仍按上面"只有确认整夜都登不上才开夜间静默"那条自己决定。
 
 真断了怎么办：查物理链路和 DHCP 租约（`ip -4 addr show br-campus`、`ip route show default`），链路回来后 netifd 自己会把默认路由放回去，脚本下一轮就记 `RECOVERED`。**不要**手工 `ip route add default` 硬顶——那是临时遮住症状。
 
@@ -384,17 +392,18 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
   - 其余场景和 guard 探的是同一个 URL、同一条默认路由，一轮之内的结果就是同一件事
 - 判定共享是否真生效：看缓存时间戳的步进是否都落在 guard 的随机区间里（12–28 s）。**出现 5–10 s 的密集段**说明 guard 正在连续失败重试；步进变成固定 20/40/60 的整齐交替，则说明某个读方也在写
 
-**"有网 / 没网"的判定收在一个文件里**（`scripts/net-state.sh`，2026-12-13 新增）。上面统一了"探一次"，但"码 → 结论"原先还是各写各的，历史上真出过两次事故：`netguard` 把 302 当断网去回滚拓扑、看门狗把"探针坏了"当"网断了"摘路由。现在把结论也收成一处，四个状态：
+**"有网 / 没网"的判定收在一个文件里**（`scripts/net-state.sh`，2026-12-13 新增）。上面统一了"探一次"，但"码 → 结论"原先还是各写各的，历史上真出过两次事故：`netguard` 把 302 当断网去回滚拓扑、看门狗把"探针坏了"当"网断了"摘路由。现在把结论也收成一处，五个状态：
 
-| 状态      | 触发                                      | 含义               | 谁能拿它做判断         |
-| --------- | ----------------------------------------- | ------------------ | ---------------------- |
-| `online`  | `204`                                     | 线路通、已认证     | 任何"必须出网"的事     |
-| `captive` | `302` / `200`                             | 线路通、被门户劫持 | **不能**出网，要催登录 |
-| `offline` | `000`/超时/无默认路由/guard 已标 degraded | 真不通             | 只能报障               |
-| `unknown` | 探测库缺失、无探测地址                    | 判不了             | **什么推断都不要做**   |
+| 状态      | 触发                                        | 含义                         | 谁能拿它做判断         |
+| --------- | ------------------------------------------- | ---------------------------- | ---------------------- |
+| `online`  | `204`                                       | 线路通、已认证               | 任何"必须出网"的事     |
+| `captive` | `302` / `200`                               | 线路通、被门户劫持           | **不能**出网，要催登录 |
+| `curfew`  | guard 已标 `curfew`（门户可达、外网无响应） | 能认证但外网不通（隐蔽宵禁） | **不能**出网，重登无用 |
+| `offline` | `000`/超时/无默认路由/guard 已标 `degraded` | 真不通                       | 只能报障               |
+| `unknown` | 探测库缺失、无探测地址                      | 判不了                       | **什么推断都不要做**   |
 
 ```sh
-/usr/libexec/net-state.sh -g        # online / captive / offline / unknown（退 0/2/1/3）
+/usr/libexec/net-state.sh -g        # online / captive / curfew / offline / unknown（退 0/2/4/1/3）
 /usr/libexec/net-state.sh -j        # {"state":"online","code":"204","age":"3","source":"cache"}
 ```
 
@@ -408,22 +417,22 @@ net_wait online 120 || echo "还没网"      # 等，超时 124
 - **不要自己 `curl generate_204`**：多一个探测器就多一份"探针坏了"，而且会和 `campus-guard` 的结论打架——打架时没法判断谁对。
 - 判据顺序是"先便宜后贵"：无默认路由直接判 → 缓存 ≤40s 直接用 → 过期才自己探（原子写回缓存）。
 - `unknown` 不触发任何动作。它持续出现说明 UCI 探测地址或 `wan-probe.sh` 坏了，要单独修，别让下游各自兜底。
-- 完整契约（四态理由、变量表、新增模块写法、已知边界）见 `reference/net-state.md`。
+- 完整契约（五态理由、变量表、新增模块写法、已知边界）见 `reference/net-state.md`。
 - **节拍为什么要随机**、以及一台真实小米设备实测下来"根本不做周期探测"的证据，见 `reference/probe-cadence.md`。
 - 已接入的模块：`dns-pin.sh`（非 `online` 直接跳过本轮，面板保持上一轮数据）。
 
 装完这一套后，路由器上"持续对外探测"的进程就是下面这些（排查异常流量时按这张表对）：
 
-| 进程              | 间隔                                         | 目标                                                        | 用途                   |
-| ----------------- | -------------------------------------------- | ----------------------------------------------------------- | ---------------------- |
-| `campus-guard.sh` | 12–28s 真随机（失败 5–10s，degraded 20–40s） | `generate_204`（主备顺序，主挂才探备）                      | 出口看门狗（**写方**） |
-| `diag-log.sh`     | 30±10s 真随机                                | 复用缓存 + `nslookup www.baidu.com 223.5.5.5`               | 诊断日志（可选）       |
-| `campus-drcom.sh` | 60s（失败退避至 1800s）                      | 复用缓存（登录后确认、`once` 才真探）                       | 认证保活               |
-| `wb-blackbox.sh`  | 60s                                          | 复用缓存                                                    | 故障取证触发           |
-| `dns-pin.sh`      | cron 1min / 实跑 2–6min，00:00–07:59 静默    | 各域名 `https://<host>/robots.txt`（HEAD）；**无网时 0 次** | DNS 钉住               |
-| `ntpd`            | 64s→1024s 退避                               | 腾讯/阿里/国家授时 NTP                                      | 时钟                   |
+| 进程              | 间隔                                         | 目标                                                                      | 用途                   |
+| ----------------- | -------------------------------------------- | ------------------------------------------------------------------------- | ---------------------- |
+| `campus-guard.sh` | 12–28s 真随机（失败 5–10s，degraded 20–40s） | `generate_204`（主备顺序，主挂才探备）；外网无响应时每 60s 一次门户可达性 | 出口看门狗（**写方**） |
+| `diag-log.sh`     | 30±10s 真随机                                | 复用缓存 + `nslookup www.baidu.com 223.5.5.5`                             | 诊断日志（可选）       |
+| `campus-drcom.sh` | 60s（失败退避至 1800s）                      | 复用缓存（登录后确认、`once` 才真探）                                     | 认证保活               |
+| `wb-blackbox.sh`  | 60s                                          | 复用缓存                                                                  | 故障取证触发           |
+| `dns-pin.sh`      | cron 1min / 实跑 2–6min，00:00–07:59 静默    | 各域名 `https://<host>/robots.txt`（HEAD）；**无网时 0 次**               | DNS 钉住               |
+| `ntpd`            | 64s→1024s 退避                               | 腾讯/阿里/国家授时 NTP                                                    | 时钟                   |
 
-合计约 540 次/小时（guard 180 + diag 120 + dns-pin 60–180 + ntpd 15）；**断网期间 dns-pin 这一档归零**。
+合计约 540 次/小时（guard 180 + diag 120 + dns-pin 60–180 + ntpd 15）；**断网期间 dns-pin 这一档归零**。外网无响应期间，看门狗每 60 秒多一次门户可达性请求（最多 60 次/小时），恢复后归零。
 
 `net-state.sh` 自身不发周期性请求：缓存 ≤40s 直接用，只有写方卡死时才会补一次（≤1 次/轮）。
 
@@ -869,8 +878,9 @@ LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量
 | 1      | 闸门 `gate=error` 或 `gate=closed` | 分别提示无法确认阻断规则、认证尚未确认或本机处理服务异常 |
 | 2      | 探针 `offline`                     | 校园网断线（带 code 与结论年龄）                         |
 | 3      | 探针 `captive`                     | 校园网未认证，campus-drcom 正在退避重试                  |
-| 4      | `campus-guard` 有 degraded 标记    | 出口连续 3 次探测失败                                    |
-| 5      | 都正常                             | 不显示                                                   |
+| 4      | 探针 `curfew`                      | 已认证但外网不通（疑似隐蔽宵禁），重登无用               |
+| 5      | `campus-guard` 有异常标记          | 出口连续 3 次探测失败（`degraded` 或 `curfew`）          |
+| 6      | 都正常                             | 不显示                                                   |
 
 闸门状态优先显示。路由器本机仍能发起探测，但上游也可能断线。请结合横幅和出口探测结果判断原因。
 
@@ -1204,7 +1214,7 @@ backup_usable() {
 }
 ```
 
-然后把主循环里"标 degraded"那一支换成：
+然后把主循环里"标 degraded"那一支换成（2026-12-22 起这一支的定性收进了 `mark_failure`，改之前先读函数里的注释）：
 
 ```sh
         *)
@@ -1336,6 +1346,7 @@ curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/                # 必须�
 - [ ] 若做了 DNS 钉住（选做 D）：`cat /etc/dns-pin.pool` 每个域名 2–8 个地址；抖动域名的池子会变大、稳定域名的池子会缩到 2 个后停住
 - [ ] 若做了 DNS 钉住（选做 D）：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
 - [ ] **已告知用户**：每天 00:00 会被统一踢下线一次，属正常，脚本 ≤60s 自动重登（若开了夜间静默则要等静默结束）
+- [ ] 若学校属于"认证成功但外网不通"的隐蔽宵禁型：夜间 `cat /tmp/campus-guard.state` 为 `curfew`、`sh /usr/libexec/net-state.sh -g` 输出 `curfew`，面板横幅写"已认证但外网不通（疑似隐蔽宵禁）"；外网恢复后标记自动清除
 - [ ] 断电重启后以上全部自动恢复
 - [ ] 若装了黑匣子：`sh /usr/libexec/wb-blackbox.sh disk` 输出的目录，就是电脑上挂载点能看到的那一层（不是高一层的磁盘根）
 
@@ -1368,5 +1379,6 @@ curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/                # 必须�
 - **OpenWrt 固件选择器**（买设备前查是否有官方支持）：https://firmware-selector.openwrt.org/
 - **ImmortalWrt**（国内常用分支）：https://immortalwrt.org/
 - **ImmortalWrt 下载**（建议 24.10+，自带 nftables）：https://downloads.immortalwrt.org/
+- ’隐宵禁‘ 的内容来自 [**QinJackson**](https://qinjackson.github.io/posts/campus-network-openwrt/#561-%E5%85%88%E5%88%A4%E6%96%AD%E4%BD%A0%E4%BB%AC%E5%AD%A6%E6%A0%A1%E5%B1%9E%E4%BA%8E%E5%93%AA%E4%B8%80%E7%A7%8D) ，已获得原作者授权，此部分内容禁止商用
 
-> 本文由 DSH 协助整理。若门户改版导致参数变化，先看 `reference/portal-protocol.md` 的抓包证据，再重新抓一次 302 的 Location。
+> 本文由 DeepSeek Flsh 1017/1214 协助整理。若门户改版导致参数变化，先看 `reference/portal-protocol.md` 的抓包证据，再重新抓一次 302 的 Location。

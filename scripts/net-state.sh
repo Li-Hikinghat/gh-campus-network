@@ -6,9 +6,10 @@
 # 拓扑；看门狗曾把"探针坏了"当成"网断了"。现在映射收在这一处，新模块只调用，
 # 不再自己判断。
 #
-# 四态（不是二态，因为 302 既不是"有网"也不是"断网"）：
+# 五态（不是二态，因为 302 既不是"有网"也不是"断网"）：
 #   online   204        能直连外网（已认证）——只有这个状态允许做"必须出网"的事
 #   captive  302 / 200  线路通、被门户劫持（未认证）——能修，不是断网
+#   curfew   看门狗标了 curfew：门户仍应答（能认证）但外网连续不通——隐蔽宵禁，重登无用
 #   offline  000/超时/无默认路由/看门狗已判 degraded
 #   unknown  探测库缺失，或拿不到任何探测地址（此时不要做任何"网坏了"的推断）
 #
@@ -16,17 +17,18 @@
 #   1) 没有默认路由                         → offline，不花 6 秒去探
 #   2) 共享缓存够新（写方每 20s 一轮）        → 直接用，不发请求
 #   3) 缓存过期                              → 自己探一次并原子写回缓存
-#   4) 看门狗已标 degraded 且本轮码非 204     → offline（连续 3 次失败的结论比单次码稳）
+#   4) 看门狗已标异常且本轮码非 204          → 按标记内容判 curfew 或 offline
+#                                              （连续 3 次失败的结论比单次码稳）
 #
 # 库用法：
 #   . /usr/libexec/net-state.sh
 #   net_state                                  # 之后读 $NET_STATE / $NET_CODE / $NET_SOURCE / $NET_AGE
 #   net_is_online && echo 可以出网
-#   net_is_linked && echo 线路是活的（online 或 captive）
+#   net_is_linked && echo 线路是活的（online 或 captive；curfew 不算，外网不通）
 #   net_wait online 120 || echo 两分钟还没网
 #
 # 命令行用法：
-#   net-state.sh -g                 # 打印状态词；退出码 0=online 1=offline 2=captive 3=unknown
+#   net-state.sh -g                 # 打印状态词；退出码 0=online 1=offline 2=captive 3=unknown 4=curfew
 #   net-state.sh -r                 # 只打印原始探测码（204/302/000/noroute）
 #   net-state.sh -j                 # JSON：{"state":..,"code":..,"age":..,"source":..}
 #   net-state.sh -w captive -t 60   # 等某个状态，超时返回 124
@@ -106,9 +108,14 @@ net_state() {
 	# 缓存年龄要在"可能刚自探过"之后再读，否则自探那轮会报出过期前的旧年龄
 	command -v wan_probe_age >/dev/null 2>&1 && NET_AGE=$(wan_probe_age 2>/dev/null)
 
-	# 4) 看门狗已判降级，且当前码不是 204 → 认可它的结论
+	# 4) 看门狗已判异常，且当前码不是 204 → 认可它的结论。
+	#    标记内容决定结论：curfew（门户可达、外网不通）与 offline（真不通）不能混为一谈。
 	if [ "$NET_STATE" != online ] && [ -s "$NET_STATE_GUARD" ]; then
-		NET_STATE=offline
+		_guard_word=$(tr -d '\r\n' < "$NET_STATE_GUARD" 2>/dev/null)
+		case "$_guard_word" in
+			curfew) NET_STATE=curfew ;;
+			*)      NET_STATE=offline ;;
+		esac
 		NET_SOURCE="$NET_SOURCE+guard"
 	fi
 
@@ -121,7 +128,8 @@ net_is_online() {
 	[ "$NET_STATE" = online ]
 }
 
-# online 或 captive：线路是活的，只是可能没认证
+# online 或 captive：线路是活的，只是可能没认证。
+# curfew 不算：门户虽然活着，但外网不通，拿它当"线路可用"会白跑一轮。
 net_is_linked() {
 	[ -n "$NET_STATE" ] || net_state >/dev/null 2>&1
 	case "$NET_STATE" in online|captive) return 0 ;; esac
@@ -199,6 +207,7 @@ case "$MODE" in
 			online)  exit 0 ;;
 			offline) exit 1 ;;
 			captive) exit 2 ;;
+			curfew)  exit 4 ;;
 			*)       exit 3 ;;
 		esac
 		;;

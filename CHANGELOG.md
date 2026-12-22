@@ -67,3 +67,4 @@
 - 2026-12-22 **功能台账格式调整**：`/etc/feature-ledger` 改为列出**所有项目**（装没装都要列），每行 `项目序号_项目名_安装状态_谁主张安装的_Y-M-D`，例如 `1_edge-dns.sh_已安装_agent_2026-12-22`；`项目名` 用脚本/模块文件名，无独立脚本的配置类项目用简短中文名；`安装状态` 只写 `已安装` / `不安装`，`谁主张安装的` 只写 `用户` / `agent`。删除功能不再删行，改为把状态改成 `不安装` 并更新日期。见 `SKILL.md`「功能清单与变更核验」。
 - 2026-12-22 **清理重复的 DNS 钉住旧实现**：删除已被 `edge-dns.sh` 取代的 `scripts/dns-pin.sh` 与 `scripts/dns-pin.conf.example`，`reference/dns-pin.md` 合并重写为 `reference/edge-dns.md`；SKILL / README / TREE / monitor 中对 `dns-pin.sh` 的引用统一改为 `edge-dns.sh`。面板采集器读取的钉住状态文件默认改为 `/tmp/edge-dns.status`，并兼容旧路径 `/tmp/dns-pin.status`。
 - 2026-12-22 **修复 `SKILL.md` 头部元信息**：排版时被改坏的分界线已还原，描述恢复为纯文本，技能可正常解析加载。
+- 2026-12-22 **提交纪律补充推送流程**：`main` 有分支保护，需创建 PR 并等 `privacy` 检查通过后合并，不能直接推送。

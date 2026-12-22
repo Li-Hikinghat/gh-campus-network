@@ -1,6 +1,6 @@
 # AGENT 贡献纪律
 
-面向在本仓库工作的 AI / 自动化贡献者。动手前先读本文件；涉及路由器操作的，另见 [SKILL.md](SKILL.md) 的操作纪律。
+面向在本仓库工作的 AI / 自动化贡献者。动手前先读本文件；涉及路由器操作的，另见 [SKILL.md](SKILL.md) 的操作纪律与部署步骤。
 
 ## 1. 文档描述要模糊化，不列具体域名
 
@@ -25,10 +25,77 @@
 - 允许保留英文的仅限必须逐字照抄的内容：专有名词（OpenWrt、ImmortalWrt、UA3F、Dr.COM、WiFi、HTTP、HTTPS、DoH、IP、MAC、DNS 等）、文件名与路径、命令与参数、代码标识（配置键、字段、函数名）、日志原文、链接。
 - 引用命令输出、日志、报错原文时保持原样，不要翻译；解释与结论用中文。
 
-## 3. 提交纪律
+## 3. 提交纪律（每次 commit 前必做）
 
 - 未经用户明确要求，不要 `git commit` / `git push`。
-- 提交前确认新增内容已按第 1 节脱敏，并按仓库的隐私检查流程自查（见 [SKILL.md](SKILL.md) 与 `.github/workflows/privacy.yml`）。
+
+**这个仓库是公开的，提交即公开，而且 git 历史不可撤回。** 一次疏忽，真实参数就永久留在 `git log` 里；事后改工作区**没用**，只能重写全部历史 + `force push`，GitHub 上旧对象还可能被缓存。
+
+提交前逐条过：
+
+
+
+| 类别            | 占位写法                                 | 真实值绝不能进                         |
+| ------------- | ------------------------------------ | ------------------------------- |
+| 楼栋 VLAN       | `<楼栋VLAN>`                           | 四位数字，每栋不同                       |
+| 校园网 IP        | `10.x.x.x`、`10.x.x.1`、`<探测IP>`       | DHCP 段、网关、解析到的探测地址              |
+| 设备 / 芯片       | `<soc>.dbdc.b0.dat`、`MTK Filogic 系列` | 具体型号、整机型号                       |
+| 挂载点           | `/mnt/disk`                          | 含房间号 / 姓名的共享盘名                  |
+| 账号密码          | `<账号>`、`<密码>`                        | 手机号即账号，绝不写入                     |
+| 客户端 IP / MAC  | `10.x.x.x`、`aa:bb:cc:dd:ee:ff`       | 本人或同网段同学的                       |
+| 本机路径          | —                                    | `C:/Users/<name>`、`D:/file/...` |
+| 令牌 / 私钥 / 身份证 | —                                    | 任何形式                            |
+
+**注意：真实值本身也不能写进文档**，哪怕是以 "举例说这里曾经是 xxx" 的形式 —— 那样等于又泄一次。要拦具体值，用一个**只在本地存在**的黑名单：
+
+
+
+```
+# 一次性：把真实值写进本地黑名单（已被 .gitignore 忽略，永不提交）
+cat > .privacy-terms <<'EOF'
+<把真实挂载名、VLAN、网关、芯片型号、整机型号一行一个粘进来>
+EOF
+
+# 提交前跑这两条，必须全过
+python3 tools/privacy-audit.py     # 期望 CLEAN
+sh tools/privacy-check.sh          # 期望 OK（同时扫暂存区和全部历史）
+```
+
+装成钩子，让它自动挡：
+
+
+
+```
+cat > .git/hooks/pre-commit <<'EOF'
+#!/bin/sh
+python3 tools/privacy-audit.py || { echo "!! 有敏感信息，提交已阻止"; exit 1; }
+sh tools/privacy-check.sh || { echo "!! 命中本地黑名单，提交已阻止"; exit 1; }
+EOF
+chmod +x .git/hooks/pre-commit
+```
+
+**已经提交了才发现**：不要只改文件再提交一次（旧值还在历史里）。用 `git filter-branch -f --tree-filter '<替换脚本>' -- --all`，然后依次 `git update-ref -d refs/original/*` → `git reflog expire --expire=now --all` → `git gc --prune=now`，最后 `git push --force`。少任何一步，`git log --all -p | grep` 都还能搜到。
+
+更省事的等价做法（2026-12-13 实际用过）：装 `pip install git-filter-repo`（国内加 `-i https://mirrors.huaweicloud.com/repository/pypi/simple`），把替换规则写成文件后一次跑完，它会连带清 `refs/original` 和不可达对象：
+
+
+
+```
+# 规则文件：一行一条 old==>new，长值在前（避免被短值先吃掉）
+/mnt/<真实盘名>/<子目录>==>/mnt/disk/share
+<真实芯片型号>==><soc>
+<校园网关IP>==><探测地址>
+
+git bundle create ~/pre-rewrite.bundle --all        # 先备份，重写不可逆
+git filter-repo --force --replace-text replace.txt  # 会移除 origin，跑完重新 add
+git remote add origin <url>
+git log --all -p | grep -icE '<黑名单用 | 拼起来>'   # 必须为 0
+git push --force --all && git push --force --tags
+```
+
+**远端不会立刻干净**：force push 只换了分支指向，旧提交仍能按 SHA 取到（GitHub 的 PR 引用 `refs/pull/*`、缓存页面、以及别人本地的旧 clone 都算）。真要抹干净还得：删掉 / 重建那些未合并的 PR 分支 → 向 GitHub Support 发请求清理缓存对象（或直接删库重建）。**在这之前，那个口令 / 值必须视为已泄露，先轮换。**
+
+> 出处：2026-12 这个仓库把真实挂载名、楼栋 VLAN、校园网关、芯片型号、整机型号一起推到了公开仓库，最终靠 19 个提交全量重写才清掉。
 
 ## 4. 变量命名纪律
 

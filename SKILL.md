@@ -21,6 +21,8 @@ description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享�
 
 * 用户正在用网时（在跟你对话、在下载、在上课）默认不动；先约时间。
 
+* **备份最多只留两份**：脚本、配置等任何备份，同一目标最多保留两份，多的一律删除（保留最新两份）。新建备份前先清旧的，别攒成一堆。详见选做 E ⑥。
+
 
 
 | 动作                                          | 会断多久                                   | 要求                                                                  |
@@ -774,12 +776,14 @@ sh /usr/libexec/disguise-gate.sh status      \# äºæ¡è¯æ + é�
 æªç¡®è®¤è®¤è¯æ¶ï¼é¸é¨æ£æ¥æ¬æº `/monitor/`ã`/cgi-bin/monitor`ãééæ¶é´åç¬ç«è·³è½¬ç«ç¹ãä»æ£æ¥éè¿åï¼ææ LAN åå¾å¤é¨ç TCP 80 å¼å° LAN å°åç `18081` ç«¯å£ãç¬ç«ç uhttpd åªæä¾è·³è½¬ CGIï¼GET å HEAD è¿å `302`ï¼ç®æ åºå®ä¸º `http://<LAN å°å>/monitor/`ï¼ä¸å¸¦åç½åãè·³è½¬ä¾èµ `REDIRECT` æ¨¡åãé¢æ¿æªè£ãæ°æ®è¶è¿ 10 ç§æªæ´æ°æèªæ£å¤±è´¥æ¶ï¼æ¤éå¼å¯¼å¹¶ä¸¢å¼å¤åãå¼å¯¼è®¸å¯æé¿ 25 ç§ã
 
 ææºæçµèååºæ®é HTTP èç½æ¢æµæ¶ï¼ç³»ç»å¯è½å¼¹åºé¢æ¿ãHTTPSãQUICãä»ä½¿ç¨å å¯æ¢æµææ æ³è§£æååçè®¾å¤æ æ³é è¿ä¸ªæºå¶èªå¨è·³è½¬ï¼å¯ç´æ¥è®¿é® LAN å°åã
- **ä¸¤éä¿é©ï¼ç¼ºä¸ä¸å¯**ï¼é½æ¯ 2026-12-13 ä¸æ¬¡çå®æ­ç½æ¢æ¥çï¼ï¼
+ **两个兜底机制**（都是 2026-12-13 一次真实断网换来的）：
  ```bash
-\# â  è§åå¿«ç§èªæï¼UA3F çé¾æ´ä½æ¶å¤±ãä½è¿ç¨è¿å¨ -> æå¿«ç§è¡¥åå»ï¼ä¸éå¯ ua3f
-ls -la /etc/ua3f.mangle.snapshot        \# å¥åº·æ¶èªå¨çæï¼29 è¡
-\# â¡ cron æ¯åéèªæ£ï¼é¸é¨è¿ç¨æ­»äºä¹ä¸ä¼æåç½çæ­»ï¼procd å¯¹"éåºç  0"ä¸ respawnï¼
-crontab -l | grep disguise-gate          \# åºæ * * * * * /usr/libexec/disguise-gate.sh once ```
+ # ① 规则快照自愈：UA3F 的链整体消失、但进程还在 -> 按快照补回去，不重启 ua3f
+ ls -la /etc/ua3f.mangle.snapshot        # 健康时自动生成，29 行
+ # ② 进程看门狗：probe-watchdog 每 5 分钟检查运行状态和心跳，主进程不在就重启
+ crontab -l | grep probe-watchdog        # 只有 */5 * * * * /usr/libexec/probe-watchdog.sh ```
+
+**闸门只保留 procd 常驻的 `run` 一个评估入口。** 旧版另装过一条 `* * * * * /usr/libexec/disguise-gate.sh once` 的 cron 自检：它和常驻进程的判定并发执行，iptables 抢不到 xtables 锁时报错，被当成“规则缺失” → `lg_arm` → `lg_revoke` 清空两份许可 → 闸门关闭 15–35 秒，客户端就弹出“登录到 WLAN 网络”。2026-12-22 起删除该 cron 行和 `once` 子命令，守护进程退出后的兜底改由 `probe-watchdog` 承担（发现主进程不在或心跳过期就重启，最坏约 5 分钟）。`lan-gate.sh` 里所有 `iptables` / `ip6tables` 调用统一带 `-w 2`，并发时等锁而不是把抢锁失败当成规则缺失。
 
 å½å¤©è¸©çåï¼é¸é¨å®æ¤è¿ç¨éé»éåº â é¾åå¨ `DROP` â åç½é»äº 9 åéï¼`gate: closed` ä½ `reason: å¨é¨éè¿`ã**çå°"è¯ä¸åºæ¥å´å³ç"æ"å¨éè¿å´å³ç"ï¼åçè¿ç¨å¨ä¸å¨**ï¼`pidof -s` æ²¡æå°± `/etc/init.d/disguise-gate restart`ã
 
@@ -1117,7 +1121,8 @@ touch /etc/edge-dns.hosts /etc/edge-dns.state /etc/edge-dns.pool   # 池子首�
 uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/edge-dns.hosts'
 uci commit dhcp
 /etc/init.d/dnsmasq reload                            # 生成新配置
-echo '* * * * * /usr/libexec/edge-dns.sh' >> /etc/crontabs/root   # 每分钟唤醒，按每域名 60–300 秒自适应节拍探测
+( crontab -l 2>/dev/null | grep -v '/usr/libexec/edge-dns\.sh'
+  echo '* * * * * /usr/libexec/edge-dns.sh' ) | crontab -   # 每分钟唤醒，按每域名 60–300 秒自适应节拍探测（先清旧行，重复执行也只有一条）
 /etc/init.d/cron restart
 EDNS_DRY=1 /usr/libexec/edge-dns.sh                    # 干跑：落点前移到 /tmp/edge-dns/dry，不碰线上
 /usr/libexec/edge-dns.sh                               # 实跑
@@ -1319,15 +1324,15 @@ rm -rf /root/ipid
 command -v stat || echo "没有 stat：别用 mtime 做过期判断"
 ```
 
-**⑥ 代码备份文件**：`/usr/libexec/*.bak*` 每次现场改脚本都会多一份，实测能堆到 20 个 / 150KB。仓库有 git 历史，这些就地删：
+**⑥ 备份文件：最多只留两份，多的一律删除**
 
-
+任何备份——脚本备份（`/usr/libexec/*.bak*`、`/etc/init.d/*.bak*`）、配置备份（`/etc/config/*.bak*`）、手工改名的 `*.bak` / `*.bak-日期`——同一份文件**最多保留两份**，超出的一律删除，永远只留最新的两份。每次新建备份前先看一眼目录，超过两份就先删旧的。
 
 ```
-rm -f /usr/libexec/*.bak /usr/libexec/*.bak.*
+ls -lt /usr/libexec/*.bak* /etc/init.d/*.bak* /etc/config/*.bak* 2>/dev/null   # 按时间看，同一目标只留最新两份
 ```
 
-**不要**顺手删 `/etc/config/*.bak*`—— 那是配置的唯一本地回滚点（尤其 `network.bak.*`、`network.good`）；`firewall.bak.*` 这种时间戳备份留最近一两份即可。
+`/etc/config/network.bak.*` 这类配置备份是本地回滚点，不要全删——按上面的上限留最新两份；`network.good` 这种没有时间戳的固定回滚点不算备份，别动。
 
 ### 选做 F：2.4G 做备用出口（手机热点 / 另一台 AP 当备份上行）
 

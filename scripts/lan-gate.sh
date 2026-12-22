@@ -8,6 +8,12 @@ LG_PORT=18081
 LG_HOLD=/tmp/lan-gate-installing
 LG_EPOCH=/tmp/lan-gate-revoked
 
+# xtables-legacy 拿不到锁会直接报错退出，命令输出与"规则不存在"无法区分。
+# 并发调用（常驻判定、firewall reload 的 arm、安装脚本）时不能让抢锁失败被
+# 当成规则缺失，所以 iptables / ip6tables 一律等锁 2 秒再执行。
+iptables() { command iptables -w 2 "$@"; }
+ip6tables() { command ip6tables -w 2 "$@"; }
+
 lg_device() {
     ubus call "network.interface.$1" status 2>/dev/null |
         sed -n 's/.*"l3_device":[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
@@ -181,7 +187,7 @@ lg_arm() {
 
 # 本机检查不跟随重定向，不能拿路由器登录页、旧快照或外站响应当作面板。
 lg_http() {
-    curl -q -4 --interface lo --noproxy '*' -fs -m 2 "$@"
+    curl -q -4 --interface "$LG_IF" --noproxy '*' -fs -m 2 "$@"
 }
 
 lg_panel_ok() {

@@ -68,3 +68,8 @@
 - 2026-12-22 **清理重复的 DNS 钉住旧实现**：删除已被 `edge-dns.sh` 取代的 `scripts/dns-pin.sh` 与 `scripts/dns-pin.conf.example`，`reference/dns-pin.md` 合并重写为 `reference/edge-dns.md`；SKILL / README / TREE / monitor 中对 `dns-pin.sh` 的引用统一改为 `edge-dns.sh`。面板采集器读取的钉住状态文件默认改为 `/tmp/edge-dns.status`，并兼容旧路径 `/tmp/dns-pin.status`。
 - 2026-12-22 **修复 `SKILL.md` 头部元信息**：排版时被改坏的分界线已还原，描述恢复为纯文本，技能可正常解析加载。
 - 2026-12-22 **提交纪律补充推送流程**：`main` 有分支保护，需创建 PR 并等 `privacy` 检查通过后合并，不能直接推送。
+- 2026-12-22 **去除伪装闸门重复评估并清理同类冗余**：
+  - **闸门只保留 `run` 一个评估入口**：删除 crontab 里的 `* * * * * /usr/libexec/disguise-gate.sh once` 自检行与脚本的 `once` 子命令，`install.sh` 不再写入该行（并顺手过滤旧机残留）。两套评估并发时抢不到 iptables 锁直接报错，被当成规则缺失 → 清空许可 → 关闸 15–35 秒，手机随之弹出“登录到 WLAN 网络”。守护进程退出后的兜底由 `probe-watchdog` 承担。
+  - **`lan-gate.sh`**：`iptables` / `ip6tables` 统一包一层 `-w 2` 等锁；`lg_http` 的 `--interface lo` 改为 `$LG_IF`（实测 `lo` 下发不出包会超时，导致误判）。
+  - **`disguise-gate.sh` 快照回放去重**：`snapshot_restore` 回放前先清空 `UA3F` / `UA3F_OUTPUT` 链并删掉 `PREROUTING` / `OUTPUT` 里全部旧跳转，避免抢锁误报后每“恢复”一次就多叠一份规则。
+  - **文档**：`SKILL.md` 与 `reference/edge-dns.md` 中 `edge-dns.sh` 的 crontab 写入改为先清旧行再写（幂等）；`SKILL.md` 操作纪律与现场卫生 ⑥ 新增“备份最多只留两份，多的一律删除”的规则，并补充闸门单入口与等锁说明。

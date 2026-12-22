@@ -277,14 +277,14 @@ echo "  看现场: sh /usr/libexec/wb-blackbox.sh report"
 say "装探针看门狗（cron 每 5 分钟 + 开机 75s 补一轮）"
 # procd 只认"进程退出"，认不出"进程还在、循环卡死"——这一块靠心跳文件补。
 #
-# 每分钟补查一次。认证许可由校园口探测独立续期，once 不能代替它。
+# 闸门只有 procd 常驻的 run 一个评估入口。旧版会再写一条每分钟的
+# `disguise-gate.sh once` 自检；两套评估并发时撞 iptables 锁会误关闸，
+# 已移除（同时顺手把旧机子上的残留行过滤掉）。进程死了由上面的看门狗兜底。
 CRON_WD='*/5 * * * * /usr/libexec/probe-watchdog.sh'
-CRON_GATE='* * * * * /usr/libexec/disguise-gate.sh once'
 ( crontab -l 2>/dev/null | grep -vE 'probe-watchdog\.sh|disguise-gate\.sh'
-  echo "$CRON_WD"
-  echo "$CRON_GATE" ) | crontab -
+  echo "$CRON_WD" ) | crontab -
 if crontab -l 2>/dev/null | grep -q 'probe-watchdog\.sh'; then
-    echo "  已写入 crontab（看门狗 5min / 闸门自检 1min）"
+    echo "  已写入 crontab（看门狗 5min）"
 else
     echo "  !! crontab 写入失败，看门狗不会自动跑"
 fi

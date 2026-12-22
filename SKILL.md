@@ -28,12 +28,17 @@ description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享�
 
 ## 功能清单与变更核验（每次改动后必做）
 
-路由器上正在运行的功能统一记录在 `/etc/feature-ledger`，一行一个，格式为 `YYYY-MM-DD 精简标题`。
+路由器上留存的项目清单在 `/etc/feature-ledger`，一行一个。**所有项目都要列出来**（无论装没装），格式为 `项目序号_项目名_安装状态_谁主张安装的_Y-M-D`，例如 `1_edge-dns.sh_已安装_agent_2026-12-22`。
 
-- 只写添加日期和精简标题，不写路径、参数或实现内容。
-- 新增功能上线后追加一行；日期取该功能首次在路由器上生效的日期。
-- 每次改动路由器之后，必须照这份清单逐条核实每个功能仍然存在且工作正常，再交付结果；有缺失先恢复或修复，不能只汇报本次新增项。
-- 用户要求删除功能时，直接删掉对应那一行；不要写“已删除”“已停用”之类的记录。
+- `项目序号`：从 1 开始连续编号。
+- `项目名`：项目对应的脚本或模块文件名（如 `edge-dns.sh`、`campus-drcom.sh`）；没有独立脚本的配置类项目用简短中文名（如 `5G-WiFi修复`、`单出口默认路由`）。名称本身不要带下划线。
+- `安装状态`：只写 `已安装` 或 `不安装`。
+- `谁主张安装的`：只写 `用户` 或 `agent`，记最初提出要安装这个项目的那一方。
+- `Y-M-D`：写成年-月-日（如 `2026-12-22`）。已安装项目取首次在路由器上生效的日期，不安装项目取确认不安装的日期。
+- 各字段之间用下划线 `_` 连接；除以上字段外不写路径、参数或实现内容。
+- 新增项目上线后追加一行；已有项目状态变化时只改对应行的安装状态和日期，不删行，保证清单始终覆盖所有项目。
+- 每次改动路由器之后，必须照这份清单逐条核实每个 `已安装` 项目仍然存在且工作正常，再交付结果；有缺失先恢复或修复，不能只汇报本次新增项。`不安装` 的项目不用核验。
+- 用户要求删除功能时，把对应项目的安装状态改成 `不安装` 并更新日期，不要写“已删除”“已停用”之类的记录。
 
 ## 提交纪律（每次 commit 前必做）
 
@@ -105,12 +110,12 @@ git push --force --all && git push --force --tags
 
 | 目的地                                                                              | 用途                                                             | 协议                              | 出现位置                                                                                 |
 | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------- | --------------------------------- | ---------------------------------------------------------------------------------------- |
-| 腾讯云 DNSPod `doh.pub`                                                             | 取真实 A 记录做候选（绕开本地投毒）                              | DoH（RFC 8484，HTTPS 443）        | `dns-pin.sh`                                                                             |
-| 阿里云公共 DNS `dns.alidns.com`                                                     | 第二 DoH 源（池 ≤3 时与 `doh.pub` 随机顺序请求，探到可用即短路） | DoH（HTTPS 443，`/resolve` JSON） | `dns-pin.sh`                                                                             |
+| 腾讯云 DNSPod `doh.pub`                                                             | 取真实 A 记录做候选（绕开本地投毒）                              | DoH（RFC 8484，HTTPS 443）        | `edge-dns.sh`                                                                            |
+| 阿里云公共 DNS `dns.alidns.com`                                                     | 第二 DoH 源（池 ≤ `EDNS_POOL_MULTI_MAX` 时与 `doh.pub` 随机顺序请求，探到可用即短路） | DoH（HTTPS 443，`/resolve` JSON） | `edge-dns.sh`                                                                            |
 | 阿里云公共 DNS `223.5.5.5`                                                          | 判本地 DNS 是否被投毒 / 线路是否断                               | DNS（UDP 53）                     | `diag-log.sh`                                                                            |
 | 校内门户 `http://1.1.1.1:8888/`                                                     | 用**自己的**账号做认证；外网无响应时判门户是否仍应答             | HTTP                              | `campus-drcom.sh`、`campus-guard.sh`                                                     |
 | `connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com` 的 `generate_204` | 判认证是否真的通了（只认 204）                                   | HTTP                              | `campus-drcom.sh`、`campus-guard.sh`、`wan-probe.sh`、`probe-watchdog.sh`、`diag-log.sh` |
-| 自己在 `dns-pin.conf` 里列出的目标站点                                              | 只判可达性                                                       | HTTPS HEAD，必要时前 1 KB         | `dns-pin.sh`                                                                             |
+| 自己在 `edge-dns.conf` 里列出的目标站点                                              | 只判可达性                                                       | HTTPS HEAD，必要时前 1 KB         | `edge-dns.sh`                                                                            |
 | `ua-check.stagoh.com`（UA3F 项目自带的检测页，可改 `DISGUISE_GATE_FUNC_URL`）       | 确认 UA 改写真的生效                                             | HTTP                              | `disguise-gate.sh`                                                                       |
 
 **明确不做**：不做端口扫描 / 爆破 / 漏洞利用 / DoS；不下载、不解析、不存储业务内容（探测只取响应头，必要时前 1 KB）；不采集、不上传任何用户数据（诊断只落本机 `/tmp` 与 `/www/monitor/`，不出网）；不绕过计费策略；不涉及任何第三方非法连接与请求。
@@ -218,7 +223,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://connect.rom.miui.com/generate_20
 
 选它当判据的理由：204/302/000 正好对应"通/被劫持/断"，而 `ping` 给不了 HTTP 层信息；国内可达（解析到 `111.13.x.x` 移动 IDC），不像 Google 的 `connectivitycheck.gstatic.com` 那样时好时坏。
 
-局限：**它是明文 HTTP**，链路上的中间盒（校园 AC 就是）理论上能伪造 204。所以它只回答"现在能不能上网"，回答不了"TLS 层能不能到某个站点"——后者归 `dns-pin` 那套 `--resolve + HTTPS` 探针管，两者不能互相替代。
+局限：**它是明文 HTTP**，链路上的中间盒（校园 AC 就是）理论上能伪造 204。所以它只回答"现在能不能上网"，回答不了"TLS 层能不能到某个站点"——后者归 `edge-dns` 那套 `--resolve + HTTPS` 探针管，两者不能互相替代。
 
 ### 主备 + 统一配置（别让它变成单点）
 
@@ -419,7 +424,7 @@ net_wait online 120 || echo "还没网"      # 等，超时 124
 - `unknown` 不触发任何动作。它持续出现说明 UCI 探测地址或 `wan-probe.sh` 坏了，要单独修，别让下游各自兜底。
 - 完整契约（五态理由、变量表、新增模块写法、已知边界）见 `reference/net-state.md`。
 - **节拍为什么要随机**、以及一台真实小米设备实测下来"根本不做周期探测"的证据，见 `reference/probe-cadence.md`。
-- 已接入的模块：`dns-pin.sh`（非 `online` 直接跳过本轮，面板保持上一轮数据）。
+- 已接入的模块：`edge-dns.sh`（非 `online` 直接跳过本轮，状态标 `offline`，面板保持显示「无网」）。
 
 装完这一套后，路由器上"持续对外探测"的进程就是下面这些（排查异常流量时按这张表对）：
 
@@ -429,10 +434,10 @@ net_wait online 120 || echo "还没网"      # 等，超时 124
 | `diag-log.sh`     | 30±10s 真随机                                | 复用缓存 + `nslookup www.baidu.com 223.5.5.5`                             | 诊断日志（可选）       |
 | `campus-drcom.sh` | 60s（失败退避至 1800s）                      | 复用缓存（登录后确认、`once` 才真探）                                     | 认证保活               |
 | `wb-blackbox.sh`  | 60s                                          | 复用缓存                                                                  | 故障取证触发           |
-| `dns-pin.sh`      | cron 1min / 实跑 2–6min，00:00–07:59 静默    | 各域名 `https://<host>/robots.txt`（HEAD）；**无网时 0 次**               | DNS 钉住               |
+| `edge-dns.sh`     | cron 1min / 每域名自适应 60–300s（夜间静默默认关） | 各域名 `https://<host>/robots.txt`（HEAD）；**无网时 0 次**               | DNS 钉住               |
 | `ntpd`            | 64s→1024s 退避                               | 腾讯/阿里/国家授时 NTP                                                    | 时钟                   |
 
-合计约 540 次/小时（guard 180 + diag 120 + dns-pin 60–180 + ntpd 15）；**断网期间 dns-pin 这一档归零**。外网无响应期间，看门狗每 60 秒多一次门户可达性请求（最多 60 次/小时），恢复后归零。
+合计约 540 次/小时（guard 180 + diag 120 + edge-dns 各域名每 1–5 分钟一轮 + ntpd 15）；**断网期间 edge-dns 这一档归零**。外网无响应期间，看门狗每 60 秒多一次门户可达性请求（最多 60 次/小时），恢复后归零。
 
 `net-state.sh` 自身不发周期性请求：缓存 ≤40s 直接用，只有写方卡死时才会补一次（≤1 次/轮）。
 
@@ -918,7 +923,7 @@ LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量
 某些站点在校园网里时通时不通，不一定是整站被封，而是**解析结果里有多个边缘 IP，只有一部分被黑洞**。
 这时把 DNS 的 A 记录改写到可用的那个 IP 即可，客户端不用装任何东西。**先判定封锁层级，再动手**：
 
-> **完整判定流程见 `reference/dns-pin.md` §1**：先用明文 UDP 53 与加密 DoH 对比，确认到底是**投毒**还是 IP 黑洞（投毒只能靠换解析，且换到真实 IP 后未必能通）；再用同 IP 换 SNI 确认是 **IP 级**还是 **SNI 级**封锁。判成 SNI 级就停手——钉住无效，只能改 SNI 或走代理。
+> **完整判定流程见 `reference/edge-dns.md` §1**：先用明文 UDP 53 与加密 DoH 对比，确认到底是**投毒**还是 IP 黑洞（投毒只能靠换解析，且换到真实 IP 后未必能通）；再用同 IP 换 SNI 确认是 **IP 级**还是 **SNI 级**封锁。判成 SNI 级就停手——钉住无效，只能改 SNI 或走代理。
 > 2026-12 实测过"CDN 后缀放行、主域与 API 域被 SNI 阻断"的组合：同一 IP、同一分钟，`k.<cdn后缀>` 秒回 404，`<主域>` 直接超时。这类域名钉住是负功。
 
 ```sh
@@ -938,26 +943,27 @@ done
 
 **量具提醒**：UA3F 同时挂在 `mangle OUTPUT` 上（`-A OUTPUT -p tcp -j UA3F_OUTPUT`），路由器本机跑 `curl` 量到的 `%{time_connect}` 恒在 0.5 ms 量级，那是到 UA3F 的距离。判读只看 `rc` 与 `%{time_appconnect}`。
 
-部署（脚本 `scripts/dns-pin.sh`，示例配置 `scripts/dns-pin.conf.example`）：
+部署（脚本 `scripts/edge-dns.sh`，示例配置 `scripts/edge-dns.conf.example`）：
 
 ```sh
-cp scripts/dns-pin.sh /usr/libexec/dns-pin.sh && chmod 755 /usr/libexec/dns-pin.sh
-cp scripts/dns-pin.conf.example /etc/dns-pin.conf     # 按上面的测试结果填种子候选
-touch /etc/dns-pin.hosts /etc/dns-pin.pool            # 池子首轮由脚本用 conf 候选播种
-uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/dns-pin.hosts'
+cp scripts/edge-dns.sh /usr/libexec/edge-dns.sh && chmod 755 /usr/libexec/edge-dns.sh
+cp scripts/edge-dns.conf.example /etc/edge-dns.conf   # 按上面的测试结果填种子候选
+touch /etc/edge-dns.hosts /etc/edge-dns.state /etc/edge-dns.pool   # 池子首轮由脚本用 conf 候选播种
+uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/edge-dns.hosts'
 uci commit dhcp
 /etc/init.d/dnsmasq reload                            # 生成新配置
-echo '* * * * * /usr/libexec/dns-pin.sh' >> /etc/crontabs/root   # 每分钟唤醒，脚本内部按 2–6 分钟抖动节流
+echo '* * * * * /usr/libexec/edge-dns.sh' >> /etc/crontabs/root   # 每分钟唤醒，按每域名 60–300 秒自适应节拍探测
 /etc/init.d/cron restart
-DNS_PIN_DRY=1 /usr/libexec/dns-pin.sh                  # 干跑
-/usr/libexec/dns-pin.sh                                # 实跑
+EDNS_DRY=1 /usr/libexec/edge-dns.sh                    # 干跑：落点前移到 /tmp/edge-dns/dry，不碰线上
+/usr/libexec/edge-dns.sh                               # 实跑
 ```
 
-**现场路径和默认值不一样时，不要改脚本**：写 `/etc/dns-pin.env`，脚本启动会 source 它（`DNS_PIN_CONF` / `DNS_PIN_STATE` / `DNS_PIN_HOSTS` / `DNS_PIN_POOL` / `DNS_PIN_STATUS`）。改脚本本身的话，下次从仓库同步就把改动冲掉了——这也是现场出现「两套脚本各写各的」的原因之一。
+**现场路径和默认值不一样时，不要改脚本**：写 `/etc/edge-dns.env`，脚本启动会 source 它（`EDNS_CONF` / `EDNS_STATE` / `EDNS_HOSTS` / `EDNS_POOL` / `EDNS_STATUS` 等，全部可调项见 `scripts/edge-dns.env.example`）。改脚本本身的话，下次从仓库同步就把改动冲掉了。
 
 ```sh
-printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' \
-  'DNS_PIN_HOSTS=/etc/wb-pin.hosts' 'DNS_PIN_POOL=/etc/wb-pin.pool' > /etc/dns-pin.env
+printf '%s\n' 'EDNS_CONF=/etc/wb-pin.conf' 'EDNS_STATE=/etc/wb-pin.state' \
+  'EDNS_HOSTS=/etc/wb-pin.hosts' 'EDNS_POOL=/etc/wb-pin.pool' \
+  'EDNS_STATUS=/tmp/dns-pin.status' > /etc/edge-dns.env
 ```
 
 **五个必须知道的坑**：
@@ -966,44 +972,32 @@ printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' 
 2. `/etc/init.d/dnsmasq reload` 在配置未变时**不重读** `addn-hosts`；只有 `kill -HUP $(pidof dnsmasq)` 有效。
 3. 新加入的域名可能被 dnsmasq 旧缓存压住，HUP 也改不动 → 校验失败必须 `restart` 兜底，否则会出现"配置文件对、客户端拿到旧值"。
 4. 开了 UA3F 时本机所有 TCP 都被它终结，`%{time_connect}` 只有 1–2 ms（到路由器的距离），**不能用它判断目标可达**；探针必须带 `--resolve` 发完整 HTTPS。
-5. **探针必须小**：`GET 首页` / `manifest.json` 在被限速的线路上（实测 40–50 KB/s）会在超时内跑不完，被误判成"不可达"，于是每轮重钉一次 + 一次 dnsmasq HUP，形成抖动。`probe()` 现在是**先 HEAD、失败再 GET 前 1 KB**，只判可达性不看状态码；超时用 `DNS_PIN_PROBE_TIMEOUT`（默认 8 s）调。同一 IP 实测：`HEAD /robots.txt` 0.18 s，`GET /manifest.json` 6 s 超时。
+5. **探针必须小**：`GET 首页` / `manifest.json` 在被限速的线路上（实测 40–50 KB/s）会在超时内跑不完，被误判成"不可达"，于是每轮重钉一次 + 一次 dnsmasq HUP，形成抖动。`probe()` 是**先 HEAD、失败再 GET 前 1 KB**，只判可达性不看状态码；超时用 `EDNS_PROBE_TIMEOUT`（默认 8 s）调。同一 IP 实测：`HEAD /robots.txt` 0.18 s，`GET /manifest.json` 6 s 超时。
 
-**节拍**：cron 每分钟唤醒，脚本内部用 **真随机 120–360 s**（`/usr/libexec/urandom.sh`，不是 `awk srand(时间)`——种子可预测等于没有随机）门控，到点才真正探测，没到点直接退出（一次 `date` 的开销）；**00:00–07:59 静默**，夜间失效不修，08:00 第一轮再管；锁超过 10 分钟视为残留自动清理。
+**选路与池**：每个地址按「延迟 30% + 速度 70%」打分择优；hosts 写当前钉住 IP + 近期验证过的候选（多 A，默认 3600 s 内成功过的才下发）。池默认 4–16（`EDNS_POOL_MIN` / `EDNS_POOL_MAX`）；连续 3 轮全不通才解绑 + 退避 600 秒（`EDNS_FAIL_ROUNDS` / `EDNS_BACKOFF`），前两轮保持钉住旧地址不动，面板显示「异常」。DoH 默认双源，池 ≤ `EDNS_POOL_MULTI_MAX` 时随机顺序用腾讯 `doh.pub` 与阿里 `dns.alidns.com/resolve`，探到可用即短路。完整规则与池裁剪见 `reference/edge-dns.md` §3–§4。
 
-**连续失败才回落**：一轮全不通就解绑，会让抖动站点在失效时反复「解绑 → 回落上游 → 再钉回」（实测同一 IP 在 17:05 被解绑、17:19 又钉回去）。现在要求**连续 3 轮**全部候选不可达才 `state_del` + 退避 600 秒；前两轮保持钉住旧地址不动，面板显示「异常」而不是「正常」。代价是阈值内该域名仍指向死 IP（本来也不通），换来的是不为了上游那点概率把好地址扔掉。阈值用 `DNS_PIN_FAIL_ROUNDS` 调。
+**节拍**：cron 每分钟唤醒，每域名独立自适应 60–300 s（初始 120，稳定 +60，切换 −60，全不通压到 60）；批量探测之间用 `/dev/urandom` 真随机冷却 3–7 秒；夜间静默默认关，需要时设 `EDNS_NIGHT_QUIET=00-07`（状态标 `silent`）。锁超过 10 分钟视为残留自动清理。
 
-**IP 池（奖惩机制）**：`/etc/dns-pin.pool` 每行 `域名 ip ip ...`，顺序即优先级；首次见到域名时用 conf 候选播种（conf 只是种子，之后不再回读候选）。之后自管：
-
-| 本轮结果                 | 对池的动作                                                                         |
-| ------------------------ | ---------------------------------------------------------------------------------- |
-| 当前地址通（稳定轮）     | 每连续 2 个稳定轮删池尾 1 个（跳过当前地址），下限 2；中途出现不通轮则连续计数归零 |
-| 当前地址不通、但找到替代 | 换地址 + 从 DoH 新地址里补 2 个，上限 8                                            |
-| 全部候选不通             | 同样补 2 个 + 连续失败计数 +1                                                      |
-
-池 ≤3 时 DoH 发现/扩池用**双源**：腾讯 `doh.pub` 与阿里 `dns.alidns.com/resolve`，请求顺序由 `urandom.sh` 随机决定；第一个源给出的地址里只要有一个可用就短路，不再问第二个源；两个源都问了仍全不通时，两边应答一起进池。池 >3 时只问腾讯（把 `DNS_PIN_POOL_MULTI_MAX` 调到 8 可让所有池大小都走双源）。**重复应答重试**：两个源都返回且 IP 去重排序后完全相同、当前池 >3（`DNS_PIN_DUP_RETRY_POOL_MIN`）时，向先请求的源再请求一次。
-池满 8 后不再增长，改为**淘汰池尾等量的旧地址再追加**（否则 8 个全死会永远卡在同一批地址上）。淘汰和追加必须一次算完——分两步做的话，第二个新地址会把刚加进去的第一个挤掉（本地桩测踩过）。
-稳定轮计数落在 `/tmp/dns-pin-ok/<host>`（tmpfs）。
-边界可用环境变量改：`DNS_PIN_POOL_MIN`（默认 2）/ `DNS_PIN_POOL_MAX`（8）/ `DNS_PIN_POOL_GROW`（2）/ `DNS_PIN_POOL_MULTI_MAX`（3）/ `DNS_PIN_DUP_RETRY_POOL_MIN`（3）/ `DNS_PIN_SHRINK_ROUNDS`（2）。
-**代价**：池 ≤3 的「不通轮」最多多一次 DoH 查询；池子变大后单轮探测次数线性增长（8 个 × 8 s，最坏 64 s），靠锁保证不叠轮，日志里会看到「隔一轮才更新」。
-
-**面板联动**：脚本每轮写 `/tmp/dns-pin.status`（每行一个 JSON：域名、状态、当前地址、连续失败轮数、本轮实探地址数、时间），监控面板直接读它，只显示状态：
+**面板联动**：脚本每轮写 `$EDNS_STATUS`（默认 `/tmp/edge-dns.status`，每行一个 JSON），监控面板直接读它，只显示状态：
 
 | 状态       | 面板         | 含义                                                                               |
 | ---------- | ------------ | ---------------------------------------------------------------------------------- |
 | `pinned`   | `正常`（绿） | 当前钉住的地址探测通过                                                             |
 | `failing`  | `异常`（黄） | 新旧候选全不通，但还没到连续阈值，仍钉着旧地址（悬停看「新旧 N 个IP全不可达qwq」） |
 | `unpinned` | `直连`（红） | 已解绑，回落上游解析（并退避）                                                     |
+| `silent`   | `静默`（灰） | 夜间静默，本轮未探测                                                               |
+| `offline`  | `无网`（灰） | 前置闸判非 `online`，本轮未探测                                                     |
 
 **别在面板上显示"几个 IP 可达"**。这个分母只有两种取值方式，两种都是坏信息：探全部候选 → 每轮多花 3–4 次请求，
 在限速线路上还更容易把"慢"判成"死"；短路探测（找到能用的就停）→ 稳态恒为 `1/1`，用户会读成"只剩一个 IP 可达"，
-而实测同一时刻多数候选地址都是通的。要明细就手工探一轮，命令见 `reference/dns-pin.md` §4.10。
+而实测同一时刻多数候选地址都是通的。要明细就手工探一轮，命令见 `reference/edge-dns.md` §5。
 
 **唯一的例外是全不通那一轮**：这一轮没有可短路的目标，所有候选必然都被探过，所以"实探数"是真值、不是被压扁的分母，
 才允许显示成「新旧 N 个IP全不可达qwq」。字段是状态行里的 `c`，只在 `st=failing` 时有值。
 在"没调阈值"和"到底试了几个"之间，面板只回答后者——"还差几轮"仍留在日志里（`all candidates failed (n/3)`）。
 
 **客户端侧还有三个隐形坑**（第二个解析器绕过钉住、加速器的 DNS 优选覆盖、IPv6 DNS 白等 2 秒），
-以及故障注入测试和回滚命令，见 `reference/dns-pin.md`。
+以及故障注入测试和回滚命令，见 `reference/edge-dns.md` §9–§11。
 
 ### 选做 E：现场卫生——把"装过但没用"的东西收掉
 
@@ -1056,21 +1050,21 @@ pidof oafd                              # 但进程还在跑
 
 **③ 只留一套 DNS 钉住脚本**
 
-历史遗留常见三套并存：`dns-pin.sh`（在跑）、`wb-dns-pin.sh`、`wb-dns-pin-v3.sh`。后两个是早版本，只在 `crontab` 里出现 `dns-pin.sh` 时它们就是死文件，而"改错文件"是这类部署最常见的翻车点：
+仓库已统一为 `edge-dns.sh`（旧的 `dns-pin.sh` 已删除）。现场若还留着旧文件/旧任务，属于死文件或冲突源，而"改错文件"是这类部署最常见的翻车点：
 
 ```sh
-crontab -l | grep dns-pin                       # 谁在跑
-ls -la /usr/libexec/*dns-pin*                   # 谁还在
-rm -f /usr/libexec/wb-dns-pin.sh /usr/libexec/wb-dns-pin-v3.sh
+crontab -l | grep -E 'dns-pin|edge-dns'                 # 谁在跑
+ls -la /usr/libexec/*dns-pin* /usr/libexec/*edge-dns*   # 谁还在
+rm -f /usr/libexec/wb-dns-pin.sh /usr/libexec/wb-dns-pin-v3.sh /usr/libexec/dns-pin.sh
 ```
 
-同理，`/etc/dns-pin.env` 改写路径时注意**介质不是一回事**：`state` / `hosts` / `pool` 从默认的 `/etc/dns-pin.*` 换成 `/etc/wb-pin.*` 只是**改名，仍在 overlay（闪存）**，这是刻意的——`dnsmasq` 的 `addnhosts` 指向 `hosts` 文件，启动时文件不存在要么告警要么就没有任何钉住记录；且重启后要等 2–6 分钟才有第一轮探测，这段窗口内所有域名都回落上游解析。
+同理，`/etc/edge-dns.env` 改写路径时注意**介质不是一回事**：`state` / `hosts` / `pool` 从默认的 `/etc/edge-dns.*` 换成 `/etc/wb-pin.*` 只是**改名，仍在 overlay（闪存）**，这是刻意的——`dnsmasq` 的 `addnhosts` 指向 `hosts` 文件，启动时文件不存在要么告警要么就没有任何钉住记录；且重启后要等一个探测轮次（最长 5 分钟）才有第一轮探测，这段窗口内所有域名都回落上游解析。
 
-真正落在 tmpfs 的只有运行期文件：`status` / `log` / `lock` / `sched` / `skip` / `fail`（脚本第 40–45 行的默认值），重启即清，失败计数归零正好等于"重新开始数"。
+真正落在 tmpfs 的只有运行期文件：`/tmp/edge-dns/` 下的 `status` / `log` / `lock` / `sched` / `skip` / `fail` / `score` / `round` / `iv` / `vol` / `churn` 等，重启即清，失败计数归零正好等于"重新开始数"。
 
 写入量实测（2026-12 现场）：1.8 次重建/小时、单次约 1 KB（`hosts` ≈255 B + 必要时 `state`/`pool`）→ **约 45 次/天、50 KB/天以内**，对 943 MB overlay 属噪声级。**不必为了省写入把 `state` 迁到 `/tmp`**，代价是重启后几十分钟的回落窗口。
 
-> "落 `/tmp` 不磨闪存"这句话只适用于 panel 的 JSON 和上面那 6 个运行期文件。别把它写成"dns-pin 的 state 在 /tmp"——2026-12-12 的审计报告就是这么误引的（脚本第 36–39 行默认值本来就是 `/etc`）。
+> "落 `/tmp` 不磨闪存"这句话只适用于 panel 的 JSON 和运行期文件。别把它写成"edge-dns 的 state 在 /tmp"——默认值本来就是 `/etc/edge-dns.*`。
 
 **④ 抓包与临时文件：最占内存的往往是 `/tmp` 里忘了删的 pcap**
 
@@ -1268,7 +1262,7 @@ sed -i 's/^ApCliEnable=.*/ApCliEnable=0/' "$DAT" && wifi reload
 
 ### 选做 G：CA 信任库更新与撤信（更新根证书 / 撤信 emSign）
 
-只影响**路由器自己发起**的 HTTPS（`edge-dns.sh` / `dns-pin.sh` 的探测、DoH、手工 `curl` / `wget`），不影响手机电脑（它们用自己的信任库）。探测全正常时也值得做：旧 bundle 里的根会陆续过期，钉住域名换到新根时 `curl` 校验失败会被 `edge-dns.sh` 当成"这个 IP 不可达"，进而误判、换 IP 甚至解绑。**全程不断网，不需要重启任何服务。**
+只影响**路由器自己发起**的 HTTPS（`edge-dns.sh` 的探测、DoH、手工 `curl` / `wget`），不影响手机电脑（它们用自己的信任库）。探测全正常时也值得做：旧 bundle 里的根会陆续过期，钉住域名换到新根时 `curl` 校验失败会被 `edge-dns.sh` 当成"这个 IP 不可达"，进而误判、换 IP 甚至解绑。**全程不断网，不需要重启任何服务。**
 
 **先看版本**（版本号里的日期 > 18 个月就该更新）：
 
@@ -1340,10 +1334,10 @@ curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/                # 必须�
 - [ ] 若装了监控（选做 C）：`/cgi-bin/monitor` 返回 200 且 JSON 里 `up` 在变化，`monitor-daemon` 的 CPU 时间不疯涨（没空转）
 - [ ] **凭据**：`ls -l /etc/config/campus-drcom` 是 `-rw------- root root`（`uci commit` 之后再确认一次）；`ps w | grep -c 'passwd='` 为 0；`monitor-health.sh` 的 `cred` 为空（第 8 步）
 - [ ] 若装了监控（选做 C）：**方向核对过**——播放视频时"无线 5G 下行"和"WAN 下行"应同时上涨，而不是只有"上行"涨
-- [ ] 若做了 DNS 钉住（选做 D）：`nslookup <host> 127.0.0.1` 只返回钉住的那个 IP，客户端查同一域名结果一致
-- [ ] 若做了 DNS 钉住（选做 D）：`/monitor/` 的 DNS 钉住卡与 `cat /tmp/dns-pin.status` 一致；断网域名显示红色 `直连` 而不是继续装成绿
-- [ ] 若做了 DNS 钉住（选做 D）：注入不可达 IP 后能在**下一个探测轮次**（2–6 分钟）内自愈；**单轮全不通不会立刻解绑**（面板显示黄色 `异常`，`n` 递增），连续 3 轮才变红 `直连`，且只解绑该域名
-- [ ] 若做了 DNS 钉住（选做 D）：`cat /etc/dns-pin.pool` 每个域名 2–8 个地址；抖动域名的池子会变大、稳定域名的池子会缩到 2 个后停住
+- [ ] 若做了 DNS 钉住（选做 D）：`nslookup <host> 127.0.0.1` 返回当前钉住 IP（多 A：还含近期验证过的候选），客户端查同一域名结果一致
+- [ ] 若做了 DNS 钉住（选做 D）：`/monitor/` 的 DNS 钉住卡与 `cat /tmp/edge-dns.status`（或 `EDNS_STATUS` 指向的文件）一致；断网域名显示红色 `直连` 而不是继续装成绿
+- [ ] 若做了 DNS 钉住（选做 D）：注入不可达 IP 后能在**下一个探测轮次**（60–300 秒）内自愈；**单轮全不通不会立刻解绑**（面板显示黄色 `异常`，`n` 递增），连续 3 轮才变红 `直连`，且只解绑该域名
+- [ ] 若做了 DNS 钉住（选做 D）：`cat /etc/edge-dns.pool` 每个域名 4–16 个地址（`EDNS_POOL_MIN`–`EDNS_POOL_MAX`）；抖动域名的池子会变大、稳定域名的池子会缩到 4 个后停住
 - [ ] 若做了 DNS 钉住（选做 D）：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
 - [ ] **已告知用户**：每天 00:00 会被统一踢下线一次，属正常，脚本 ≤60s 自动重登（若开了夜间静默则要等静默结束）
 - [ ] 若学校属于"认证成功但外网不通"的隐蔽宵禁型：夜间 `cat /tmp/campus-guard.state` 为 `curfew`、`sh /usr/libexec/net-state.sh -g` 输出 `curfew`，面板横幅写"已认证但外网不通（疑似隐蔽宵禁）"；外网恢复后标记自动清除

@@ -99,7 +99,7 @@
   <code>正常</code> 当前首选地址本轮探测通过；
   <code>异常</code> 新旧候选全不通但还没到连续 3 轮阈值，仍钉着旧地址（悬停状态可看「新旧 N 个IP全不可达qwq」）；
   <code>直连</code> 已解除钉住，回落上游解析并退避 10 分钟；
-  <code>静默</code> 夜间静默（00:00–07:59）或无网静默，本轮未探测，已钉住的 hosts 保持不变；
+  <code>静默</code> 夜间静默（启用夜间静默设置时），本轮未探测，已钉住的 hosts 保持不变；
   <code>无网</code> 路由器判定当前无网，本轮未探测。<br>
   合并行按服务或主域（eTLD+1）分组；详情页保留每个子域各自的 IP 与状态，卡片页只显示合并后的名称与最差状态。<br>
   <code>当前IP池大小</code> 该域名可切换的候选地址数（含当前首选地址）；<code>IP更换</code> 本次开机以来平均每天的 IP 更换次数（X 次/天），悬停可看累计次数与最近更换 / 首次钉住时间；评分类模式还显示近 1 小时切换次数（X 次/时）。
@@ -177,7 +177,7 @@ function stateTitle(entry) {
   const state = pinState(entry);
   const failCount = +entry.c || 0;
   return state === 'pinned' ? '当前首选地址探测通过'
-       : state === 'silent' ? '静默中（夜间静默或无网静默），本轮未探测'
+       : state === 'silent' ? '静默中（夜间静默），本轮未探测'
        : state === 'offline' ? '当前无网，本轮未探测'
        : state === 'failing' ? (failCount ? '新旧 ' + failCount + ' 个IP全不可达qwq' : '新旧全部候选IP不可达qwq')
        : '已解除钉住，回落上游解析';

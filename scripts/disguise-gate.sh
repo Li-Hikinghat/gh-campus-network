@@ -4,6 +4,8 @@
 # LAN 入口默认丢弃。只有校园口认证许可和本地处理许可同时有效时，
 # 才交回系统防火墙。登录/探测走本机 OUTPUT，透明二层 AP 不在此范围。
 # arm 供 fw3 和安装脚本使用，只建阻断规则，不签发许可。
+# 判定只有 procd 常驻的 run 一个入口；不要再用 cron 并行调判定（两套评估
+# 同时改内核状态会互相打架，旧版的 once 每分钟自检已于 2026-12-22 删除）。
 NAME=disguise-gate
 TAG=disguise-gate
 . /usr/libexec/lan-gate.sh || exit 1
@@ -125,6 +127,21 @@ snapshot_restore() {
     # ipset 必须先存在，否则 match-set 规则灌不进去，只会留下一半的链
     ipset list -n 2>/dev/null | grep -qx UA3F_LAN || return 1
     ipset list -n 2>/dev/null | grep -qx UA3F_SKIP_IPSET || return 1
+    # 回放前先清空两条链：旧实现只追加不清空，每恢复一次就多出一份重复规则。
+    iptables -t mangle -F UA3F 2>/dev/null
+    iptables -t mangle -F UA3F_OUTPUT 2>/dev/null
+    # 去重 PREROUTING / OUTPUT 的跳转：先删掉所有 -j UA3F / -j UA3F_OUTPUT 的规则，
+    # 再由快照补一条。快照里这两行没有引号、字段固定，按读出的字段逐个删。
+    iptables -t mangle -S PREROUTING 2>/dev/null |
+        sed -n 's/^-A PREROUTING \(.*-j UA3F\)$/\1/p' |
+        while IFS= read -r _rule; do
+            [ -n "$_rule" ] && iptables -t mangle -D PREROUTING $_rule 2>/dev/null
+        done
+    iptables -t mangle -S OUTPUT 2>/dev/null |
+        sed -n 's/^-A OUTPUT \(.*-j UA3F_OUTPUT\)$/\1/p' |
+        while IFS= read -r _rule; do
+            [ -n "$_rule" ] && iptables -t mangle -D OUTPUT $_rule 2>/dev/null
+        done
     while IFS= read -r _l; do
         case "$_l" in
         '-N '*) iptables -t mangle -N "${_l#-N }" 2>/dev/null ;;
@@ -224,10 +241,6 @@ check)
     lg_lan && lg_check
     exit $?
     ;;
-once)
-    [ "$(evaluate "${2:-0}")" = 1 ]
-    exit $?
-    ;;
 status)
     lg_lan || :
     verify
@@ -240,7 +253,7 @@ status)
     ;;
 run|"") ;;
 *)
-    printf 'usage: %s [run|arm|check|once|status]\n' "$0" >&2
+    printf 'usage: %s [run|arm|check|status]\n' "$0" >&2
     exit 1
     ;;
 esac

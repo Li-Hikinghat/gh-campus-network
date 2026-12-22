@@ -150,7 +150,8 @@ touch /etc/edge-dns.hosts /etc/edge-dns.state /etc/edge-dns.pool
 uci add_list dhcp.@dnsmasq[0].addnhosts='/etc/edge-dns.hosts'
 uci commit dhcp
 /etc/init.d/dnsmasq reload
-echo '* * * * * /usr/libexec/edge-dns.sh' >> /etc/crontabs/root
+( crontab -l 2>/dev/null | grep -v '/usr/libexec/edge-dns\.sh'
+  echo '* * * * * /usr/libexec/edge-dns.sh' ) | crontab -   # 先清旧行，重复执行也只有一条
 /etc/init.d/cron restart
 EDNS_DRY=1 /usr/libexec/edge-dns.sh    # 干跑：落点前移到 /tmp/edge-dns/dry，不碰线上
 /usr/libexec/edge-dns.sh               # 实跑

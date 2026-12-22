@@ -731,6 +731,43 @@ logread | grep 'login attempt' | tail -3
 - **口令里不能有换行**。换行会把 `-K` 配置切成两行、发出半截表单；脚本现在直接拒绝并记 `password contains a newline`，看到这行就是口令里混了换行/粘贴带出的 `\r`。
 - **第三方插件同名风险**：审计里的 `/etc/config/campus-auth-guardian` 属于深澜 ePortal 插件，该校园网是 Dr.COM（`/eportal/portal/login` 404）。先确认它有没有在跑（`ps w | grep -i guardian`）；**没跑就卸掉**——比加固一个永不成功的配置彻底，但口令照样要换。
 
+## 资源占用（实测，选装前先看）
+
+向用户说明选装代价时用这组数据。在隔离的 OpenWrt 21.02 环境里逐模块安装实测：储存＝装到闪存上的文件＋新增配置的实际字节数（不含 4K 块对齐）；内存＝常驻进程 RSS（1 MB = 1024 KB），随固件版本与连接数小幅浮动。
+
+| 模块 | 类别 | 储存 | 常驻内存（RSS） |
+| --- | --- | --- | --- |
+| UA3F（外部 ipk，22 个文件） | 精简 | 15.20 MB | 20.9 MB（空闲；随连接数增长，见下） |
+| campus-drcom.sh（含 init.d） | 精简 | 20.5 KB | 1.0 MB（登录瞬间含 curl ≈3.5 MB） |
+| 自动认证依赖库（lan-gate.sh 8.7＋wan-probe.sh 4.7） | 精简 | 13.4 KB | 0 |
+| 配置与自启（campus-drcom、wan-probe 的 uci 与 rc.d 链接） | 精简 | ≈0.4 KB | 0 |
+| campus-guard.sh（含 init.d） | 自定义 | 13.0 KB | 1.0 MB（含 curl 峰值 3.5 MB） |
+| wb-blackbox.sh（含 init.d） | 自定义 | 18.8 KB | 1.0 MB（抓快照时 ≈1.8 MB） |
+| disguise-gate.sh＋跳转 uhttpd | 自定义 | 14.1 KB | 1.6 MB（脚本 1.0＋uhttpd 0.6） |
+| probe-watchdog.sh（含 init.d） | 自定义 | 7.3 KB | 0（cron 每 5 分钟，运行瞬间 ≈1.5 MB） |
+| 其余公共库与钩子（urandom / net-state / boot-order / portal-block.dsh / firewall.dsh） | 自定义 | 18.6 KB | 0 |
+| 其余配置与自启（crontab、rc.d、network、sysctl 增量） | 自定义 | ≈0.4 KB | 0 |
+| 状态面板 monitor（6 个文件） | 可选（选做 C） | 60.9 KB | 0.9 MB（轮询峰值 ≈3.3 MB） |
+| edge-dns.sh＋配置 | 可选（选做 D） | 76.2 KB | 0（cron 每分钟，单轮峰值 ≈3 MB；运行期 hosts/pool/state 另 1–3 KB） |
+| diag-log.sh（含 init.d） | 可选（断网取证） | 5.3 KB | 0.9 MB（峰值 ≈2 MB） |
+| wifi24off.init | 可选（第 7 步按需） | 0.9 KB | 0（开机一次性） |
+| apbridge.init | 可选（选做 B） | 1.4 KB | 0（开机一次性） |
+
+三种模式合计：
+
+| 模式 | 储存 | 常驻内存 | 口径 |
+| --- | --- | --- | --- |
+| 精简（仅装必要内容） | ≈15.24 MB | ≈21.9 MB | UA3F＋自动认证最小集：campus-drcom.sh ＋ 它直接 source 的 lan-gate.sh、wan-probe.sh ＋ 对应配置与自启；不含看门狗、黑匣子、伪装闸门、其余公共库与钩子 |
+| 全量 | ≈15.45 MB | ≈27.3 MB | 精简＋表内“自定义”与“可选”全部项目（wifi24off/apbridge 二选一，文件都计入；选做 A/E/G 不改常驻，B/F 互斥且都不常驻） |
+| 用户自定义 | 15.24 MB＋所选增量 | 21.9 MB＋所选增量 | 精简＋按上表逐项相加（看门狗、黑匣子、闸门等原第 0–8 步项目也按增量选装） |
+
+- 自定义增量：看门狗 +13.0 KB / +1.0 MB；黑匣子 +18.8 KB / +1.0 MB；伪装闸门 +14.1 KB / +1.6 MB；probe-watchdog +7.3 KB / 0；其余公共库与钩子 +18.6 KB / 0；其余配置 +0.4 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0；diag-log +5.3 KB / +0.9 MB；wifi24off 或 apbridge +1 KB 左右 / 0。
+- 例：补齐原第 0–8 步完整核心（看门狗＋黑匣子＋伪装闸门＋probe-watchdog＋其余公共库与配置）≈15.31 MB 储存、25.5 MB 内存；精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存。
+- 精简为什么还留两份库：campus-drcom.sh 启动即 `. /usr/libexec/lan-gate.sh || exit 1`，缺了直接退出；wan-probe.sh 缺失时回退脚本内硬编码探测地址。实测仅有这四项的最小组合可正常常驻（RSS 1,024 KB）。
+- 内存随并发连接数增长（UA3F HTTP 代理模式，keep-alive 长连接实测）：0 条约 21 MB、10 条 22.8 MB、100 条 27–28 MB、500 条 41–42 MB、1000 条 54–55 MB、2000 条 72 MB（平均约 25–35 KB/连接）。连接全部断开后 RSS 2 分钟内不回落（fd 已回到基线），按峰值预留内存。
+- 运行期还会在闪存留少量数据：wb-blackbox 最近一次快照约 48 KB、认证失败留档每份几 KB、edge-dns hosts/pool/state 1–3 KB；`/tmp` 下的状态、缓存都在内存，不计闪存。
+- 仓库里的 install.sh、local-toolbox.html、tools/ 不装到路由器系统目录（PC 侧或一次性工具），不计入。
+
 ## 选做内容
 
 > **本章全部是选做，不是必装项。** 第 0–8 步走完，自动认证、UA3F 伪装和伪装闸门已经可用——**本章一项都不装也能正常上网**。

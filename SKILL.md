@@ -1,12 +1,7 @@
-***
-
+---
 name: campus-network
-
-description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享检测（[Dr.COM](https://Dr.COM) webauth + UA3F）。当用户提到校园网认证、[Dr.COM](https://Dr.COM) 认证、UA3F 崩溃、路由器认证后断网、内网设备能打开 1.1.1.1:8888 门户页 / 被人抢认证、或路由器自己有网而所有客户端上不了网（伪装闸门 fail-closed 关闸）时使用。
-
-
-
-***
+description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享检测（Dr.COM webauth + UA3F）。当用户提到校园网认证、Dr.COM 认证、UA3F 崩溃、路由器认证后断网、内网设备能打开 1.1.1.1:8888 门户页 / 被人抢认证、或路由器自己有网而所有客户端上不了网（伪装闸门 fail-closed 关闸）时使用。
+---
 
 # 校园网自动认证（OpenWrt）
 

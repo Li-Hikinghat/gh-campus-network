@@ -416,6 +416,8 @@ const bannerEl  = document.getElementById('banner');
 const bannerTtl = document.getElementById('banner_ttl');
 const bannerDet = document.getElementById('banner_det');
 const bannerSub = document.getElementById('banner_sub');
+// 守卫标记的原文由路由器写（monitor-health.sh 的 guard 字段），这里只做中文标注。
+const GUARD_LABEL = { degraded: '降级（degraded）', curfew: '隐蔽宵禁（curfew）' };
 let bannerKey = '';    // 当前横幅对应的 "since|title"
 let dismissed = '';    // 用户点 × 时对应的 key
 
@@ -446,7 +448,7 @@ function renderHealth(h, now) {
   if (h.since) bits.push('已持续 ' + fmtDur((now || 0) - h.since));
   if (h.gate) bits.push('闸门 ' + h.gate);
   bits.push('探测 ' + (h.code || h.net || '—'));
-  bits.push('守卫 ' + (h.guard || '正常'));
+  bits.push('守卫 ' + (GUARD_LABEL[h.guard] || h.guard || '正常'));
   setText(bannerSub, bits.join(' · '));
 }
 

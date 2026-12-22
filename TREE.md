@@ -15,12 +15,12 @@ campus-network/
 ├── .github/workflows/privacy.yml  # 提交和合并请求的隐私检查
 ├── scripts/
 │   ├── campus-drcom.sh / .init    # 认证保活（每轮重读配置，改密码无需重启）
-│   ├── campus-guard.sh / .init    # 校园口探测、续期认证许可、标记 degraded，不改路由
+│   ├── campus-guard.sh / .init    # 校园口探测、续期认证许可、标记 degraded / curfew，不改路由
 │   ├── lan-gate.sh                # LAN 外发阻断规则、短期许可与面板自检
 │   ├── monitor-jump.sh            # 独立本地站点的 HTTP 302 跳转 CGI
 │   ├── wb-blackbox.sh / .init     # 断网黑匣子（出错时抓现场，可归档到大盘）
 │   ├── wan-probe.sh               # 出口探测库：地址来源、主备顺序、结果共享
-│   ├── net-state.sh               # "有网/没网"四态判定（online/captive/offline/unknown），所有模块共用
+│   ├── net-state.sh               # "有网/没网"五态判定（online/captive/curfew/offline/unknown），所有模块共用
 │   ├── disguise-gate.sh / .init   # 检查认证和本机处理状态，按需启动本地跳转服务
 │   ├── disguise-gate.dsh          # fw3 include：重载后重建阻断规则，等待重新验证
 │   ├── probe-watchdog.sh          # 进程心跳检查与故障恢复
@@ -41,7 +41,7 @@ campus-network/
 │   └── monitor-health.sh          # "为什么没网"的唯一判定处（面板横幅 + 手工排查共用）
 ├── reference/
 │   ├── portal-protocol.md         # 门户协议与抓包证据
-│   ├── net-state.md               # "有网/没网"的口径：四态理由、判据顺序、新增模块怎么写
+│   ├── net-state.md               # "有网/没网"的口径：五态理由、判据顺序、新增模块怎么写
 │   ├── probe-cadence.md           # 探测节拍实测：路由器各脚本的真实间隔 + 小米设备的行为
 │   └── dns-pin.md                 # DNS 钉住的客户端侧坑、故障注入与回滚
 └── tools/

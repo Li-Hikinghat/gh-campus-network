@@ -68,6 +68,9 @@
   留 7 s 余量；否则抖动会变成"读方每次都自己探"，把省下的请求花回去。
 - `net-state.sh` 的缓存 TTL 仍是 40 s，覆盖 guard 的最大间隔。
 - `diag-log` 的 TTL 改成 `INTERVAL + JITTER + 5 = 45 s`，跟着自己的抖动区间走。
+- 外网**毫无响应**（`000`）时，`campus-guard` 每 60 s 另发一次门户可达性请求，
+  用来区分"真断网"（`degraded`）和"能认证但外网不通"（`curfew`）；有结论的轮次不发，
+  间隔可用 `PORTAL_CHECK_GAP` 调整。
 
 ## 5. 复现
 

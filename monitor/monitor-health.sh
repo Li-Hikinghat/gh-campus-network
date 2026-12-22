@@ -9,10 +9,11 @@
 #                          （探测走 OUTPUT），客户端全上不了，看起来像"网络坏了"。
 #   2. 探针 offline    -> 校园网链路断
 #   3. 探针 captive    -> 未认证，门户在劫持（连续失败 3 次以上会点明"口令被改/风控"）
-#   4. campus-guard 的 degraded 标记 -> 连续 3 次探测失败
-#   5. 都正常          -> level=ok，页面不显示任何横幅
+#   4. 探针 curfew     -> 门户仍应答（能认证）但外网连续不通：隐蔽宵禁，重登无用
+#   5. campus-guard 的标记 -> 连续 3 次探测失败（degraded 或 curfew）
+#   6. 都正常          -> level=ok，页面不显示任何横幅
 #
-# **额外输出 `cred`（与上面五条独立）**：凭据文件权限/属主不合格时的说明。
+# **额外输出 `cred`（与上面六条独立）**：凭据文件权限/属主不合格时的说明。
 # 它不进"为什么没网"的横幅 —— 把安全问题混进"上不了网"会让口径变糊。页面在
 # 顶部单出一行小提示；为空则不显示。
 #
@@ -65,7 +66,10 @@ health_json() {
         gate_reason=$(sed -n '2p' "$GATE_STATE" 2>/dev/null)
     fi
     guard=""
-    [ -f "$GUARD_STATE" ] && guard=degraded
+    if [ -s "$GUARD_STATE" ]; then
+        # 标记内容由 campus-guard 写：degraded（真不通）或 curfew（能认证但外网不通）。
+        guard=$(tr -d '\r\n' < "$GUARD_STATE" 2>/dev/null)
+    fi
 
     # 登录连续失败：口令被改、账号被门户风控、或密码里混进了换行/引号，
     # 都会表现成"未认证"而不是"断网"。把这个计数接进 detail，省得去翻日志。
@@ -102,6 +106,10 @@ health_json() {
             title="伪装失效，内网已被主动切断"
             detail="闸门的五条证据没有全部成立：${gate_reason:-（未记录）}。同样是为了不让未伪装的流量出校园口。" ;;
         esac
+    elif [ "$net" = curfew ]; then
+        level=down
+        title="已认证但外网不通（疑似隐蔽宵禁）"
+        detail="门户仍在应答、登录可以成功，但外网探测连续没有回应（code=${code:-000}，${age:-?} 秒前的结论）。学校可能只在特定时段放行认证服务器：这时重复登录没有用，脚本会继续探测，外网恢复后自动解除。白天长时间不恢复，再查校园网上游。"
     elif [ "$net" = offline ]; then
         level=down
         title="校园网断线"
@@ -115,6 +123,10 @@ health_json() {
             title="校园网未认证（被门户拦截）"
             detail="探测返回 ${code:-302}。campus-drcom 正在按退避节奏重试登录，通常 1–2 分钟恢复。"
         fi
+    elif [ "$guard" = curfew ]; then
+        level=warn
+        title="已认证但外网不通（疑似隐蔽宵禁）"
+        detail="出口看门狗已标记隐蔽宵禁：门户可达、外网连续探测失败。重登无用，脚本继续探测，恢复后自动解除。"
     elif [ "$guard" = degraded ]; then
         level=warn
         title="校园出口连续探测失败（已标记降级）"

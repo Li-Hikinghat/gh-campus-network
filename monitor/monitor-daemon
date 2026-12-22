@@ -11,7 +11,8 @@ DEV=${DEV:-mmcblk0}
 PHYS_IF=${PHYS_IF:-eth0}
 R24_IF=${R24_IF:-ra0}
 R5_IF=${R5_IF:-rax0}
-PIN_STATUS=${PIN_STATUS:-/tmp/dns-pin.status}
+PIN_STATUS=${PIN_STATUS:-/tmp/edge-dns.status}
+LEGACY_PIN_STATUS=/tmp/dns-pin.status
 NAP="sleep 1"
 
 # "为什么没网"的判定库。取不到就当没有 —— 面板主功能不能因为一段可选 UI 挂掉。
@@ -68,6 +69,7 @@ while :; do
 
     pinf=""
     [ -s "$PIN_STATUS" ] && pinf="$PIN_STATUS"
+    [ -z "$pinf" ] && [ "$PIN_STATUS" != "$LEGACY_PIN_STATUS" ] && [ -s "$LEGACY_PIN_STATUS" ] && pinf="$LEGACY_PIN_STATUS"
 
     # 走 ENVIRON 而不是 awk -v：-v 会解释值里的反斜杠转义，
     # 而我们传的是一段已经转义好的 JSON，被解释一次就坏了。
@@ -140,7 +142,7 @@ while :; do
         getline la < "/proc/loadavg"
         split(la, lav, " ")
 
-        # DNS 钉住状态：dns-pin.sh 写的每行一个 JSON 对象，这里只做拼接，不再解析
+        # DNS 钉住状态：edge-dns.sh 写的每行一个 JSON 对象，这里只做拼接，不再解析
         plist = ""
         if (pinf != "") {
             while ((getline pl < pinf) > 0) {

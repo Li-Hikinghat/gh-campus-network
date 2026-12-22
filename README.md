@@ -52,7 +52,7 @@
 
 安装[监控面板](monitor/)后，从局域网打开 `http://<路由器 LAN 地址>/monitor/`。面板从 `/tmp/monitor.json` 读取快照。若读数长期不变，间隔几秒查看两次 `/cgi-bin/monitor`，确认 `up` 在增长。页面显示“实时”时也可能读到旧快照。
 
-[DNS 钉住卡片](reference/dns-pin.md)上的“正常”表示当前地址可达，“异常”表示本轮探测全部失败，“直连”表示已恢复上游解析，“静默”表示夜间静默或无网静默、本轮未探测。默认连续 3 轮失败才解除钉住。悬停时的数字是本轮实际探测的地址数。
+[DNS 钉住卡片](reference/edge-dns.md)上的“正常”表示当前地址可达，“异常”表示本轮探测全部失败，“直连”表示已恢复上游解析，“静默”“无网”表示夜间静默或当前无网、本轮未探测。默认连续 3 轮失败才解除钉住。悬停时的数字是本轮实际探测的地址数。
 
 ## 4. 断网排查
 
@@ -84,7 +84,7 @@
 
 ## 6. 参考资料
 
-[探测间隔与实测记录](reference/probe-cadence.md) · [DNS 配置示例](scripts/dns-pin.conf.example) · [OpenWrt](https://openwrt.org/) · [ImmortalWrt](https://immortalwrt.org/) · [UA3F](https://github.com/SunBK201/UA3F)
+[探测间隔与实测记录](reference/probe-cadence.md) · [DNS 配置示例](scripts/edge-dns.conf.example) · [OpenWrt](https://openwrt.org/) · [ImmortalWrt](https://immortalwrt.org/) · [UA3F](https://github.com/SunBK201/UA3F)
 
 ## 7. 安全与合规
 

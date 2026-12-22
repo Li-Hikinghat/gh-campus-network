@@ -263,9 +263,9 @@ function draw(id, series) {
   });
 }
 
-// ---- DNS 钉住状态（dns-pin.sh 每轮写 /tmp/dns-pin.status，采集器拼成 d.pin）----
-// 四态：pinned=当前地址探测通过；failing=新旧候选全不通但还没到连续阈值，仍钉旧地址；
-//       unpinned=已解绑、回落上游解析（并退避）；silent=夜间静默 / 无网静默；offline=当前无网，本轮未探测。
+// ---- DNS 钉住状态（edge-dns.sh 每轮写 $EDNS_STATUS，默认 /tmp/edge-dns.status，采集器拼成 d.pin）----
+// 五态：pinned=当前地址探测通过；failing=新旧候选全不通但还没到连续阈值，仍钉旧地址；
+//       unpinned=已解绑、回落上游解析（并退避）；silent=夜间静默；offline=当前无网，本轮未探测。
 // 稳态不显示"几个 IP 可达"：短路探测下那个分母恒为 1，是假信息。
 // 只有"全不通"那一轮没有可短路的目标，脚本报上来的 c 是实探地址数，才敢当 N 显示。
 const pinCard = document.getElementById('pin_card');
@@ -383,7 +383,7 @@ function renderPin(list, now) {
     // c = 本轮实探地址数（旧地址 + 池内 + 新解析）。老固件写的状态行没有 c，退回不带数字的说法
     const c = +g.worst.c || 0;
     const stTitle = g.st === 'pinned' ? '当前首选地址探测通过'
-            : g.st === 'silent' ? '静默中（夜间静默或无网静默），本轮未探测'
+            : g.st === 'silent' ? '静默中（夜间静默），本轮未探测'
             : g.st === 'offline' ? '当前无网，本轮未探测'
             : g.st === 'failing' ? (c ? '新旧 ' + c + ' 个IP全不可达qwq'
                                        : '新旧全部候选IP不可达qwq')

@@ -97,6 +97,8 @@ git push --force --all && git push --force --tags
 
 > 出处：2026-12 这个仓库把真实挂载名、楼栋 VLAN、校园网关、芯片型号、整机型号一起推到了公开仓库，最终靠 19 个提交全量重写才清掉。
 
+**文档语言**：面向人的说明除专有名词、文件名、命令与代码标识外一律用中文（写"被拒绝"而不是"被 REJECT"），完整规则见 `AGENTS.md` 第 2 节。
+
 ## 合规说明（本仓库所有模块通用）
 
 所有模块只做一件事：让**自己的设备**和已有的合法网络服务正常通信。出站请求全部使用常规公开协议（HTTP/HTTPS、DNS，以及 DHCP/PPPoE/802.11 这类标准链路协议），目的地只有下表这几类，没有第三方中转、代理池、境外跳板，也没有来源不明的"加速服务"。
@@ -166,7 +168,7 @@ opkg update 2>&1 | tail -3      # 或 apk update
 - UA3F 装不上 / 一启动就崩 / 反复重启
 - 5G WiFi 能搜到但手机连不上超时
 - 无线校园网速度低到无法使用
-- 某个站点/服务时通时不通，换一个 IP 就能通（疑似 IP 级封锁，见第 11 步）
+- 某个站点/服务时通时不通，换一个 IP 就能通（疑似 IP 级封锁，见选做 D）
 
 ## 环境假设（先核实，不要假设）
 
@@ -320,7 +322,7 @@ uci commit firewall && /etc/init.d/firewall reload
 
 在闸门已开时验证门户屏蔽。路由器访问门户仍能收到 200 或 302，内网设备访问同一地址应被拒绝。检查 `iptables -t mangle -S PREROUTING` 时，门户端口的 `RETURN` 应排在透明代理入口之前。面板的 HTTP 引导规则可以排在它前面。未认证时，客户端访问门户端口会被直接丢弃，可能等到超时。
 关掉：`uci set firewall.block_portal_lan.enabled='0'; uci commit firewall; /etc/init.d/firewall reload`（会把 mangle 旁路一起撤掉）。彻底撤销：删 `firewall.block_portal_lan` 与 `firewall.portal_block` 两段、`rm /etc/portal-block.dsh`、删掉 `mangle PREROUTING` 里那条 8888 RETURN，再重载防火墙。
-注意三点：只影响经路由器 NAT 的流量，第 9 步的透明 AP（二层桥）客户端不受影响；AC 地址/端口换了要同步 `dest_ip`/`dest_port`（`campus-drcom.main.acip` 一起改）；没有 UA3F 的机器上 include 仍然无害（RETURN 之后照常 REJECT）。
+注意三点：只影响经路由器 NAT 的流量，选做 B 的透明 AP（二层桥）客户端不受影响；AC 地址/端口换了要同步 `dest_ip`/`dest_port`（`campus-drcom.main.acip` 一起改）；没有 UA3F 的机器上 include 仍然无害（RETURN 之后照常 REJECT）。
 
 ## 第 4 步：单出口看门狗（顺序强制）
 
@@ -690,7 +692,65 @@ AutoChannelSelect=0
 关 2.4G AP：`scripts/wifi24off.init`（等 `ra0` 出现再 `ifconfig ra0 down`）。
 **不要写 `/etc/rc.local`**——执行太早，驱动还没建出 `ra0`，命令静默失败。
 
-## 第 8 步：收敛暴露面（可选，建议做）
+## 第 8 步：凭据卫生（口令是明文，但可以只停留在内存里）
+
+外部审计报过一条"校园网账号口令明文存放"（`/etc/config/campus-*` 里的 `user` + `password`）。**这条不能靠哈希解决**：Dr.COM 是挑战应答，网关每次校验都要可逆口令。能修的是暴露面，分四处：
+
+| 面              | 现状 / 做法                                                                                                                                                                                                                           |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **进程 argv**   | `--data-urlencode "passwd=$PASSWORD"` 会让口令出现在 curl 的 command line 里，同机任意进程 `ps w` 可见（busybox ps 不遮挡）。现在改成把表单写成 curl 配置文件、`curl -K -` 从**管道**喂：仍由 curl 做 percent-encoding，argv 只剩 URL |
+| **磁盘 / /tmp** | 配置文件走管道，不落盘；`/tmp/$NAME.last`、`.hdr` 只有门户应答，没有请求体                                                                                                                                                            |
+| **日志**        | 账号打码（`1341****964`），完整学号不进 syslog；门户回显的 `passwd=` 在留档前擦掉                                                                                                                                                     |
+| **备份 / 归档** | `/etc/config` 必然进 sysupgrade 备份、`backup.tar.gz`、LuCI 导出；`wb-blackbox` 归档到共享盘 = 全内网可读。所以归档前 `scrub_dir` 擦 `passwd/password/pwd/JSESSIONID`，导出的 `backup.tar.gz` 用完即删                                |
+
+```sh
+# 权限：必须在 uci commit 之后设，commit 会重写文件、可能带回默认值
+uci commit campus-drcom && chmod 600 /etc/config/campus-drcom
+ls -l /etc/config/campus-drcom        # 期望 -rw------- root root
+
+# 证伪一：argv 里不该再出现口令（长驻进程跑过一轮后查）
+ps w | grep -c 'passwd='              # 期望 0
+# 证伪二：面板不该报凭据问题
+sh /usr/libexec/monitor-health.sh | sed -n 's/.*"cred":"\([^"]*\)".*/\1/p'   # 期望空
+# 证伪三：最近一次登录日志里账号已打码
+logread | grep 'login attempt' | tail -3
+```
+
+**面板上多一行"凭据"提示**（`monitor-health.sh` 的 `cred` 字段，与"为什么没网"的横幅**分开**）：`/etc/config/campus-drcom` 或 `/etc/config/campus-auth-guardian` 的权限不是 `-rw-------`、或属主不是 root 就显示。用 `ls -l` 判，不依赖 `stat`（busybox 没有 `stat`，见选做 E ⑤）。**只报不改**——改权限会牵动认证，由人决定。
+
+**连续登录失败会点明原因**：`campus-drcom` 每轮把 `fails=` 写进 `/tmp/campus-drcom.fail`，未认证时若 ≥3 次且是 30 分钟内，横幅直接写"登录连续失败 N 次（先确认口令没被改、账号没被风控）"，而不是笼统的"未认证"。
+
+三条边界，别越界承诺：
+
+- **root 能读，这是协议决定的**。本步只保证"除 root 之外的进程、日志、备份、共享盘"拿不到。
+- **口令里不能有换行**。换行会把 `-K` 配置切成两行、发出半截表单；脚本现在直接拒绝并记 `password contains a newline`，看到这行就是口令里混了换行/粘贴带出的 `\r`。
+- **第三方插件同名风险**：审计里的 `/etc/config/campus-auth-guardian` 属于深澜 ePortal 插件，该校园网是 Dr.COM（`/eportal/portal/login` 404）。先确认它有没有在跑（`ps w | grep -i guardian`）；**没跑就卸掉**——比加固一个永不成功的配置彻底，但口令照样要换。
+
+## 选做内容
+
+> **本章全部是选做，不是必装项。** 第 0–8 步走完，自动认证、UA3F 伪装和伪装闸门已经可用——**本章一项都不装也能正常上网**。
+> 选做功能之间可能互相冲突，**不能全装**（见下表与"已知冲突"）。
+> **动手前先主动问用户要装哪些**：先说明"不装也能用"，再按用户点选逐项部署；用户没选的不做，不要默认替用户装任何一项。
+
+| 选做节 | 内容 | 原编号（改版前） | 作用 / 代价与冲突 |
+| --- | --- | --- | --- |
+| **选做 A** | 收敛暴露面（建议做） | 第 8 步 | 收掉 WAN 入站与 `0.0.0.0` 监听；改 firewall/uhttpd，改完管理入口只剩 LAN 地址 |
+| **选做 B** | 2.4G 做透明 AP | 第 9 步 | 让同学各自认证；2.4G 客户端是二层桥入校园网，**绕过 UA3F 与伪装闸门**；与选做 F 共用 2.4G 射频 |
+| **选做 C** | 状态面板 | 第 10 步 | 只读监控与断网横幅；依赖 uhttpd，与选做 A 改监听地址兼容 |
+| **选做 D** | DNS 钉住 | 第 11 步 | 把域名钉到能通的 IP；给选做 C 加一张卡，选做 E ③ 的清理以它为准 |
+| **选做 E** | 现场卫生 | 第 12 步 | 清理空转服务、废弃脚本、`/tmp` 垃圾；会 `disable` 服务，装前先看清单 |
+| **选做 F** | 2.4G 做备用出口 | 第 13 步 | 手机热点/另一台 AP 当备份上行；**默认不做**（作者未实装），它把看门狗改回"可摘默认路由"，与第 4 步单出口模型冲突 |
+| **选做 G** | CA 信任库更新与撤信 | （原第 8 步内） | 更新根证书、撤信 emSign；只影响路由器本机 HTTPS，不需重启服务 |
+
+**已知冲突（不能全装，按需挑 1–2 项）**：
+
+- **选做 B ↔ 选做 F**：都改 2.4G 的 `.dat`、共用同一射频。STA 连上热点时会把整个 2.4G 切到热点信道，`ra0` 上的 AP 客户端集体重连一次；两个都做要先对齐信道并接受重连。
+- **选做 B ↔ 主线反检测**：透明 AP 的 2.4G 客户端直接二层桥入校园网，不经过 UA3F、也不受伪装闸门阻断——这部分设备等于放弃伪装保护。
+- **选做 F ↔ 第 4 步单出口模型**（作者未实装）：F 给看门狗加"条件回退"（`backup_usable` 为真才删默认路由），与"绝对不要做：让看门狗去 `ip route del` 默认路由"直接冲突；没有常开且验证过能出网的备份上行时不要做。
+- **选做 A 的前置注意**：A 把 uhttpd 绑到 LAN 地址、WAN 入站改 `REJECT`；做完 A 后管理入口与面板（选做 C）都只能从 LAN 访问，先确认管理通道仍在、命令里的 LAN 地址与实际网段一致（不算冲突，但顺序上先做 A 再做 C 更顺）。
+- **选做 G** 与其它项无冲突，可单独做；但它会删掉 46 个左右 Mozilla 清理的旧根，只影响路由器本机出站 HTTPS，做前备份、做后复查探测。
+
+### 选做 A：收敛暴露面（建议做）
 
 伪装只解决"流量像不像手机"；**上游端口扫描解决"你是不是一台路由器"**。先查一遍：
 
@@ -729,36 +789,8 @@ uci commit network
 验证：`zone_wan_input` 结尾应为 `src_REJECT`；`0.0.0.0` 监听应消失（只剩 `192.168.1.1` / `127.0.0.1`）；`ip maddr show dev <WAN> | grep -c 224.0.0.251` 为 0。
 改完确认 `probe=204`、`baidu=200`、UA3F 规则数不变。
 
-顺手看一眼 **CA 信任库时效**（只影响路由器自己发起的 HTTPS，不影响手机电脑）：
+### 选做 B：2.4G 做透明 AP，让同学各自认证
 
-```sh
-opkg list-installed | grep ca-bundle
-# ca-bundle - 20230311-1     ← 版本里的日期 > 18 个月就该考虑更新
-```
-
-更新优先靠 `sysupgrade`；不能刷机就 sideload `ca-bundle` / `ca-certificates`（`Architecture: all`，不挑架构）。
-两条红线：**不要手工往 `/etc/ssl/certs` 塞来路不明的根证书**；**不要轻易给 UA3F 开 `--mitm`**——那等于自己造一张 CA，所有终端都要信任它。
-
-**某个 CA 被攻破时要能立刻止血**（2026-10 的 eMudhra/emSign 就是这么处理的）：
-
-```sh
-# 1) 先确认锚点是谁 —— 不要 grep PEM，base64 里没有可读名字
-openssl crl2pkcs7 -nocrl -certfile /etc/ssl/certs/ca-certificates.crt \
-  | openssl pkcs7 -print_certs -noout | grep -i emsign
-
-# 2) 干跑 → 执行（自动备份 bundle，可重复执行）
-sh tools/distrust-ca.sh emSign
-sh tools/distrust-ca.sh emSign --apply
-
-# 3) 验证：应从 200 变成证书校验失败
-curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/
-```
-
-**别为了"干净"去删交叉签名的老根**（如 `AAA Certificate Services`）——半个互联网挂在它下面。
-经它签发的中间 CA 只能等 CA 自己吊销，OpenSSL 默认不查 CRL，这种情况如实记为已知风险。
-固件升级或重装 `ca-bundle` 会把证书装回来，升级后复查一次。
-
-## 第 9 步（可选）：2.4G 做透明 AP，让同学各自认证
 
 场景：校园网WiFi速度太低，无法使用，用户想把自己的路由器当 AP，让有校园账号的人连 2.4G 后**各自在门户登录**，不共享账号、不走本机 NAT/UA3F。
 
@@ -817,7 +849,7 @@ brctl delif br-campus ra0 2>/dev/null; brctl addif br-lan ra0 2>/dev/null
 
 **提醒用户**：开放 SSID = 对整栋楼开放；2.4G 客户端不受 UA3F 保护（这正是 AP 模式的意义）；一旦学校做端口 MAC 绑定，2.4G 客户端会集体失效。
 
-## 第 10 步（可选）：装一个不占资源的状态面板
+### 选做 C：装一个不占资源的状态面板
 
 用户常问"能不能看实时 CPU/温度/网速"。软件源已死，`luci-app-statistics` 装不了，**不要尝试 opkg**——用自带的 uhttpd 就能做：
 
@@ -831,9 +863,9 @@ sh monitor/install.sh
 
 **面板有这些卡**：CPU（占用/温度/负载）、内存、系统存储、连接数、WAN（含"物理口合计"）、
 LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量；有 eMMC/U 盘时再加硬盘卡（读写速率、容量、健康度）。
-装了 DNS 钉住（第 11 步）时还会多一张 **DNS 钉住** 卡：按服务/主域合并成若干行，右侧只有状态——`正常` 绿、`异常` 黄、`直连` 红、`静默` 灰，超过 20 分钟没更新标「已过时」；标题旁「详情」进入独立详情页。
+装了 DNS 钉住（选做 D）时还会多一张 **DNS 钉住** 卡：按服务/主域合并成若干行，右侧只有状态——`正常` 绿、`异常` 黄、`直连` 红、`静默` 灰，超过 20 分钟没更新标「已过时」；标题旁「详情」进入独立详情页。
 
-### 断网原因横幅（2026-12-13 加）
+#### 断网原因横幅（2026-12-13 加）
 
 页面顶部有一条**只在异常时出现**的横幅：大字号写"为什么上不了网"，下面一行是判据细节，右下角带"已持续 X 分 · 闸门 open/closed · 探测 204 · 守卫 normal"。恢复正常后**自动消失**，也可以点右侧 `×` 手动关掉（只关这一次；原因变了或进入新一轮故障会再弹）。
 
@@ -881,7 +913,7 @@ LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量
 
 **扩展**：采集器顶部的 `DEV`（看哪块盘的 I/O 与健康度，默认 `mmcblk0`）和 `SHARE_DIR`（要显示容量的挂载点）改一下即可套用到 U 盘/机械盘；eMMC 的 `life_time`/`pre_eol_info` 只在 `/sys/block/<dev>/device/` 存在时才显示。
 
-## 第 11 步（可选）：DNS 钉住——把域名指到"当前能通的那个 IP"
+### 选做 D：DNS 钉住——把域名指到"当前能通的那个 IP"
 
 某些站点在校园网里时通时不通，不一定是整站被封，而是**解析结果里有多个边缘 IP，只有一部分被黑洞**。
 这时把 DNS 的 A 记录改写到可用的那个 IP 即可，客户端不用装任何东西。**先判定封锁层级，再动手**：
@@ -973,7 +1005,7 @@ printf '%s\n' 'DNS_PIN_CONF=/etc/wb-pin.conf' 'DNS_PIN_STATE=/etc/wb-pin.state' 
 **客户端侧还有三个隐形坑**（第二个解析器绕过钉住、加速器的 DNS 优选覆盖、IPv6 DNS 白等 2 秒），
 以及故障注入测试和回滚命令，见 `reference/dns-pin.md`。
 
-## 第 12 步（可选）：现场卫生——把"装过但没用"的东西收掉
+### 选做 E：现场卫生——把"装过但没用"的东西收掉
 
 一台跑了大半年的路由器，真正拖后腿的往往不是主链路，是这些沉积物。**每一条都只读就能查，删之前先看一眼。**
 
@@ -1073,45 +1105,11 @@ rm -f /usr/libexec/*.bak /usr/libexec/*.bak.*
 
 **不要**顺手删 `/etc/config/*.bak*`——那是配置的唯一本地回滚点（尤其 `network.bak.*`、`network.good`）；`firewall.bak.*` 这种时间戳备份留最近一两份即可。
 
-## 第 12.5 步：凭据卫生（口令是明文，但可以只停留在内存里）
+### 选做 F：2.4G 做备用出口（手机热点 / 另一台 AP 当备份上行）
 
-外部审计报过一条"校园网账号口令明文存放"（`/etc/config/campus-*` 里的 `user` + `password`）。**这条不能靠哈希解决**：Dr.COM 是挑战应答，网关每次校验都要可逆口令。能修的是暴露面，分四处：
+* (作者未实装此功能)~~第 4 步已经把"没有备用出口"定成常态，因为一份实机审计证明了：一个"名义上存在、实际上从没连上过"的备用出口，比没有更危险——它会诱使看门狗去删唯一默认路由。~~这一章讲的是**真要做的话，怎么做到不出事**。
 
-| 面              | 现状 / 做法                                                                                                                                                                                                                           |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **进程 argv**   | `--data-urlencode "passwd=$PASSWORD"` 会让口令出现在 curl 的 command line 里，同机任意进程 `ps w` 可见（busybox ps 不遮挡）。现在改成把表单写成 curl 配置文件、`curl -K -` 从**管道**喂：仍由 curl 做 percent-encoding，argv 只剩 URL |
-| **磁盘 / /tmp** | 配置文件走管道，不落盘；`/tmp/$NAME.last`、`.hdr` 只有门户应答，没有请求体                                                                                                                                                            |
-| **日志**        | 账号打码（`1341****964`），完整学号不进 syslog；门户回显的 `passwd=` 在留档前擦掉                                                                                                                                                     |
-| **备份 / 归档** | `/etc/config` 必然进 sysupgrade 备份、`backup.tar.gz`、LuCI 导出；`wb-blackbox` 归档到共享盘 = 全内网可读。所以归档前 `scrub_dir` 擦 `passwd/password/pwd/JSESSIONID`，导出的 `backup.tar.gz` 用完即删                                |
-
-```sh
-# 权限：必须在 uci commit 之后设，commit 会重写文件、可能带回默认值
-uci commit campus-drcom && chmod 600 /etc/config/campus-drcom
-ls -l /etc/config/campus-drcom        # 期望 -rw------- root root
-
-# 证伪一：argv 里不该再出现口令（长驻进程跑过一轮后查）
-ps w | grep -c 'passwd='              # 期望 0
-# 证伪二：面板不该报凭据问题
-sh /usr/libexec/monitor-health.sh | sed -n 's/.*"cred":"\([^"]*\)".*/\1/p'   # 期望空
-# 证伪三：最近一次登录日志里账号已打码
-logread | grep 'login attempt' | tail -3
-```
-
-**面板上多一行"凭据"提示**（`monitor-health.sh` 的 `cred` 字段，与"为什么没网"的横幅**分开**）：`/etc/config/campus-drcom` 或 `/etc/config/campus-auth-guardian` 的权限不是 `-rw-------`、或属主不是 root 就显示。用 `ls -l` 判，不依赖 `stat`（见上一条坑）。**只报不改**——改权限会牵动认证，由人决定。
-
-**连续登录失败会点明原因**：`campus-drcom` 每轮把 `fails=` 写进 `/tmp/campus-drcom.fail`，未认证时若 ≥3 次且是 30 分钟内，横幅直接写"登录连续失败 N 次（先确认口令没被改、账号没被风控）"，而不是笼统的"未认证"。
-
-三条边界，别越界承诺：
-
-- **root 能读，这是协议决定的**。本步只保证"除 root 之外的进程、日志、备份、共享盘"拿不到。
-- **口令里不能有换行**。换行会把 `-K` 配置切成两行、发出半截表单；脚本现在直接拒绝并记 `password contains a newline`，看到这行就是口令里混了换行/粘贴带出的 `\r`。
-- **第三方插件同名风险**：审计里的 `/etc/config/campus-auth-guardian` 属于深澜 ePortal 插件，该校园网是 Dr.COM（`/eportal/portal/login` 404）。先确认它有没有在跑（`ps w | grep -i guardian`）；**没跑就卸掉**——比加固一个永不成功的配置彻底，但口令照样要换。
-
-## 第 13 步（可选）：2.4G 做备用出口（手机热点 / 另一台 AP 当备份上行）
-
-**默认不要做。** 第 4 步已经把"没有备用出口"定成常态，因为一份实机审计证明了：一个"名义上存在、实际上从没连上过"的备用出口，比没有更危险——它会诱使看门狗去删唯一默认路由。这一章讲的是**真要做的话，怎么做到不出事**。
-
-### 13.1 什么时候值得做
+#### F.1 什么时候值得做
 
 | 情况                                                                                        | 结论                                                                    |
 | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
@@ -1119,13 +1117,13 @@ logread | grep 'login attempt' | tail -3
 | 手机热点，人在才开                                                                          | **别做**。它 90% 的时间不在，看门狗会把"它不在"当成"可以摘主路由"的理由 |
 | 只想"断网时别彻底没网"                                                                      | 先看 §4.1：单出口 + 老老实实报错，比一个假的备份出口安全                |
 
-### 13.2 硬件前提（<soc> / MTK 原厂驱动）
+#### F.2 硬件前提（<soc> / MTK 原厂驱动）
 
 这台机器是**双频双并发**，两个频段各自都能同时跑 AP + STA：
 
 | 射频         | AP 口  | STA 口    | 说明                           |
 | ------------ | ------ | --------- | ------------------------------ |
-| 2.4G（`b0`） | `ra0`  | `apcli0`  | 第 9 步的透明 AP 就占着 `ra0`  |
+| 2.4G（`b0`） | `ra0`  | `apcli0`  | 选做 B 的透明 AP 就占着 `ra0`  |
 | 5G（`b1`）   | `rax0` | `apclix0` | 5G 做 STA 时，5G AP 与它同信道 |
 
 先确认现状（**不要凭型号猜**）：
@@ -1140,7 +1138,7 @@ ls /etc/wireless/*/                        # MTK 原厂驱动的配置在 .dat�
 
 **关键约束：同一个射频的 AP 和 STA 必须同信道。** `ra0` 当前在 ch1（2.4G），而手机热点多半在 ch6/ch11。STA 连上去时驱动会把整个 2.4G 射频切到热点那个信道，**挂在 `ra0` 上的客户端会集体重连一次**；如果 `.dat` 里把 `Channel` 写死成 ch1，STA 也可能根本连不上。所以要么把 `Channel=0`（自动跟随），要么手工对齐。
 
-### 13.3 步骤一：打开 STA（`ApCli*` 五件套）
+#### F.3 步骤一：打开 STA（`ApCli*` 五件套）
 
 ```sh
 # 2.4G 的那份 dat（b0）；5G 是 b1，文件名按机型可能是 .dat / .b0.dat
@@ -1167,7 +1165,7 @@ wifi reload            # 会断 WiFi 十秒左右；有线不受影响
 iwconfig apcli0 | grep -E 'ESSID|Access Point|Link Quality'   # 要 Associated + 信号非 0
 ```
 
-### 13.4 步骤二：建第二个出口（`metric 20`）
+#### F.4 步骤二：建第二个出口（`metric 20`）
 
 ```sh
 uci set network.wan=interface
@@ -1183,7 +1181,7 @@ uci commit firewall
 /etc/init.d/network reload               # 5–15 秒，会断网，挑没人在用的时候
 ```
 
-### 13.5 步骤三：证明"它真的能出去"（本章的核心）
+#### F.5 步骤三：证明"它真的能出去"（本章的核心）
 
 ```sh
 ubus call network.interface.wan status | grep -E '"up"|"address"|"nexthop"'
@@ -1196,7 +1194,7 @@ curl -s -m 8 --interface "$BIP" -o /dev/null -w 'backup_probe=%{http_code}\n' \
 
 `backup_probe` 必须是 `204`（备选端点也可以，只要不是 `000`）。**只看到"有 IP、有路由"不算数**——热点的"已连接但没流量"（没有 SIM 流量、需要网页认证、限速为 0）在这一步全都现形。
 
-### 13.6 步骤四：只有"备份确实在"时才允许回退（条件回退）
+#### F.6 步骤四：只有"备份确实在"时才允许回退（条件回退）
 
 把第 4 步的只读看门狗**有条件地**升回"能摘路由"，但加一条硬前提：**先确认备份口自己有地址、有默认路由**。做不到就退回只读模式，不动路由。
 
@@ -1251,7 +1249,7 @@ backup_usable() {
 
 **这三行是整个方案的安全性所在**：`backup_usable` 为假时，脚本宁可什么都不做——因为你已经知道"删了唯一默认路由"长什么样了（§4.1）。
 
-### 13.7 回滚
+#### F.7 回滚
 
 ```sh
 uci -q delete network.wan; uci -q commit network
@@ -1260,13 +1258,64 @@ sed -i 's/^ApCliEnable=.*/ApCliEnable=0/' "$DAT" && wifi reload
 /etc/init.d/firewall reload; /etc/init.d/network reload
 ```
 
-### 13.8 已知代价（做之前先认）
+#### F.8 已知代价（做之前先认）
 
 - **2.4G 只剩一个信道**：AP 和 STA 共用，切信道时 `ra0` 上的客户端会重连；2.4G 吞吐本来就只有百兆级，做上行会更挤。
-- **手机热点做备份=限速 + 掉线**：运营商热点常有限速、锁屏断流，`backup_usable` 会频繁判假，结果是"看着配了、实际从没接管过"——这正是第 4 步被删掉的那个假象。
-- **多 MAC 风险**：备份口出去的是路由器自己的 MAC，与校园网无冲突；但如果 2.4G 客户端同时桥在 `br-campus`（第 9 步），校园交换机看到的 MAC 数不变，反而更安全。
+- **手机热点做备份=限速 + 掉线**：运营商热点可能有限速、锁屏断流，`backup_usable` 会频繁判假，结果是"看着配了、实际从没接管过"——这正是第 4 步被删掉的那个假象。
+- **多 MAC 风险**：备份口出去的是路由器自己的 MAC，与校园网无冲突；但如果 2.4G 客户端同时桥在 `br-campus`（选做 B），校园交换机看到的 MAC 数不变，反而更安全。
 - **`network reload` 会把主路由加回来**：netifd 重载后 campus 的 metric 0 默认路由会回来，看门狗下一轮重新判定——至少闪断一次，属正常。
 - **别用它做负载均衡**：两条 default 路由不会分流，只有 metric 决定优先级。"双出口"在这里只等于"备份"。
+
+### 选做 G：CA 信任库更新与撤信（更新根证书 / 撤信 emSign）
+
+只影响**路由器自己发起**的 HTTPS（`edge-dns.sh` / `dns-pin.sh` 的探测、DoH、手工 `curl` / `wget`），不影响手机电脑（它们用自己的信任库）。探测全正常时也值得做：旧 bundle 里的根会陆续过期，钉住域名换到新根时 `curl` 校验失败会被 `edge-dns.sh` 当成"这个 IP 不可达"，进而误判、换 IP 甚至解绑。**全程不断网，不需要重启任何服务。**
+
+**先看版本**（版本号里的日期 > 18 个月就该更新）：
+
+```sh
+opkg list-installed | grep -E '^ca-(bundle|certificates) '
+grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt
+```
+
+**更新**：优先 `sysupgrade`；不能刷机就 sideload 新版 `ca-bundle` / `ca-certificates`（`Architecture: all`，不挑架构）。老分支（如 21.02）的软件源多半已 404（`opkg update` 走不通），去较新的 ImmortalWrt `releases/packages-24.10/<arch>/base/` 取 `.ipk`（25.12 起是 `.apk`，opkg 不认；23.05 的包更旧，只能备选）：
+
+```sh
+# 1) 备份（回滚用）：打包整个 /etc/ssl，并拉回本地留一份（/tmp 重启即清）
+tar -czf /tmp/ssl-certs-bak-$(date +%Y%m%d).tgz -C /etc ssl
+
+# 2) 上传两个 ipk 到 /tmp 后本地安装（不走源，依赖只有 libc，不需要 --force-depends）
+opkg install /tmp/ca-bundle_<版本>_all.ipk /tmp/ca-certificates_<版本>_all.ipk
+```
+
+- 新版 ipk 与 21.02 的 opkg 兼容（标准 `debian-binary + control.tar.gz + data.tar.gz`，无 conffiles，`postinst` / `prerm` 是默认脚本），装完直接覆盖文件。
+- 装完根数可能比旧版**少**（Mozilla 在 2025–2026 清理了一批老根：Entrust、DigiCert 老根、AAA 等），属正常；被删的旧根只影响路由器本机出站，当前在用的探测目标实测都正常。
+- 已启动的长驻程序（Go 写的代理 / 穿透工具等）在启动时就把证书池读进内存：更新不会让它们报错，新根要等它们下次重启才生效，不必为此重启。
+- 若旧包文件里有已被手工删掉的证书（例如之前撤信删过的），opkg 清理旧文件时会报 `unlinking ... failed: No such file or directory`，属正常；看最后有 `Configuring ...` 且 `rc=0` 即可。
+
+**撤信 emSign（每次更新后都要复查）**：新版包仍带 emSign 根（2026-10 的 eMudhra/emSign 事件），升级会把它们装回来——不重跑撤信，之前的止血就白做了：
+
+```sh
+# 1) 先确认锚点是谁 —— 不要 grep PEM，base64 里没有可读名字
+openssl crl2pkcs7 -nocrl -certfile /etc/ssl/certs/ca-certificates.crt \
+  | openssl pkcs7 -print_certs -noout | grep -i emsign
+
+# 2) 干跑 → 执行（自动备份 bundle，可重复执行；会删匹配的 .crt 及 hash 软链）
+sh tools/distrust-ca.sh emSign
+sh tools/distrust-ca.sh emSign --apply
+
+# 3) 验证：bundle 里 emSign 计数应为 0，且证书校验必须失败
+openssl crl2pkcs7 -nocrl -certfile /etc/ssl/certs/ca-certificates.crt \
+  | openssl pkcs7 -print_certs -noout | grep -c '^subject=.*emSign'   # 期望 0
+curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/                # 必须失败
+```
+
+**两条红线**：**不要手工往 `/etc/ssl/certs` 塞来路不明的根证书**；**不要轻易给 UA3F 开 `--mitm`**——那等于自己造一张 CA，所有终端都要信任它。
+
+**别为了"干净"去删交叉签名的老根**（如 `AAA Certificate Services`）——半个互联网挂在它下面。
+经它签发的中间 CA 只能等 CA 自己吊销，OpenSSL 默认不查 CRL，这种情况如实记为已知风险。
+固件升级或重装 `ca-bundle` 会把证书装回来，升级后复查一次。
+
+**回滚**：`tar -xzf /tmp/ssl-certs-bak-<日期>.tgz -C /` 覆盖回 `/etc/ssl` 即可（本地那份备份长期有效）。
 
 ## 验收清单
 
@@ -1282,20 +1331,20 @@ sed -i 's/^ApCliEnable=.*/ApCliEnable=0/' "$DAT" && wifi reload
 - [ ] `iptables -S FORWARD | grep 3544` 有 DROP
 - [ ] 闸门已开时，内网设备访问门户端口被拒绝，路由器访问同一地址仍有响应。门户的 `RETURN` 规则应排在透明代理入口之前。
 - [ ] 抓包：单一源 IP、TTL 全 64、SYN 无 TS
-- [ ] `zone_wan_input` 结尾是 `src_REJECT`，`0.0.0.0` 上无管理端口暴露（第 8 步）
+- [ ] `zone_wan_input` 结尾是 `src_REJECT`，`0.0.0.0` 上无管理端口暴露（选做 A）
 - [ ] `network.campus.hostname='*'`，`ip maddr show dev <WAN>` 不含 `224.0.0.251`
-- [ ] `ca-bundle` 版本日期不超过 18 个月，`/etc/ssl/certs` 里没有手工塞进去的根证书
-- [ ] 已知被攻破的 CA 已撤销：`curl https://dv-g3b-emudhra.we-have-a-problem.com/` 必须**失败**
+- [ ] `ca-bundle` 版本日期不超过 18 个月，`/etc/ssl/certs` 里没有手工塞进去的根证书（选做 G）
+- [ ] 已知被攻破的 CA 已撤销：`curl https://dv-g3b-emudhra.we-have-a-problem.com/` 必须**失败**（选做 G）
 - [ ] **已向用户说明剩余破绽**（UDP / HTTPS SNI / IPv6 / TLS 指纹 / 并发规模，见 `README.md` §5.1），不要让用户误以为已经"隐身"
-- [ ] 若做了 AP 模式：`l3_device=br-campus`、成员含 `eth0.2 ra0`、桥后 macvlan 能拿到校园 IP、**`netguard` 不存在**（`ls /etc/init.d/netguard` 应报 No such file）
-- [ ] 若装了监控：`/cgi-bin/monitor` 返回 200 且 JSON 里 `up` 在变化，`monitor-daemon` 的 CPU 时间不疯涨（没空转）
-- [ ] **凭据**：`ls -l /etc/config/campus-drcom` 是 `-rw------- root root`（`uci commit` 之后再确认一次）；`ps w | grep -c 'passwd='` 为 0；`monitor-health.sh` 的 `cred` 为空（第 12.5 步）
-- [ ] 若装了监控：**方向核对过**——播放视频时"无线 5G 下行"和"WAN 下行"应同时上涨，而不是只有"上行"涨
-- [ ] 若做了 DNS 钉住：`nslookup <host> 127.0.0.1` 只返回钉住的那个 IP，客户端查同一域名结果一致
-- [ ] 若做了 DNS 钉住：`/monitor/` 的 DNS 钉住卡与 `cat /tmp/dns-pin.status` 一致；断网域名显示红色 `直连` 而不是继续装成绿
-- [ ] 若做了 DNS 钉住：注入不可达 IP 后能在**下一个探测轮次**（2–6 分钟）内自愈；**单轮全不通不会立刻解绑**（面板显示黄色 `异常`，`n` 递增），连续 3 轮才变红 `直连`，且只解绑该域名
-- [ ] 若做了 DNS 钉住：`cat /etc/dns-pin.pool` 每个域名 2–8 个地址；抖动域名的池子会变大、稳定域名的池子会缩到 2 个后停住
-- [ ] 若做了 DNS 钉住：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
+- [ ] 若做了 AP 模式（选做 B）：`l3_device=br-campus`、成员含 `eth0.2 ra0`、桥后 macvlan 能拿到校园 IP、**`netguard` 不存在**（`ls /etc/init.d/netguard` 应报 No such file）
+- [ ] 若装了监控（选做 C）：`/cgi-bin/monitor` 返回 200 且 JSON 里 `up` 在变化，`monitor-daemon` 的 CPU 时间不疯涨（没空转）
+- [ ] **凭据**：`ls -l /etc/config/campus-drcom` 是 `-rw------- root root`（`uci commit` 之后再确认一次）；`ps w | grep -c 'passwd='` 为 0；`monitor-health.sh` 的 `cred` 为空（第 8 步）
+- [ ] 若装了监控（选做 C）：**方向核对过**——播放视频时"无线 5G 下行"和"WAN 下行"应同时上涨，而不是只有"上行"涨
+- [ ] 若做了 DNS 钉住（选做 D）：`nslookup <host> 127.0.0.1` 只返回钉住的那个 IP，客户端查同一域名结果一致
+- [ ] 若做了 DNS 钉住（选做 D）：`/monitor/` 的 DNS 钉住卡与 `cat /tmp/dns-pin.status` 一致；断网域名显示红色 `直连` 而不是继续装成绿
+- [ ] 若做了 DNS 钉住（选做 D）：注入不可达 IP 后能在**下一个探测轮次**（2–6 分钟）内自愈；**单轮全不通不会立刻解绑**（面板显示黄色 `异常`，`n` 递增），连续 3 轮才变红 `直连`，且只解绑该域名
+- [ ] 若做了 DNS 钉住（选做 D）：`cat /etc/dns-pin.pool` 每个域名 2–8 个地址；抖动域名的池子会变大、稳定域名的池子会缩到 2 个后停住
+- [ ] 若做了 DNS 钉住（选做 D）：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
 - [ ] **已告知用户**：每天 00:00 会被统一踢下线一次，属正常，脚本 ≤60s 自动重登（若开了夜间静默则要等静默结束）
 - [ ] 若学校属于"认证成功但外网不通"的隐蔽宵禁型：夜间 `cat /tmp/campus-guard.state` 为 `curfew`、`sh /usr/libexec/net-state.sh -g` 输出 `curfew`，面板横幅写"已认证但外网不通（疑似隐蔽宵禁）"；外网恢复后标记自动清除
 - [ ] 断电重启后以上全部自动恢复

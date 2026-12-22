@@ -15,12 +15,22 @@
 - **修改功能时顺带检查历史描述**：同主题的 CHANGELOG 历史条目、相关 README / SKILL / reference 段落、页面文案与 demo 说明；发现过细的域名清单或逐项数量描述，一并模糊化。
 - 新增内容先脱敏再写入；不确定是否敏感时按敏感处理。
 
-## 2. 提交纪律
+## 2. 文档语言纪律
+
+- 面向人的说明（SKILL、README、reference、CHANGELOG、AGENTS、页面文案、demo 说明、提交说明、PR 描述等）除**专有名词**和**文件名**外，一律不准用英文；状态、动作、结果、策略名都要用中文写。
+- 典型错误是把命令词、策略名直接当成中文句子的成分：
+  - 不要写：`内网访问 1.1.1.1:8888 被 REJECT`。
+  - 应写：`内网访问 1.1.1.1:8888 被拒绝`。
+- 常见对照：`REJECT` → 拒绝，`ACCEPT` → 放行，`DROP` → 丢弃，`pinned` → 已钉住，`failing` → 异常，`unpinned` → 直连，`online` → 在线，`captive` → 待认证，`offline` → 离线，`unknown` → 未知。确需保留原值时，中文在前、原值放反引号附后，如“被拒绝（`REJECT`）”。
+- 允许保留英文的仅限必须逐字照抄的内容：专有名词（OpenWrt、ImmortalWrt、UA3F、Dr.COM、WiFi、HTTP、HTTPS、DoH、IP、MAC、DNS 等）、文件名与路径、命令与参数、代码标识（配置键、字段、函数名）、日志原文、链接。
+- 引用命令输出、日志、报错原文时保持原样，不要翻译；解释与结论用中文。
+
+## 3. 提交纪律
 
 - 未经用户明确要求，不要 `git commit` / `git push`。
 - 提交前确认新增内容已按第 1 节脱敏，并按仓库的隐私检查流程自查（见 [SKILL.md](SKILL.md) 与 `.github/workflows/privacy.yml`）。
 
-## 3. 变量命名纪律
+## 4. 变量命名纪律
 
 - 脚本（shell / awk / JS 等）里的变量一律用完整可读的英文单词或下划线短语，例如 `host`、`current_ip`、`score_mode`、`probe_ms`、`measure_latency_ms`。
 - **禁止单字母变量名**（`i`、`j`、`k`、`n`、`t`、`x`、`h`、`s`、`c`、`p` 等），也禁止无说明的缩写（`psz`、`ch`、`ct`、`cr`、`bs`、`to_n`、`nmeas`、`maxspd`）。

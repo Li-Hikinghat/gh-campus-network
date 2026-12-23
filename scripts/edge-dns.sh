@@ -99,7 +99,7 @@ PROBE_COOLDOWN_MAX="${EDNS_PROBE_COOLDOWN_MAX:-7}"
 DOH_BUDGET_PCT="${EDNS_DOH_BUDGET_PCT:-60}"
 DOH_NO_NEW_LIMIT="${EDNS_DOH_NO_NEW_LIMIT:-3}"
 MEASURE_TIMEOUT="${EDNS_MEASURE_TIMEOUT:-12}"
-MEASURE_BYTES="${EDNS_MEASURE_BYTES:-16384}"  # 测速取样体积；见 rules.md §2.2
+MEASURE_BYTES="${EDNS_MEASURE_BYTES:-16384}"  # 测速取样体积；见 reference/edge-dns.md §3
 MEASURE_BATCH="${EDNS_MEASURE_BATCH:-6}"      # 每评分轮最多测速几个 IP
 MEAS_FAIL_MAX="${EDNS_MEAS_FAIL_MAX:-3}"      # 连续测速失败达此次数按记一次超时处理（0 = 关闭）
 
@@ -113,7 +113,7 @@ W_SPD="${EDNS_W_SPD:-70}"            # 速度权重（%，固定 70）
 STALE="${EDNS_STALE:-1800}"          # 测点超过这么久未更新，原始分向中性 50 收敛
 SCORE_EVERY="${EDNS_SCORE_EVERY:-3}" # 每 N 轮打分并执行淘汰规则
 
-# ---- 赋分（0–100）。两种模式见 rules.md §3 ----
+# ---- 赋分（0–100）。两种模式见 reference/edge-dns.md §3 ----
 #   abs  : 直接给原始分（绝对刻度，池子小/全池都慢时用）
 #   rank : 名次赋分（池子大且分布正常时用，组内线性）
 SCORE_RANK_MIN="${EDNS_SCORE_RANK_MIN:-7}"  # 池 ≥ 此值才可能启用赋分
@@ -933,7 +933,7 @@ probe() { # host url ip → 0 通 / 1 不通；成功时 probe_ms = TLS 建连�
 		[ "$(num "$6" 0)" = 1 ]
 		return
 	fi
-	# 必须发完整 HTTPS：只测 TCP 会被透明代理骗过（time_connect 恒 0.5 ms，见 rules.md §2.1）
+	# 必须发完整 HTTPS：只测 TCP 会被透明代理骗过（time_connect 恒 0.5 ms，见 reference/edge-dns.md §8.4）
 	# 先 HEAD（几百字节响应头），失败再 GET 前 1 KB；只判可达性，不看状态码
 	curl_output=$(curl -sS -I -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
 		-w '%{time_appconnect} %{time_total}' --resolve "$1:443:$3" "$2" 2>/dev/null) || \
@@ -1492,7 +1492,7 @@ fi
 mkdir "$LOCK" 2>/dev/null && { date +%s > "$LOCK/ts" 2>/dev/null; } || exit 0
 trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM HUP
 
-# 夜间静默（默认关；需要"整夜零周期流量"时设 EDNS_NIGHT_QUIET=00-07，见 rules.md §6.2）
+# 夜间静默（默认关；需要"整夜零周期流量"时设 EDNS_NIGHT_QUIET=00-07，见 reference/edge-dns.md 与 scripts/edge-dns.env.example）
 if [ -n "$NIGHT_QUIET" ]; then
 	current_hour="$(date +%H)"
 	quiet_start_hour=${NIGHT_QUIET%-*}; quiet_end_hour=${NIGHT_QUIET#*-}

@@ -1,0 +1,57 @@
+name: checks
+
+# 代码正确性检查（与 privacy 分开）：
+#   - 所有 `#!/bin/sh` 脚本过一遍 `sh -n` 语法检查
+#   - 所有 Python 文件过一遍 `python3 -m py_compile`
+#
+# 为什么要单独一个 workflow：privacy 只管隐私门禁，不检查代码能不能跑。
+# 第三方 PR 改坏语法时，这里会判红；要让它阻塞合并，需在 main 的分支保护
+# （或 ruleset）里把状态检查 `checks` 设为必需。
+#
+# 日志是公开的，本 workflow 只打印文件名，不打印脚本内容。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell 语法检查（sh -n）
+        run: |
+          set -eu
+          count=0
+          for file in $(git ls-files); do
+            [ -f "$file" ] || continue
+            head -n 1 "$file" | grep -qE '^#!/bin/sh([[:space:]]|$)' || continue
+            sh -n "$file"
+            echo "ok  $file"
+            count=$((count + 1))
+          done
+          echo "共检查 $count 个 shell 文件"
+          [ "$count" -gt 0 ]
+
+      - name: Python 语法检查（py_compile）
+        run: |
+          set -eu
+          count=0
+          for file in $(git ls-files '*.py'); do
+            [ -f "$file" ] || continue
+            python3 -m py_compile "$file"
+            echo "ok  $file"
+            count=$((count + 1))
+          done
+          echo "共检查 $count 个 Python 文件"

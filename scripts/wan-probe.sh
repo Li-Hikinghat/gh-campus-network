@@ -8,7 +8,7 @@
 #      uci get wan-probe.main.check_url           主
 #      uci get wan-probe.main.check_url_fallback  备（可空）
 #    读不到就回落下面的硬编码默认值 —— 这一步不能省：
-#    如果因为配置文件缺失导致地址为空，四个脚本会全部探不了，
+#    如果因为配置文件缺失导致地址为空，各个脚本会全部探不了，
 #    看门狗就无法续期 LAN 认证许可。它不会改动默认路由。
 #
 # 2) 怎么探（wan_probe_run / wan_probe_run_fallback）
@@ -19,8 +19,8 @@
 #    任意一个给出结论就算有结论，两个都没结论才算不通。
 #
 # 3) 怎么共享（wan_probe_shared / wan_probe_get）
-#    写方（campus-guard）用 wan_probe_run*，每轮真探并写缓存；
-#    读方（diag-log / wb-blackbox / campus-drcom）用 wan_probe_shared，
+#    写方（出口看门狗 net-guardian.sh guard）用 wan_probe_run*，每轮真探并写缓存；
+#    读方（diag-log / 黑匣子 / campus-drcom）用 wan_probe_shared，
 #    缓存够新直接复用，过期才自己探。缓存按**主地址**记键。
 #
 # 用法：
@@ -107,7 +107,7 @@ wan_probe_shared() {
 }
 
 # 缓存年龄（秒）。读方用它判断"写方还在转吗"——
-# 探测码只说明链路好坏，缓存年龄才说明 campus-guard 这个进程是不是卡死了。
+# 探测码只说明链路好坏，缓存年龄才说明出口看门狗这个进程是不是卡死了。
 # 无缓存 / 格式不对时返回 1。
 wan_probe_age() {
 	[ -f "$WAN_PROBE_CACHE" ] || return 1

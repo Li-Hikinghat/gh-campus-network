@@ -13,6 +13,7 @@
 #   /etc/init.d/diag-log enable && /etc/init.d/diag-log start
 #   logread | grep 'diag ' | tail -5
 #   DIAG_INTERVAL=10 /usr/libexec/diag-log.sh      # 前台跑一轮看输出
+#   依赖 /usr/libexec/net-lib.sh（公共函数，它顺带 source urandom.sh 与 wan-probe.sh）
 
 INTERVAL=${DIAG_INTERVAL:-30}
 # 抖动：每轮在 BASE±SPREAD 之间真随机（默认 30±10 → 20–40 s，均值仍是 30）。
@@ -20,86 +21,62 @@ INTERVAL=${DIAG_INTERVAL:-30}
 # 中间盒按周期就能把"这是一台在跑诊断脚本的路由器"挑出来。
 # 熵源见 /usr/libexec/urandom.sh；拿不到熵就退固定周期，不退回 $RANDOM。
 JITTER=${DIAG_JITTER:-10}
-. /usr/libexec/urandom.sh 2>/dev/null
+
+# 公共函数（网络信息 / 真随机节拍 / 心跳 / 探测兜底）在 /usr/libexec/net-lib.sh
+. /usr/libexec/net-lib.sh || { echo '缺少 /usr/libexec/net-lib.sh' >&2; exit 1; }
+
 next_gap() {
-	_j=""
-	if command -v urandom_range >/dev/null 2>&1; then
-		_j=$(urandom_range $(( INTERVAL - JITTER )) $(( INTERVAL + JITTER )) 2>/dev/null)
-	fi
-	case "$_j" in ''|*[!0-9]*) printf '%s\n' "$INTERVAL" ;; *) printf '%s\n' "$_j" ;; esac
+    net_random_gap $(( INTERVAL - JITTER )) $(( INTERVAL + JITTER )) "$INTERVAL"
 }
 
-# 出口探测结果共享（只读方）+ 校园口探测（缓存优先，见 wan-probe.sh §4）
-. /usr/libexec/wan-probe.sh 2>/dev/null
 # 探测地址来自 UCI（/etc/config/wan-probe），主备列表；读不到用库里的默认值
-if command -v wan_probe_urls >/dev/null 2>&1; then
-    PROBE_URLS=$(wan_probe_urls)
-fi
-[ -n "${PROBE_URLS:-}" ] || PROBE_URLS=http://connect.rom.miui.com/generate_204
+PROBE_URLS=$(net_probe_addresses)
 
 # 2026-12：手机热点备用出口移除后，校园口是唯一出口，
 # 旧的"校园口单独探测（p_cam，pinned /32 + 多解析器重解析）"与默认探测走的是
 # 同一条路径、同一个 URL —— 只是把同一件事多探了 120 次/小时，故整套去掉。
 
-# 心跳：每轮无条件刷新，probe-watchdog.sh 靠它区分"活着"和"活着但卡死"
+# 心跳：每轮无条件刷新，进程看门狗（net-guardian.sh check）靠它区分"活着"和"活着但卡死"
 HB=/tmp/diag-log.hb
 
-l3dev() {
-    ubus call network.interface.campus status 2>/dev/null \
-        | sed -n 's/.*"l3_device": "\([^"]*\)".*/\1/p' | head -1
-}
-campus_gw() {
-    ubus call network.interface.campus status 2>/dev/null \
-        | sed -n 's/.*"nexthop": "\([0-9.]*\)".*/\1/p' | head -1
-}
-iface_ip() {
-    ip -4 addr show dev "$1" 2>/dev/null \
-        | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -1
-}
 # 从网桥 FDB 数"桥进校园口的 2.4G 客户端 MAC 数"，就是校园交换机看到的额外 MAC
 ra0_macs() {
     brctl showmacs br-campus 2>/dev/null | awk '$1==2 && $3=="no"' | wc -l
 }
 
 while :; do
-    date +%s > "$HB" 2>/dev/null
-    dev=$(l3dev); dev=${dev:-br-campus}
-    gw=$(campus_gw)
-    ip4=$(iface_ip "$dev")
-    defdev=$(ip route show default 2>/dev/null | awk 'NR==1{print $5}')
-    defgw=$(ip route show default 2>/dev/null | awk 'NR==1{print $3}')
+    net_write_heartbeat "$HB"
+    campus_device=$(net_iface_device campus); campus_device=${campus_device:-br-campus}
+    campus_gateway=$(net_iface_gateway campus)
+    campus_ipv4=$(net_iface_ipv4 "$campus_device")
+    default_device=$(net_default_device)
+    default_gateway=$(net_default_gateway)
 
-    # 读方：campus-guard 每 20s 写一次缓存。TTL 要盖住自己抖动的最大间隔，
+    # 读方：出口看门狗每 12–28s 写一次缓存。TTL 要盖住自己抖动的最大间隔，
     # 否则抖动反而变成"每次都自己探"，把省下来的请求又花回去。
-    if command -v wan_probe_shared >/dev/null 2>&1; then
-        p_def=$(wan_probe_shared "$PROBE_URLS" 6 $(( INTERVAL + JITTER + 5 )))
-    else
-        p_def=$(curl -s -m 6 -o /dev/null -w '%{http_code}' \
-            "${PROBE_URLS%% *}" 2>/dev/null)
-    fi
-    # 共享缓存的年龄：>25s 说明本轮是自己探的，更大说明写方（campus-guard）可能不转了
-    pcage=$(wan_probe_age 2>/dev/null)
-    pcage=${pcage:-none}
+    probe_code=$(net_probe_shared_code "$PROBE_URLS" 6 $(( INTERVAL + JITTER + 5 )))
+    # 共享缓存的年龄：>25s 说明本轮是自己探的，更大说明写方（出口看门狗）可能不转了
+    probe_cache_age=$(wan_probe_age 2>/dev/null)
+    probe_cache_age=${probe_cache_age:-none}
 
-    dns=$(nslookup www.baidu.com 223.5.5.5 >/dev/null 2>&1 && echo ok || echo fail)
-    pid=$(pidof ua3f)
-    if [ -n "$pid" ]; then
-        fds=$(ls /proc/$pid/fd 2>/dev/null | wc -l)
-        ua3f="up/$fds"
+    dns_status=$(nslookup www.baidu.com 223.5.5.5 >/dev/null 2>&1 && echo ok || echo fail)
+    ua3f_pid=$(pidof ua3f)
+    if [ -n "$ua3f_pid" ]; then
+        ua3f_fd_count=$(ls /proc/$ua3f_pid/fd 2>/dev/null | wc -l)
+        ua3f_status="up/$ua3f_fd_count"
     else
-        ua3f=DOWN
+        ua3f_status=DOWN
     fi
-    conns=$(wc -l < /proc/net/nf_conntrack 2>/dev/null || echo 0)
-    # campus-guard 只写标记、不改路由（2026-12：热点备用出口已移除）
-    st=$(cat /tmp/campus-guard.state 2>/dev/null | tr -d '\r\n')
-    st=${st:-normal}
-    arp=$(ip neigh show "$gw" 2>/dev/null | awk '{print $NF}')
+    conntrack_count=$(net_conntrack_count)
+    # 出口看门狗只写标记、不改路由（2026-12：热点备用出口已移除）
+    guard_mark=$(net_guard_mark)
+    gateway_neigh_state=$(ip neigh show "$campus_gateway" 2>/dev/null | awk '{print $NF}')
     # 2026-12：去掉 wan=（network.wan 已删除，这个字段只会永远显示 down，属误导）
     # 和 wifi24/wifi5=（无线驱动对 /sys/class/net/*/operstate 一律回 unknown，从来没生效过）
-    ppe=$(sed -n 's/^BIND_PPE0=//p' /sys/kernel/debug/hnat/hnat_stats 2>/dev/null)
+    ppe_bind_count=$(sed -n 's/^BIND_PPE0=//p' /sys/kernel/debug/hnat/hnat_stats 2>/dev/null)
 
-    wmac=$(ra0_macs)
-    gwmac=$(ip neigh show "$gw" 2>/dev/null | awk '{print $5}')
-    logger -t diag "wmac=$wmac gwmac=${gwmac:-none} dev=$dev ip=${ip4:-none} def=${defdev:-none} gw=${defgw:-none} arp=${arp:-none} p_def=${p_def:-xxx} pcage=$pcage dns=$dns ua3f=$ua3f ct=$conns st=$st ppe=${ppe:-na}"
+    bridge_client_mac_count=$(ra0_macs)
+    gateway_mac=$(ip neigh show "$campus_gateway" 2>/dev/null | awk '{print $5}')
+    logger -t diag "wmac=$bridge_client_mac_count gwmac=${gateway_mac:-none} dev=$campus_device ip=${campus_ipv4:-none} def=${default_device:-none} gw=${default_gateway:-none} arp=${gateway_neigh_state:-none} p_def=${probe_code:-xxx} pcage=$probe_cache_age dns=$dns_status ua3f=$ua3f_status ct=$conntrack_count st=$guard_mark ppe=${ppe_bind_count:-na}"
     sleep "$(next_gap)"
 done

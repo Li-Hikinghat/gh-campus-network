@@ -9,9 +9,9 @@ USE_PROCD=1
 
 start_service() {
     procd_open_instance
-    procd_set_param command /bin/sh /usr/libexec/disguise-gate.sh run
-    # 和 campus-guard 同一套理由：while : 循环真崩了会反复崩，
-    # retry 0 等于每秒一次重启风暴。retry 5 之后由 probe-watchdog 兜底。
+    procd_set_param command /bin/sh /usr/libexec/net-guardian.sh gate run
+    # 和出口看门狗同一套理由：while : 循环真崩了会反复崩，
+    # retry 0 等于每秒一次重启风暴。retry 5 之后由进程看门狗兜底。
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
     procd_set_param stderr 1

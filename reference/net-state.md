@@ -34,7 +34,7 @@ edge-dns 会把所有候选判死。判不了就别说话，是这个状态存�
 | `offline` | 看门狗标 `degraded`（门户也没响应） | 校园口真的不通 | 没用，只能报障 |
 | `curfew` | 看门狗标 `curfew`（门户仍应答、外网连续无响应） | 能认证，但外网被拦 | 没用，别去催登录 |
 
-判定在写方 `campus-guard` 里做：外网探测**没有任何响应**（`000`）且连续失败到阈值时，
+判定在写方 `net-guardian.sh guard` 里做：外网探测**没有任何响应**（`000`）且连续失败到阈值时，
 按限频发一次门户 HTTP 请求，门户有应答就写 `curfew`，否则写 `degraded`。
 `404` / `503` 这类"端点自己答了话"的结果不算宵禁——那是探针坏了，外网其实是通的。
 
@@ -50,11 +50,11 @@ edge-dns 会把所有候选判死。判不了就别说话，是这个状态存�
 4) 看门狗已标异常且码非 204         → 按标记内容判 curfew 或 offline（source 带 +guard）
 ```
 
-为什么默认 TTL 是 40 秒：写方 `campus-guard` 每 20 秒一轮写 `/tmp/wan-probe.cache`，
+为什么默认 TTL 是 40 秒：写方 `net-guardian.sh guard` 每 20 秒一轮写 `/tmp/wan-probe.cache`，
 40 秒覆盖两轮。读方在这个窗口里拿到的都是"别人刚探过的结果"，不会额外产生请求。
 
 为什么第 4 条要看门狗：单次超时不等于链路死了（同一 IP 连测两次才判死，是 edge-dns 的
-教训）。`campus-guard` 要求**连续 3 次**失败才打标记，它的结论比单次码稳；
+教训）。`net-guardian.sh guard` 要求**连续 3 次**失败才打标记，它的结论比单次码稳；
 但它只在状态切换时写标记文件，所以只作为"降级确认"，不能反过来推翻 `204`。
 
 `curfew` 标记在 `302` 上不会立刻清掉：宵禁期会话被踢是常态，`302` 只说明"又该登录了"。
@@ -102,9 +102,9 @@ net-state.sh -w online -t 120   # 等到 online；超时退 124
 
 | 模块 | 关系 |
 |---|---|
-| `campus-guard.sh` | **写方**：每 20 秒真探，写 `/tmp/wan-probe.cache` 与异常标记（`degraded` / `curfew`）。它不调用本库（自己探，不能吃缓存） |
+| `net-guardian.sh guard` | **写方**：每 20 秒真探，写 `/tmp/wan-probe.cache` 与异常标记（`degraded` / `curfew`）。它不调用本库（自己探，不能吃缓存） |
 | `wan-probe.sh` | 底层：地址来源（UCI）+ 主备短路探测 + 缓存读写 |
-| `diag-log.sh` / `wb-blackbox.sh` / `campus-drcom.sh` | 读方，可直接换成 `net_state`（尚未改，行为等价） |
+| `diag-log.sh` / `net-guardian.sh box` / `campus-drcom.sh` | 读方，可直接换成 `net_state`（尚未改，行为等价） |
 | `edge-dns.sh` | 以它为前置闸：非 `online` 就跳过本轮并标 `offline` |
 
 ## 6. 新增模块的推荐写法
@@ -130,12 +130,12 @@ done
 1. **必须出网的事只认 `online`**。`captive` 下任何 HTTP/HTTPS 都会被门户劫持，
    拿去做质量判断只会得到假阴性。
 2. **不要自己 `curl generate_204`**。多一个探测器就多一份"探针坏了"的可能，
-   而且会和 `campus-guard` 的结论打架——结论打架时没法判断谁对。
+   而且会和 `net-guardian.sh guard` 的结论打架——结论打架时没法判断谁对。
 
 ## 7. 已知边界
 
 - 本库只回答"现在能不能出网"，不回答"为什么不能"。原因看 `diag-log` 的
-  `p_def=/st=/dns=` 与 `wb-blackbox` 的现场。
+  `p_def=/st=/dns=` 与 `net-guardian.sh box` 的现场。
 - `curfew` 靠写方的门户检查得出：写方没跑（进程挂了、没装）时不会有这个状态，
   只会看到 `offline`。它也不区分"学校的夜间策略"和"上游故障但门户机还活着"，
   两者处置相同（等、别重登），需要区分时看 `campus-drcom` 日志里登录是否成功。

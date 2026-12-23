@@ -24,7 +24,7 @@
    ┌────┴─────────────────────────────────────────┐
    │  UA3F (TPROXY :1080)                         │  ← 终结全部 TCP，改 UA、TTL=64、无 TS
    │  campus-drcom  (每 60s 探测，掉线自动重登)    │
-   │  campus-guard  (12–28s 探测，续期认证许可)    │
+   │  net-guardian.sh guard (12–28s，续期认证许可) │
    └────┬───────────────────────────────────────────┘
         │ eth0.2 (campus)
    校园网 10.x.x
@@ -34,12 +34,12 @@
 ### 安装前检查
 
 1. **备份配置和服务清单**。记录默认路由、接口优先级、计划任务和自启服务。安装脚本会改写计划任务，还会关闭 Tailscale、ZeroTier、MosDNS 等服务的开机自启。
-2. **上传完整的 [scripts/](scripts/) 目录**。主安装脚本会安装 [wan-probe.sh](scripts/wan-probe.sh)、[urandom.sh](scripts/urandom.sh) 和 [net-state.sh](scripts/net-state.sh)。单独安装[面板](monitor/install.sh)时，若路由器尚无探测库，请同时上传同级 `scripts/` 下的 `wan-probe.sh` 和 `net-state.sh`。
+2. **上传完整的 [scripts/](scripts/) 目录**。主安装脚本会安装 [wan-probe.sh](scripts/wan-probe.sh)、[urandom.sh](scripts/urandom.sh)、[net-lib.sh](scripts/net-lib.sh) 和 [net-state.sh](scripts/net-state.sh)。单独安装[面板](monitor/install.sh)时，若路由器尚无探测库，请同时上传同级 `scripts/` 下的 `wan-probe.sh` 和 `net-state.sh`。
 3. **确认是否切换出口**。新建 `campus` 时设置 `defaultroute=0`，重装保留已有接口配置。只有传入 `--switch` 才会启用默认路由并将 `metric` 设为 `0`。试切失败时，脚本会尝试恢复这两项设置，其他安装改动会保留。
 
 ## 3. 运行状态
 
-[认证服务](scripts/campus-drcom.sh)负责登录和掉线重试。[出口看门狗](scripts/campus-guard.sh)连续探测失败 3 次后标记 `degraded`（门户也没响应）或 `curfew`（门户仍应答、能认证但外网不通），不修改路由。[进程看门狗](scripts/probe-watchdog.sh)检查服务心跳。
+[认证服务](scripts/campus-drcom.sh)负责登录和掉线重试。看护脚本 [net-guardian.sh](scripts/net-guardian.sh) 一个文件四个角色：`guard` 是出口看门狗，连续探测失败 3 次后标记 `degraded`（门户也没响应）或 `curfew`（门户仍应答、能认证但外网不通），不修改路由；`gate` 是伪装闸门；`box` 是断网黑匣子；`check` 是进程看门狗，检查服务心跳。公共函数在 [net-lib.sh](scripts/net-lib.sh)，各脚本 `source` 它。
 
 ### 未认证时的流量阻断
 
@@ -60,15 +60,15 @@
 
 | 模式 | 包含内容 | 储存 | 常驻内存 |
 | --- | --- | --- | --- |
-| 精简（仅装必要内容） | UA3F＋自动认证最小集：campus-drcom.sh 及其直接引用的 lan-gate.sh、wan-probe.sh，含对应配置与自启 | ≈15.24 MB | ≈21.9 MB |
-| 全量 | 精简＋看门狗、黑匣子、伪装闸门、状态面板、edge-dns、diag-log、2.4G 钩子 | ≈15.45 MB | ≈27.3 MB |
+| 精简（仅装必要内容） | UA3F＋自动认证最小集：campus-drcom.sh 及其直接引用的 lan-gate.sh、wan-probe.sh、net-lib.sh，含对应配置与自启 | ≈15.24 MB | ≈21.9 MB |
+| 全量 | 精简＋看门狗、黑匣子、伪装闸门、状态面板、edge-dns、diag-log、2.4G 钩子 | ≈15.46 MB | ≈27.3 MB |
 | 用户自定义 | 精简＋按需选装（增量见下） | 15.24 MB ＋所选增量 | 21.9 MB ＋所选增量 |
 
-- 占用大头仍是 UA3F：安装文件 15.20 MB，运行 RSS ≈20.9 MB；自动认证部分（campus-drcom 加两份它直接引用的库）约 34 KB 储存、1.0 MB 内存。campus-drcom 启动即 `source lan-gate.sh`，缺了会直接退出，所以精简要保留这一份库。
+- 占用大头仍是 UA3F：安装文件 15.20 MB，运行 RSS ≈20.9 MB；自动认证部分（campus-drcom 加它直接引用的三份库 net-lib.sh、lan-gate.sh、wan-probe.sh）约 40 KB 储存、1.0 MB 内存。campus-drcom 启动即 `source net-lib.sh` 与 `source lan-gate.sh`，缺了会直接退出，所以精简要保留这两份库（net-lib.sh 还会 source wan-probe.sh）。
 - 内存随并发连接数上升：UA3F 空闲 ≈21 MB，100 条并发 ≈27 MB、500 条 ≈41 MB、1000 条 ≈54–55 MB、2000 条 ≈72 MB（每千条约 +25–33 MB）；连接断开后 RSS 2 分钟内不回落，只释放文件描述符。
 - 跨版本全量占用（含 OpenWrt 基础系统与内核，1100 条并发连接）：OpenWrt 21.02.7 ≈88 MB、22.03.7 ≈94 MB、23.05.6 ≈93 MB、24.10.8 ≈98 MB、25.12.7 ≈97 MB（空闲时约 55–66 MB，UA3F 在 1100 条时 RSS ≈47–49 MB）。128 MB 内存可跑完 1100 连接（25.12 仅余 ≈3 MB 可用），96 MB 会 OOM。**路由器内存要求：最少 128 MB，推荐 256 MB 及以上。**
-- 可选增量：看门狗 +13.0 KB / +1.0 MB；黑匣子 +18.8 KB / +1.0 MB；伪装闸门 +14.1 KB / +1.6 MB；probe-watchdog +7.3 KB / 0（cron，瞬间 ≈1.5 MB）；其余公共库与钩子 +18.6 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0（峰值 ≈3 MB）；diag-log +5.3 KB / +0.9 MB；2.4G 钩子 +1 KB 左右 / 0。例：精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存；补齐看门狗、黑匣子、伪装闸门、probe-watchdog 与其余公共库（即原第 0–8 步完整核心）≈15.31 MB、25.5 MB。
-- probe-watchdog 不常驻（cron 每 5 分钟，运行瞬间 ≈1.5 MB）；选做 A/E/G 只改配置或一次性执行，不增加常驻占用。
+- 可选增量：看护脚本（net-guardian.sh，四个角色，含 4 个 init 包装与 guardian-gate.dsh）+64.2 KB / 每个常驻角色 +1.0 MB（伪装闸门另加跳转 uhttpd 0.6 MB，即 +1.6 MB；进程看门狗走 cron，0，瞬间 ≈1.5 MB）；其余公共库与钩子 +18.6 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0（峰值 ≈3 MB）；diag-log +5.3 KB / +0.9 MB；2.4G 钩子 +1 KB 左右 / 0。例：精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存；补齐看护脚本与其余公共库（即原第 0–8 步完整核心）≈15.32 MB、25.5 MB。
+- 进程看门狗（`net-guardian.sh check`）不常驻（cron 每 5 分钟，运行瞬间 ≈1.5 MB）；选做 A/E/G 只改配置或一次性执行，不增加常驻占用。
 
 ## 4. 断网排查
 
@@ -86,7 +86,7 @@
 | `offline` | `000`、超时或 `noroute` | 检查网线、DHCP 地址和默认路由 |
 | `unknown` | 缺少探测库或配置 | 先检查依赖，暂时无法判断线路是否正常 |
 
-排查过去的故障可运行 `sh /usr/libexec/wb-blackbox.sh report`，查看[黑匣子](scripts/wb-blackbox.sh)保留的最近一次快照和归档位置。重要归档请验证能否解压。
+排查过去的故障可运行 `sh /usr/libexec/net-guardian.sh box report`，查看[看护脚本](scripts/net-guardian.sh)的黑匣子角色保留的最近一次快照和归档位置。重要归档请验证能否解压。
 
 ## 5. 常见问题
 

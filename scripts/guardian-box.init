@@ -6,7 +6,7 @@ STOP=10
 
 start_service() {
     procd_open_instance
-    procd_set_param command /bin/sh /usr/libexec/wb-blackbox.sh
+    procd_set_param command /bin/sh /usr/libexec/net-guardian.sh box run
     procd_set_param respawn 3600 5 0
     procd_set_param stdout 1
     procd_set_param stderr 1

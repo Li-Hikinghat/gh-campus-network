@@ -1,5 +1,6 @@
 #!/bin/sh
-# 只管理路由型 LAN 的出站权限。由 campus-guard、disguise-gate 和认证服务共用。
+# 只管理路由型 LAN 的出站权限。由出口看门狗、伪装闸门（net-guardian.sh 的
+# guard / gate 角色）和认证服务共用。
 # 两份独立的内核许可。任何一方停更，数据包都不能靠上次的放行状态出网。
 LG_AUTH=LAN_GATE_AUTH
 LG_READY=LAN_GATE_READY
@@ -67,7 +68,7 @@ lg_can_auth() {
         [ "$(uci -q get campus-drcom.main.enabled)" = 1 ] && lg_check_offload
 }
 
-# 仅 campus-guard 在绑定校园口的真探测后调用。最长正常间隔 28 秒。
+# 仅出口看门狗在绑定校园口的真探测后调用。最长正常间隔 28 秒。
 lg_publish() {
     if [ "$1" = 204 ] && [ -n "$2" ] && [ -n "$3" ] && lg_can_auth && lg_lan &&
        [ "$2" = "$(lg_uplink)" ] && [ "$3" = "$(cat "$LG_EPOCH" 2>/dev/null)" ] &&

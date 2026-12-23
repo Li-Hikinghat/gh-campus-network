@@ -12,7 +12,10 @@ campus-network/
 ├── LICENSE / LICENSE.zh-CN.md     # PolyForm Noncommercial 1.0.0（禁止商用）
 ├── NOTICE                         # 作者保留商业权利 + 权利不继承
 ├── .gitignore / .gitattributes    # 排除凭据与产物 / 强制 LF（脚本带 CRLF 到路由器跑不起来）
-├── .github/workflows/privacy.yml  # 提交和合并请求的隐私检查
+├── .github/
+│   ├── CODEOWNERS                 # 隐私门禁相关文件的所有者（需在 main 分支保护开启 Code Owners 审查才生效）
+│   ├── workflows/privacy.yml      # 提交和合并请求的隐私检查
+│   └── workflows/checks.yml       # 代码正确性检查（sh -n 语法检查 + python3 -m py_compile）
 ├── scripts/
 │   ├── campus-drcom.sh / .init    # 认证保活（每轮重读配置，改密码无需重启）
 │   ├── net-guardian.sh            # 看护脚本一个文件四个角色：guard（出口看门狗）/ gate（伪装闸门）/ box（黑匣子）/ check（进程看门狗）

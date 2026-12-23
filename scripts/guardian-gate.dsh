@@ -1,6 +1,6 @@
 #!/bin/sh
 # fw3 在网络启动前及每次重载时先关闭 LAN。只能由新一轮校园口探测恢复。
 # include 可能被 source，不在这里 exit。
-if ! /usr/libexec/disguise-gate.sh arm; then
+if ! /usr/libexec/net-guardian.sh gate arm; then
     logger -t lan-gate '无法确认 LAN 阻断规则，停止使用校园出口并检查防火墙依赖'
 fi

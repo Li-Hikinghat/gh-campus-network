@@ -12,7 +12,7 @@ description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享�
 
 - **未认证时的流量阻断**。开机、重载、正在登录、登录失败、认证未确认或过期时，必须默认丢弃路由型 LAN 的外发流量，禁止改走备用 WAN。保留路由器本机认证、探测及 LAN 管理。唯一的浏览器引导例外是把普通 HTTP 就地转向可用的本机 `/monitor/`。面板未安装、停用或检查失败时丢弃，不跳转。禁止为引导放通外网或拦截 TLS。恢复转发须同时确认校园口在线和本机处理服务正常，详见第 6.5 步。
 - **任何会中断转发/认证的动作，执行前必须先告知用户并取得同意**，并说清三件事：会断多久、为什么必须现在做、怎么回退。
-- **优先只读验证**。先查看 `sh /usr/libexec/disguise-gate.sh status` 和规则计数。防火墙重载会撤销许可，恢复转发要等校园口重新验证和本机处理服务检查通过。重载或重启前都要征得同意。
+- **优先只读验证**。先查看 `sh /usr/libexec/net-guardian.sh gate status` 和规则计数。防火墙重载会撤销许可，恢复转发要等校园口重新验证和本机处理服务检查通过。重载或重启前都要征得同意。
 - 用户正在用网时（在跟你对话、在下载、在上课）默认不动；先约时间。
 
 - **备份最多只留两份**：脚本、配置等任何备份，同一目标最多保留两份，多的一律删除（保留最新两份）。新建备份前先清旧的，别攒成一堆。详见选做 E ⑥。
@@ -51,14 +51,14 @@ description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享�
 | 腾讯云 DNSPod `doh.pub`                                                             | 取真实 A 记录做候选（绕开本地投毒）                                                   | DoH（RFC 8484，HTTPS 443）        | `edge-dns.sh`                                                                            |
 | 阿里云公共 DNS `dns.alidns.com`                                                     | 第二 DoH 源（池 ≤ `EDNS_POOL_MULTI_MAX` 时与 `doh.pub` 随机顺序请求，探到可用即短路） | DoH（HTTPS 443，`/resolve` JSON） | `edge-dns.sh`                                                                            |
 | 阿里云公共 DNS `223.5.5.5`                                                          | 判本地 DNS 是否被投毒 / 线路是否断                                                    | DNS（UDP 53）                     | `diag-log.sh`                                                                            |
-| 校内门户 `http://1.1.1.1:8888/`                                                     | 用**自己的**账号做认证；外网无响应时判门户是否仍应答                                  | HTTP                              | `campus-drcom.sh`、`campus-guard.sh`                                                     |
-| `connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com` 的 `generate_204` | 判认证是否真的通了（只认 204）                                                        | HTTP                              | `campus-drcom.sh`、`campus-guard.sh`、`wan-probe.sh`、`probe-watchdog.sh`、`diag-log.sh` |
+| 校内门户 `http://1.1.1.1:8888/`                                                     | 用**自己的**账号做认证；外网无响应时判门户是否仍应答                                  | HTTP                              | `campus-drcom.sh`、`net-guardian.sh`                                                     |
+| `connect.rom.miui.com` / `connectivitycheck.platform.hicloud.com` 的 `generate_204` | 判认证是否真的通了（只认 204）                                                        | HTTP                              | `campus-drcom.sh`、`net-guardian.sh`、`wan-probe.sh`、`diag-log.sh` |
 | 自己在 `edge-dns.conf` 里列出的目标站点                                             | 只判可达性                                                                            | HTTPS HEAD，必要时前 1 KB         | `edge-dns.sh`                                                                            |
-| `ua-check.stagoh.com`（UA3F 项目自带的检测页，可改 `DISGUISE_GATE_FUNC_URL`）       | 确认 UA 改写真的生效                                                                  | HTTP                              | `disguise-gate.sh`                                                                       |
+| `ua-check.stagoh.com`（UA3F 项目自带的检测页，可改 `GUARDIAN_GATE_FUNC_URL`）       | 确认 UA 改写真的生效                                                                  | HTTP                              | `net-guardian.sh`                                                                       |
 
 **明确不做**：不做端口扫描 / 爆破 / 漏洞利用 / DoS；不下载、不解析、不存储业务内容（探测只取响应头，必要时前 1 KB）；不采集、不上传任何用户数据（诊断只落本机 `/tmp` 与 `/www/monitor/`，不出网）；不绕过计费策略；不涉及任何第三方非法连接与请求。
 
-**自查方式**（都是只读）：`sh /usr/libexec/wb-blackbox.sh report` 看真实出站连接与失败原因；`nft list ruleset` 看有没有预期外的放行；`/www/monitor/` 面板看流量走向。表里每一行都可以在这三处对上，不用凭文档相信。
+**自查方式**（都是只读）：`sh /usr/libexec/net-guardian.sh box report` 看真实出站连接与失败原因；`nft list ruleset` 看有没有预期外的放行；`/www/monitor/` 面板看流量走向。表里每一行都可以在这三处对上，不用凭文档相信。
 
 > 一句话：**常规合法协议 + 大陆境内合法 DNS 服务商（腾讯云 / 阿里云）+ 目标站点本身，不涉及任何第三方非法连接与请求。**
 
@@ -165,14 +165,14 @@ curl -s -o /dev/null -w '%{http_code}\n' http://connect.rom.miui.com/generate_20
 
 ### 主备 + 统一配置（别让它变成单点）
 
-这个端点挂了会连带出问题：所有脚本都会把"探针坏了"当成"网断了"——`campus-guard` 会记 3 次 strike 并标 DEGRADED，`campus-drcom` 会去重登录。所以探测改成**主备顺序短路**，地址统一收在 UCI：
+这个端点挂了会连带出问题：所有脚本都会把"探针坏了"当成"网断了"——`net-guardian.sh guard` 会记 3 次 strike 并标 `degraded`，`campus-drcom` 会去重登录。所以探测改成**主备顺序短路**，地址统一收在 UCI：
 
 ```sh
-# 唯一来源。四个脚本（campus-guard / campus-drcom / wb-blackbox / diag-log）都读这里
+# 唯一来源。net-guardian.sh（guard / box 两个角色）、campus-drcom、diag-log 都读这里
 uci set wan-probe.main.check_url='http://connect.rom.miui.com/generate_204'
 uci set wan-probe.main.check_url_fallback='http://connectivitycheck.platform.hicloud.com/generate_204'
 uci commit wan-probe
-/etc/init.d/campus-guard restart    # 长驻脚本启动时只读一次
+/etc/init.d/guardian-guard restart    # 长驻脚本启动时只读一次
 ```
 
 判定顺序（`wan_probe_run_fallback`）：
@@ -185,7 +185,7 @@ uci commit wan-probe
 
 任意一个给出结论就算有结论，两个都没结论才算不通。缓存按**主地址**记键，读方拿到的就是这次综合结论。
 
-实测（把主地址指到黑洞 `127.0.0.1:9`）：缓存仍写 `url=127.0.0.1:9 code=204`，`campus-guard` 一条 strike 都没记——说明备地址真的顶上了。
+实测（把主地址指到黑洞 `127.0.0.1:9`）：缓存仍写 `url=127.0.0.1:9 code=204`，`net-guardian.sh guard` 一条 strike 都没记——说明备地址真的顶上了。
 
 > 建配置前必须 `touch /etc/config/wan-probe`。这版 uci 对"set 一个还不存在的配置"会报 `Entry not found` 而不是自动建文件（`campus-drcom` 那边也是同样的写法，别以为 `uci set` 能凭空造文件）。
 >
@@ -195,8 +195,8 @@ uci commit wan-probe
 
 ```sh
 mkdir -p /usr/libexec
-cp scripts/wan-probe.sh scripts/urandom.sh scripts/net-state.sh scripts/lan-gate.sh /usr/libexec/ || exit 1
-chmod 755 /usr/libexec/wan-probe.sh /usr/libexec/urandom.sh /usr/libexec/net-state.sh /usr/libexec/lan-gate.sh || exit 1
+cp scripts/wan-probe.sh scripts/urandom.sh scripts/net-state.sh scripts/net-lib.sh scripts/lan-gate.sh /usr/libexec/ || exit 1
+chmod 755 /usr/libexec/wan-probe.sh /usr/libexec/urandom.sh /usr/libexec/net-state.sh /usr/libexec/net-lib.sh /usr/libexec/lan-gate.sh || exit 1
 # 手动部署时先完成第 6.5 步的阻断规则，再启动认证、接入校园口或变更默认路由。
 cp scripts/campus-drcom.sh /usr/libexec/campus-drcom.sh
 cp scripts/campus-drcom.init /etc/init.d/campus-drcom
@@ -220,7 +220,7 @@ logread | grep campus-drcom        # 期望 "authenticated OK (probe 204)"
 
 脚本行为：GET 拿 JSESSIONID → POST `userId/passwd/wlanuserip/wlanacname/wlanacip/mac/vlan/pageid/url` → 用 204 判定；失败指数退避至 600s，连续失败 8 次后拉长到 1800s；**每轮重读 UCI**，所以用户改密码无需重启服务。
 
-**登录必须互斥（`/tmp/campus-drcom.lock`）。** 有两个入口会去登录：常驻 `run` 循环（60s）和 `campus-guard` 在链路恢复时拉起的 `once`。它们互不知情，短时间内对同一账号重复提交，门户会回 503 或直接风控——表现就是"登录返回 200 但不放行"，然后进入 1800s 退避，**断网时间被自己拉长**。现在用一把目录锁钉死"同一时刻只有一个登录者"：
+**登录必须互斥（`/tmp/campus-drcom.lock`）。** 有两个入口会去登录：常驻 `run` 循环（60s）和 `net-guardian.sh guard` 在链路恢复时拉起的 `once`。它们互不知情，短时间内对同一账号重复提交，门户会回 503 或直接风控——表现就是"登录返回 200 但不放行"，然后进入 1800s 退避，**断网时间被自己拉长**。现在用一把目录锁钉死"同一时刻只有一个登录者"：
 
 - 拿不到锁 → 记一行 `login skipped: another login is in progress`，**不计失败、不动退避**（那不是登录失败，是没轮到）；
 - 锁超过 180s 视为持有者已死（登录最长路径约 40s），自动 `rmdir` 后重取，不会因为一次 OOM 永久卡住；
@@ -228,7 +228,7 @@ logread | grep campus-drcom        # 期望 "authenticated OK (probe 204)"
 
 顺带把**空会话号**这条路堵了：`sid` 为空时以前会拼出 `webauth.do;JSESSIONID-BOSS-0=?qs`（带着空的会话号去登录，门户回 200 但不放行，日志里只剩 `http=200`，最难查）。现在拿不到会话号就改走不带 `;JSESSIONID` 后缀的入口，并显式记一条 `WARN: no JSESSIONID`。
 
-**不定期 00:00 全校统一踢下线**：门户清掉所有在线会话。表现是 `generate_204` 由 204 变 302、日志出现 `still blocked after login`、`campus-guard` 可能短暂标 `degraded`。**这是正常现象，不要排障、不要重启服务**——`campus-drcom` 下一轮（≤60s）自动重登，通常只断十几秒。向用户解释一句即可，别去动 `ua3f`/`network`。若学校属于"认证成功但外网不通"的隐蔽宵禁型，看门狗会标 `curfew`（见第 4 步），那同样不是故障。
+**不定期 00:00 全校统一踢下线**：门户清掉所有在线会话。表现是 `generate_204` 由 204 变 302、日志出现 `still blocked after login`、`net-guardian.sh guard` 可能短暂标 `degraded`。**这是正常现象，不要排障、不要重启服务**——`campus-drcom` 下一轮（≤60s）自动重登，通常只断十几秒。向用户解释一句即可，别去动 `ua3f`/`network`。若学校属于"认证成功但外网不通"的隐蔽宵禁型，看门狗会标 `curfew`（见第 4 步），那同样不是故障。
 
 **只有确认"整夜都登不上"才开夜间静默**（只是零点踢下线的话，见上一条，别开）：
 
@@ -269,13 +269,14 @@ uci commit firewall && /etc/init.d/firewall reload
 
 ## 第 4 步：单出口看门狗（顺序强制）
 
+> **2026-12-23 起四个看门狗脚本合并为一个文件**：`scripts/net-guardian.sh`，第一个参数选角色——`guard`（出口看门狗，原 `campus-guard.sh`）、`gate`（伪装闸门，原 `disguise-gate.sh`）、`box`（断网黑匣子，原 `wb-blackbox.sh`）、`check`（进程看门狗，原 `probe-watchdog.sh`）。公共函数（设备名、网关、IPv4、心跳、真随机区间、探测兜底）抽到 `scripts/net-lib.sh`，各脚本 `source` 它（`campus-drcom.sh`、`diag-log.sh`、`net-state.sh`、`edge-dns.sh` 也改用它）。四个服务名相应改为 `guardian-guard` / `guardian-gate` / `guardian-box` / `guardian-check`，配置、心跳、状态、锁文件与日志 tag 统一换成 `guardian-*` 前缀。入口仍是四个独立的 init.d 服务，开机顺序与独立重启保持不变（看门狗重启不会连带关闸、断内网）。用 `scripts/install.sh` 升级会自动停用旧服务、迁移配置与归档并清理旧文件。
+
 使用 `scripts/install.sh` 时，新建接口默认设置 `defaultroute=0`，已有接口保留原配置。传入 `--switch` 才会试切并验证出口。以下为手动部署示例，请按实际设备调整接口名，已有桥接配置时保留原设备。
 
 ```sh
-cp scripts/campus-guard.sh /usr/libexec/campus-guard.sh
-cp scripts/campus-guard.init /etc/init.d/campus-guard
-chmod 755 /usr/libexec/campus-guard.sh /etc/init.d/campus-guard
-/etc/init.d/campus-guard enable && /etc/init.d/campus-guard start   # ★ 先看门狗
+cp scripts/guardian-guard.init /etc/init.d/guardian-guard
+chmod 755 /etc/init.d/guardian-guard
+/etc/init.d/guardian-guard enable && /etc/init.d/guardian-guard start   # ★ 先看门狗
 
 uci set network.campus=interface
 uci set network.campus.proto='dhcp'
@@ -300,7 +301,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 | `302` / `200`        | `dead=0`（线路通、只是被门户劫持）；从 `degraded` 回来时顺便催一次登录；从 `curfew` 回来时先看保留期（见下）                                  |
 | 其它（000/404/503…） | `dead+1`；前 3 次记 `strike n/3`；第 3 次起定性：外网**毫无响应**（`000`）且门户仍应答 → 写 `curfew`，否则写 `degraded`；之后保持沉默继续探测 |
 
-`/tmp/campus-guard.state` 只剩"标记"作用：`diag-log` 的 `st=` 字段、`wb-blackbox` 的 `degraded-enter` 快照、`net-state.sh` 的状态词都读它。**看到 `st=degraded` 表示校园口真的不通了，脚本不会去动路由，也不会假装修好了。**
+`/tmp/guardian-guard.state` 只剩"标记"作用：`diag-log` 的 `st=` 字段、`net-guardian.sh box` 的 `degraded-enter` 快照、`net-state.sh` 的状态词都读它。**看到 `st=degraded` 表示校园口真的不通了，脚本不会去动路由，也不会假装修好了。**
 
 **`curfew`（隐蔽宵禁，2026-12-22 新增）**：有些学校在特定时段只放行认证服务器——登录照常成功，外网全断，会话还会被周期性踢掉。这时探测码是 `000`，和"校园口断了"一模一样，区别只在**门户还应答**。所以第 3 次失败起，看门狗会按限频（默认 60 秒）发一次门户 HTTP 请求来定性：
 
@@ -312,12 +313,12 @@ curl -s -o /dev/null -w '%{http_code}\n' https://www.baidu.com   # 200
 
 真断了怎么办：查物理链路和 DHCP 租约（`ip -4 addr show br-campus`、`ip route show default`），链路回来后 netifd 自己会把默认路由放回去，脚本下一轮就记 `RECOVERED`。**不要**手工 `ip route add default` 硬顶——那是临时遮住症状。
 
-**四个守护脚本共用一次探测**（`scripts/wan-probe.sh`）。`campus-guard`(12–28s 随机)、`diag-log`(30±10s 随机)、`wb-blackbox`(60s)、`campus-drcom`(60s) 原本各探一次同一个 `generate_204`，合计 420 次/小时，而结果本来就该是同一个。现在把"探"和"用"拆开：
+**四个守护角色共用一次探测**（`scripts/wan-probe.sh`，经 `net-lib.sh` 的 `net_probe_force_code` / `net_probe_shared_code` 调用）。`net-guardian.sh guard`(12–28s 随机)、`diag-log`(30±10s 随机)、`net-guardian.sh box`(60s)、`campus-drcom`(60s) 原本是四个独立脚本、各探一次同一个 `generate_204`，合计 420 次/小时，而结果本来就该是同一个。现在把"探"和"用"拆开：
 
 | 角色 | 谁                                        | 调用                            | 行为                                                |
 | ---- | ----------------------------------------- | ------------------------------- | --------------------------------------------------- |
-| 写方 | `campus-guard`                            | `wan_probe_run_fallback URLS 6` | **每轮真探**（主备顺序）并写 `/tmp/wan-probe.cache` |
-| 读方 | `diag-log`、`wb-blackbox`、`campus-drcom` | `wan_probe_shared URLS 6 25`    | 缓存 ≤25s 直接复用，过期才自己探                    |
+| 写方 | `net-guardian.sh guard`                   | `wan_probe_run_fallback URLS 6` | **每轮真探**（主备顺序）并写 `/tmp/wan-probe.cache` |
+| 读方 | `diag-log`、`net-guardian.sh box`、`campus-drcom` | `wan_probe_shared URLS 6 25`    | 缓存 ≤25s 直接复用，过期才自己探                    |
 
 - 参数是**地址列表**不是单个 URL：`urls=$(wan_probe_urls)`，值形如 `"主 备"`（见第 2 步）
 - 缓存按**主地址**比对，不同主地址不共享（避免把 A 的结果当 B 的）
@@ -351,7 +352,7 @@ net_is_online && do_it                   # 只认 online
 net_wait online 120 || echo "还没网"      # 等，超时 124
 ```
 
-- **不要自己 `curl generate_204`**：多一个探测器就多一份"探针坏了"，而且会和 `campus-guard` 的结论打架——打架时没法判断谁对。
+- **不要自己 `curl generate_204`**：多一个探测器就多一份"探针坏了"，而且会和 `net-guardian.sh guard` 的结论打架——打架时没法判断谁对。
 - 判据顺序是"先便宜后贵"：无默认路由直接判 → 缓存 ≤40s 直接用 → 过期才自己探（原子写回缓存）。
 - `unknown` 不触发任何动作。它持续出现说明 UCI 探测地址或 `wan-probe.sh` 坏了，要单独修，别让下游各自兜底。
 - 完整契约（五态理由、变量表、新增模块写法、已知边界）见 `reference/net-state.md`。
@@ -362,10 +363,10 @@ net_wait online 120 || echo "还没网"      # 等，超时 124
 
 | 进程              | 间隔                                               | 目标                                                                      | 用途                   |
 | ----------------- | -------------------------------------------------- | ------------------------------------------------------------------------- | ---------------------- |
-| `campus-guard.sh` | 12–28s 真随机（失败 5–10s，degraded 20–40s）       | `generate_204`（主备顺序，主挂才探备）；外网无响应时每 60s 一次门户可达性 | 出口看门狗（**写方**） |
+| `net-guardian.sh guard` | 12–28s 真随机（失败 5–10s，degraded 20–40s）       | `generate_204`（主备顺序，主挂才探备）；外网无响应时每 60s 一次门户可达性 | 出口看门狗（**写方**） |
 | `diag-log.sh`     | 30±10s 真随机                                      | 复用缓存 + `nslookup www.baidu.com 223.5.5.5`                             | 诊断日志（可选）       |
 | `campus-drcom.sh` | 60s（失败退避至 1800s）                            | 复用缓存（登录后确认、`once` 才真探）                                     | 认证保活               |
-| `wb-blackbox.sh`  | 60s                                                | 复用缓存                                                                  | 故障取证触发           |
+| `net-guardian.sh box` | 60s                                            | 复用缓存                                                                  | 故障取证触发           |
 | `edge-dns.sh`     | cron 1min / 每域名自适应 60–300s（夜间静默默认关） | 各域名 `https://<host>/robots.txt`（HEAD）；**无网时 0 次**               | DNS 钉住               |
 | `ntpd`            | 64s→1024s 退避                                     | 腾讯/阿里/国家授时 NTP                                                    | 时钟                   |
 
@@ -385,8 +386,8 @@ net_wait online 120 || echo "还没网"      # 等，超时 124
 | 故障形态                                               | 谁负责              | 恢复时间             | 不修的后果                                                     |
 | ------------------------------------------------------ | ------------------- | -------------------- | -------------------------------------------------------------- |
 | 进程**退出**                                           | procd `respawn`     | 秒级                 | 崩溃后没人管                                                   |
-| 崩溃**够多次**后 procd 放手                            | `probe-watchdog.sh` | ≤5 分钟              | 服务永久躺着，网络"看着正常"直到下次断网                       |
-| 进程还在但**循环卡死**                                 | `probe-watchdog.sh` | ≤5 分钟              | 门户一踢人就没救，且日志里毫无异常                             |
+| 崩溃**够多次**后 procd 放手                            | `net-guardian.sh check` | ≤5 分钟              | 服务永久躺着，网络"看着正常"直到下次断网                       |
+| 进程还在但**循环卡死**                                 | `net-guardian.sh check` | ≤5 分钟              | 门户一踢人就没救，且日志里毫无异常                             |
 | **探测端点本身挂了**（`connect.rom.miui.com` 404/503） | 主备顺序探测        | ≤28s（下一轮就切备） | 探针坏被判成"断网"：记假 strike、keeper 反复重登录白刷门户风控 |
 
 最后一条最阴：进程全活着、日志全正常，但判断依据本身失效了。**进程健康不等于判据健康**——这也是为什么探测地址必须有备选，且地址要能从 UCI 改（见第 2 步）。
@@ -394,13 +395,12 @@ net_wait online 120 || echo "还没网"      # 等，超时 124
 `respawn 3600 5 5` 里的 `retry 5` 是**故意留的刹车**：一个 `while :` 循环真崩了会立刻反复崩，改成 `retry 0` 就变成每秒一次无限重启，烧 CPU 刷日志。所以 procd 负责止血，看门狗负责兜底：
 
 ```sh
-cp scripts/probe-watchdog.sh /usr/libexec/probe-watchdog.sh
-cp scripts/probe-watchdog.init /etc/init.d/probe-watchdog
-chmod 755 /usr/libexec/probe-watchdog.sh /etc/init.d/probe-watchdog
-( crontab -l 2>/dev/null | grep -v 'probe-watchdog\.sh'
-  echo '*/5 * * * * /usr/libexec/probe-watchdog.sh' ) | crontab -
-/etc/init.d/probe-watchdog enable          # 开机 75s 补一轮（cron 要等开机后 0–5 分钟）
-sh /usr/libexec/probe-watchdog.sh --check   # 只读检查；-v 会实际执行恢复
+cp scripts/guardian-check.init /etc/init.d/guardian-check
+chmod 755 /etc/init.d/guardian-check
+( crontab -l 2>/dev/null | grep -vE 'probe-watchdog\.sh|disguise-gate\.sh|net-guardian\.sh'
+  echo '*/5 * * * * /usr/libexec/net-guardian.sh check' ) | crontab -
+/etc/init.d/guardian-check enable          # 开机 75s 补一轮（cron 要等开机后 0–5 分钟）
+sh /usr/libexec/net-guardian.sh check --check   # 只读检查；-v 会实际执行恢复
 ```
 
 判据是**心跳**不是"进程在不在"——每个长驻探针每轮无条件刷新 `/tmp/<名字>.hb`（epoch 秒），`diag` 日志里 `pcage=` 就是共享缓存的年龄，用来从读方视角看写方还活着没：
@@ -408,7 +408,7 @@ sh /usr/libexec/probe-watchdog.sh --check   # 只读检查；-v 会实际执行�
 - `pcage` ≤25 → 复用了缓存，写方正常
 - `pcage` 明显更大 → 这行是自己探的，写方可能卡住了
 
-默认检查 `campus-guard`（180s）、`diag-log`（180s）、`wb-blackbox`（420s）、`campus-drcom`（120s）、`disguise-gate`（180s）和 `monitor`（60s）。面板复用 `/tmp/monitor.json` 的 `up` 字段。自定义 `/etc/probe-watchdog.conf` 会替换默认列表，每行写 `服务名 心跳文件 最大年龄秒`。
+默认检查 `guardian-guard`（180s）、`diag-log`（180s）、`guardian-box`（420s）、`campus-drcom`（120s）、`guardian-gate`（180s）和 `monitor`（60s）。面板复用 `/tmp/monitor.json` 的 `up` 字段。自定义 `/etc/guardian-check.conf` 会替换默认列表，每行写 `服务名 心跳文件 最大年龄秒`。
 
 - 依赖 `jsonfilter` 读取 procd 的主实例。已注册的 `jump` 实例单独检查，异常时仅请求 `reload` 并复核它的运行状态。
 - 跳过未启用的服务、UCI 禁用的 `campus-drcom` 和有停用标记的面板。连续 3 轮没有有效心跳才尝试恢复仍在运行的进程。
@@ -419,47 +419,46 @@ sh /usr/libexec/probe-watchdog.sh --check   # 只读检查；-v 会实际执行�
 **看门狗只解决"现在能不能上网"，不解决"昨晚为什么断"。** 装个黑匣子：
 
 ```sh
-cp scripts/wb-blackbox.sh /usr/libexec/wb-blackbox.sh
-cp scripts/wb-blackbox.init /etc/init.d/wb-blackbox
-chmod 755 /usr/libexec/wb-blackbox.sh /etc/init.d/wb-blackbox
-/etc/init.d/wb-blackbox enable && /etc/init.d/wb-blackbox start
+cp scripts/guardian-box.init /etc/init.d/guardian-box
+chmod 755 /etc/init.d/guardian-box
+/etc/init.d/guardian-box enable && /etc/init.d/guardian-box start
 ```
 
-只读取证：平时不写盘，出错时抓 `meta/syslog.tail(3000行)/net/fw/ubus/proc/dmesg/auth` 到 `/overlay/wb-blackbox/last`（覆盖式）。有 ≥100G 分区时再 `tar + xz|zstd|gzip` 追加到该盘，历史不删，超该盘 2% 才删最旧。`report` / `snap` / `disk` / `clear` 四个子命令。
+只读取证：平时不写盘，出错时抓 `meta/syslog.tail(3000行)/net/fw/ubus/proc/dmesg/auth` 到 `/overlay/guardian-box/last`（覆盖式）。有 ≥100G 分区时再 `tar + xz|zstd|gzip` 追加到该盘，历史不删，超该盘 2% 才删最旧。`report` / `snap` / `disk` / `clear` 四个子命令走 `sh /usr/libexec/net-guardian.sh box <子命令>`。
 
-**抓现场冷却必须是全局的（`SNAP_COOLDOWN` 600s），不能按原因分别算。** 抖动时 `probe-000` 和 `route-shift-xxx` 会交替出现，两条原因不同 → 按原因冷却等于没有冷却 → 每 60 秒往闪存写一份 840KB 的现场，半小时就是 25MB 闪存写入。
+**抓现场冷却必须是全局的（`BOX_SNAP_COOLDOWN` 600s），不能按原因分别算。** 抖动时 `probe-000` 和 `route-shift-xxx` 会交替出现，两条原因不同 → 按原因冷却等于没有冷却 → 每 60 秒往闪存写一份 840KB 的现场，半小时就是 25MB 闪存写入。
 
 **归档必须落在"你电脑上真看得见"的那个目录里。** 三件事一起做，缺一个就会出现"脚本说归档成功、你翻遍硬盘找不到"：
 
-1. **`ARCHIVE_BASE` 指到共享根下的子目录**，而不是挂载点本身。例：硬盘挂在 `/mnt/disk`，但电脑上浏览的是共享里的 `disk` 文件夹 → 写 `/etc/wb-blackbox.conf`：`ARCHIVE_BASE=/mnt/disk/share`（现场就是这个情形，写成 `/mnt/disk` 会落在共享根，PC 侧看不到）。验证方式不是猜，是 `sh /usr/libexec/wb-blackbox.sh disk` 看它到底往哪写，再去 PC 上对一遍。
-2. **盘没挂上时必须拒绝写。** 路径不存在时 `mkdir -p` 会在 overlay 上建出一个同名目录，归档"成功"但写进了 943MB 的闪存。判据用 `df -P` 的挂载点：`[ "$(df -P "$ARCHIVE_BASE"|awk 'NR==2{print $6}')" = "$(df -P /|awk 'NR==2{print $6}')" ]` 就说明退化了，本次不归档并记一条日志。（**别用 `stat -c %d` 比设备号**——这台设备的 busybox 根本没有 `stat`。）
+1. **`BOX_ARCHIVE_BASE` 指到共享根下的子目录**，而不是挂载点本身。例：硬盘挂在 `/mnt/disk`，但电脑上浏览的是共享里的 `disk` 文件夹 → 写 `/etc/guardian-box.conf`：`BOX_ARCHIVE_BASE=/mnt/disk/share`（现场就是这个情形，写成 `/mnt/disk` 会落在共享根，PC 侧看不到）。验证方式不是猜，是 `sh /usr/libexec/net-guardian.sh box disk` 看它到底往哪写，再去 PC 上对一遍。
+2. **盘没挂上时必须拒绝写。** 路径不存在时 `mkdir -p` 会在 overlay 上建出一个同名目录，归档"成功"但写进了 943MB 的闪存。判据用 `df -P` 的挂载点：`[ "$(df -P "$BOX_ARCHIVE_BASE"|awk 'NR==2{print $6}')" = "$(df -P /|awk 'NR==2{print $6}')" ]` 就说明退化了，本次不归档并记一条日志。（**别用 `stat -c %d` 比设备号**——这台设备的 busybox 根本没有 `stat`。）
 3. **查看归档目录中的 `latest.txt`**。它记录最近一次成功归档的文件名、大小、现场摘要和解包命令。归档时 `/tmp` 需能容纳一份未压缩的 tar，并需有 `mktemp`、`sha256sum` 和相应的解压工具。脚本回读压缩包，比对解压前后两份 tar 的 SHA-256，读取包内 `meta.txt`，发布归档和摘要后才记录 `ARCHIVED`。若只更新摘要失败，已校验的归档仍在，旧摘要保留，日志中会写明新文件名。
 
-**暖机判据要用"系统运行时长"，不是"本进程启动时长"。** `WARMUP=180` 本意是躲开开机时 DHCP 没完成的误报，但如果写成 `now - boot_ts`，出故障时有人（看门狗或你自己）把黑匣子重启一次，它就重新数 180 秒——正好把眼前这次事故挡在门外。2026-12-12 实测踩到：20:23 重启，20:24–20:30 那次掉认证全程落在它自己的暖机期里，一份现场都没抓到。改成 `[ "$(cut -d. -f1 /proc/uptime)" -ge "$WARMUP" ]` 即可，系统早就跑够了就直接判。
+**暖机判据要用"系统运行时长"，不是"本进程启动时长"。** `BOX_WARMUP=180` 本意是躲开开机时 DHCP 没完成的误报，但如果写成 `now - boot_ts`，出故障时有人（看门狗或你自己）把黑匣子重启一次，它就重新数 180 秒——正好把眼前这次事故挡在门外。2026-12-12 实测踩到：20:23 重启，20:24–20:30 那次掉认证全程落在它自己的暖机期里，一份现场都没抓到。改成 `[ "$(cut -d. -f1 /proc/uptime)" -ge "$BOX_WARMUP" ]` 即可，系统早就跑够了就直接判。
 
 **配额清理不能有无界 `while`。** 删最旧归档那段以前是 `while [used -gt quota]` + 静默 `rm -f`：`rm` 一旦失败（只读挂载、文件被占、盘掉线），`used` 不变、`old` 还是同一个文件，就是真正的死循环；而看门狗 420s 后重启它，重启后照样卡。现在每轮都检查"有没有真的变小"，不再变小就退出，另加 200 次硬上限。
 
-包里的 `auth/` 是**认证失败现场**：`campus-drcom` 每次登录都把门户应答写到 `/tmp/campus-drcom.last`，而 `/tmp` 是 tmpfs、下一次登录（哪怕几小时后的成功登录）就覆盖 —— 结果只剩日志里一句 `http=200 probe=000`，永远看不到 AC 到底回了什么。所以认证没成功时它会另存 `body`（门户原始页面）+ `hdr`（`Location`/`Set-Cookie` 往往才是真正的裁决）+ `meta` 到 `/overlay/wb-blackbox/auth/`，只留最近 5 份，由黑匣子一起打包。**排查"登录成功但不放行"时先看 `auth/*.hdr` 的 `Location`。**
+包里的 `auth/` 是**认证失败现场**：`campus-drcom` 每次登录都把门户应答写到 `/tmp/campus-drcom.last`，而 `/tmp` 是 tmpfs、下一次登录（哪怕几小时后的成功登录）就覆盖 —— 结果只剩日志里一句 `http=200 probe=000`，永远看不到 AC 到底回了什么。所以认证没成功时它会另存 `body`（门户原始页面）+ `hdr`（`Location`/`Set-Cookie` 往往才是真正的裁决）+ `meta` 到 `/overlay/guardian-box/auth/`，只留最近 5 份，由黑匣子一起打包。**排查"登录成功但不放行"时先看 `auth/*.hdr` 的 `Location`。**
 
-**必看：归档目录可能不在你能看到的地方。** 电脑上"挂载路由器盘"通常是 SSHFS/SMB 挂**盘里的某个子目录**，不是磁盘根。实例：Windows `Z:` = `\\sshfs\user@192.168.1.1`，实际根是 `/mnt/disk/share`，而脚本默认往 `/mnt/disk/wb-blackbox` 写——比挂载点高一层，用户在 Z 盘里永远看不到日志，还会误判成"没装/没生效"。
+**必看：归档目录可能不在你能看到的地方。** 电脑上"挂载路由器盘"通常是 SSHFS/SMB 挂**盘里的某个子目录**，不是磁盘根。实例：Windows `Z:` = `\\sshfs\user@192.168.1.1`，实际根是 `/mnt/disk/share`，而脚本默认往 `/mnt/disk/guardian-box` 写——比挂载点高一层，用户在 Z 盘里永远看不到日志，还会误判成"没装/没生效"。
 
 先确认挂载点对的是哪一层——拿一个你 Z 盘上能看到的文件名，到路由器上找它：
 
 ```sh
 find /mnt -maxdepth 3 -name 'sample-file.7z' 2>/dev/null
 # 输出 /mnt/disk/share/sample-file.7z
-# → 挂载根就是 /mnt/disk/share，ARCHIVE_BASE 填这个目录
+# → 挂载根就是 /mnt/disk/share，BOX_ARCHIVE_BASE 填这个目录
 ```
 
-然后用 `/etc/wb-blackbox.conf` 指过去（只有一行，优先于自动探测）：
+然后用 `/etc/guardian-box.conf` 指过去（只有一行，优先于自动探测）：
 
 ```sh
-echo 'ARCHIVE_BASE=/mnt/disk/share' > /etc/wb-blackbox.conf
-sh /usr/libexec/wb-blackbox.sh disk      # 确认输出就是挂载点
-sh /usr/libexec/wb-blackbox.sh snap test # 抓一次，在电脑上应立刻看到 .tar.gz
+echo 'BOX_ARCHIVE_BASE=/mnt/disk/share' > /etc/guardian-box.conf
+sh /usr/libexec/net-guardian.sh box disk      # 确认输出就是挂载点
+sh /usr/libexec/net-guardian.sh box snap test # 抓一次，在电脑上应立刻看到 .tar.gz
 ```
 
-同类坑：`/overlay` 是 overlayfs 的 upper 目录，SSHFS 下 `/overlay/wb-blackbox` 和合并视图里的 `/wb-blackbox` 是同一份，别以为存了两处。
+同类坑：`/overlay` 是 overlayfs 的 upper 目录，SSHFS 下 `/overlay/guardian-box` 和合并视图里的 `/guardian-box` 是同一份，别以为存了两处。
 
 ## 第 5 步：UA3F（多设备共享必需）
 
@@ -538,30 +537,29 @@ IPID 无法改写（内核无 `xt_IPID`/`NET_ACT_PEDIT`），实测每条流随�
 mkdir -p /usr/libexec/monitor-jump
 cp scripts/monitor-jump.sh /usr/libexec/monitor-jump/jump || exit 1
 chmod 755 /usr/libexec/monitor-jump/jump
-cp scripts/disguise-gate.sh   /usr/libexec/disguise-gate.sh
-cp scripts/disguise-gate.init /etc/init.d/disguise-gate
-cp scripts/disguise-gate.dsh  /etc/disguise-gate.dsh
-chmod 755 /usr/libexec/disguise-gate.sh /etc/init.d/disguise-gate /etc/disguise-gate.dsh
+cp scripts/guardian-gate.init /etc/init.d/guardian-gate
+cp scripts/guardian-gate.dsh  /etc/guardian-gate.dsh
+chmod 755 /etc/init.d/guardian-gate /etc/guardian-gate.dsh
 
 # 先建立阻断规则，再注册重载钩子。重载后要重新验证，不能沿用旧许可。
-/usr/libexec/disguise-gate.sh arm || exit 1
-uci set firewall.disguise_gate=include
-uci set firewall.disguise_gate.enabled='1'
-uci set firewall.disguise_gate.type='script'
-uci set firewall.disguise_gate.path='/etc/disguise-gate.dsh'
-uci set firewall.disguise_gate.reload='1'
+/usr/libexec/net-guardian.sh gate arm || exit 1
+uci set firewall.guardian_gate=include
+uci set firewall.guardian_gate.enabled='1'
+uci set firewall.guardian_gate.type='script'
+uci set firewall.guardian_gate.path='/etc/guardian-gate.dsh'
+uci set firewall.guardian_gate.reload='1'
 uci commit firewall
 
 /etc/init.d/firewall reload                  # include 建链（链底 DROP = 默认关）
-/etc/init.d/disguise-gate enable
-/etc/init.d/disguise-gate restart
+/etc/init.d/guardian-gate enable
+/etc/init.d/guardian-gate restart
 sleep 3
-sh /usr/libexec/disguise-gate.sh status      # 五条证明 + 闸门开/关
+sh /usr/libexec/net-guardian.sh gate status      # 五条证明 + 闸门开/关
 ```
 
 用 `status` 看最近一次判定 `last decision` 和当前许可。`rules: missing` 表示无法确认阻断，应先断开校园出口再排查。`auth: unconfirmed` 或 `gate: closed` 表示暂不放行。正常转发需要 `rules: ok`、`auth: online` 和 `gate: open` 同时成立。
 
-`campus-guard` 绑定当前校园口探测。只有出口、地址和登录状态在本轮内保持一致，且 `generate_204` 返回 `204`，才给主 LAN 网段续期 40 秒。这个结果是联网判据，无法证明门户上登录的账号身份。`disguise-gate` 对本机处理服务的检查另行续期 25 秒。两项都通过才交回原有防火墙处理。探测有间隔，真实掉线到阻断之间可能有延迟。
+`net-guardian.sh guard` 绑定当前校园口探测。只有出口、地址和登录状态在本轮内保持一致，且 `generate_204` 返回 `204`，才给主 LAN 网段续期 40 秒。这个结果是联网判据，无法证明门户上登录的账号身份。`net-guardian.sh gate` 对本机处理服务的检查另行续期 25 秒。两项都通过才交回原有防火墙处理。探测有间隔，真实掉线到阻断之间可能有延迟。
 
 五条证明缺一不可，都只看本地表，不发包：
 
@@ -582,17 +580,17 @@ sh /usr/libexec/disguise-gate.sh status      # 五条证明 + 闸门开/关
 ```bash
 # ① 规则快照自愈：UA3F 的链整体消失、但进程还在 -> 按快照补回去，不重启 ua3f
 ls -la /etc/ua3f.mangle.snapshot        # 健康时自动生成，29 行
-# ② 进程看门狗：probe-watchdog 每 5 分钟检查运行状态和心跳，主进程不在就重启
-crontab -l | grep probe-watchdog        # 只有 */5 * * * * /usr/libexec/probe-watchdog.sh
+# ② 进程看门狗：net-guardian.sh check 每 5 分钟检查运行状态和心跳，主进程不在就重启
+crontab -l | grep net-guardian          # 只有 */5 * * * * /usr/libexec/net-guardian.sh check
 ```
 
-**闸门只保留 procd 常驻的 `run` 一个评估入口。** 旧版另装过一条 `* * * * * /usr/libexec/disguise-gate.sh once` 的 cron 自检：它和常驻进程的判定并发执行，iptables 抢不到 xtables 锁时报错，被当成“规则缺失” → `lg_arm` → `lg_revoke` 清空两份许可 → 闸门关闭 15–35 秒，客户端就弹出“登录到 WLAN 网络”。2026-12-22 起删除该 cron 行和 `once` 子命令，守护进程退出后的兜底改由 `probe-watchdog` 承担（发现主进程不在或心跳过期就重启，最坏约 5 分钟）。`lan-gate.sh` 里所有 `iptables` / `ip6tables` 调用统一带 `-w 2`，并发时等锁而不是把抢锁失败当成规则缺失。
+**闸门只保留 procd 常驻的 `run` 一个评估入口。** 旧版另装过一条每分钟调一次伪装闸门 `once` 子命令的 cron 自检：它和常驻进程的判定并发执行，iptables 抢不到 xtables 锁时报错，被当成“规则缺失” → `lg_arm` → `lg_revoke` 清空两份许可 → 闸门关闭 15–35 秒，客户端就弹出“登录到 WLAN 网络”。2026-12-22 起删除该 cron 行和 `once` 子命令（`net-guardian.sh gate` 只有 `run` / `arm` / `check` / `status`），守护进程退出后的兜底改由进程看门狗承担（发现主进程不在或心跳过期就重启，最坏约 5 分钟）。`lan-gate.sh` 里所有 `iptables` / `ip6tables` 调用统一带 `-w 2`，并发时等锁而不是把抢锁失败当成规则缺失。
 
-当天踩的坑：闸门守护进程静默退出 → 链停在 `DROP` → 内网黑了 9 分钟，`gate: closed` 但 `reason: 全部通过`。**看到"证不出来却关着"或"全通过却关着"，先看进程在不在**：`pidof -s` 没有就 `/etc/init.d/disguise-gate restart`。
+当天踩的坑：闸门守护进程静默退出 → 链停在 `DROP` → 内网黑了 9 分钟，`gate: closed` 但 `reason: 全部通过`。**看到"证不出来却关着"或"全通过却关着"，先看进程在不在**：`pidof -s` 没有就 `/etc/init.d/guardian-gate restart`。
 
 三条要记住的：
 
-- **关闸不影响认证**：`campus-guard`/`campus-drcom` 走 `OUTPUT`，不经过 `FORWARD`。闸门关着时认证照常、日志照常，只是内网设备上不了网。
+- **关闸不影响认证**：`net-guardian.sh guard`/`campus-drcom` 走 `OUTPUT`，不经过 `FORWARD`。闸门关着时认证照常、日志照常，只是内网设备上不了网。
 - **绝不自动重启 ua3f**：那会连带掉认证 4–6 分钟。修一个"规则丢了"不值得制造一次真实掉线。
 - **适用范围**为路由型 LAN。未认证时 UDP 和 QUIC 也丢弃。当前没有 IPv6 认证判据，IPv6 外发始终阻断。直接桥入校园网的透明 AP 不经过此闸门。
 
@@ -608,7 +606,7 @@ sh /usr/libexec/boot-order.sh --dry-run     # 先看会改什么
 sh /usr/libexec/boot-order.sh               # 执行
 ```
 
-目标顺序：`disguise-gate(40) → diag-log(93) → probe-watchdog(94) → campus-guard(95) → campus-drcom(96) → ua3f(99)`。
+目标顺序：`guardian-gate(40) → diag-log(93) → guardian-check(94) → guardian-guard(95) → campus-drcom(96) → ua3f(99)`。
 
 **ua3f 必须留在 99，不要提前。** 2026-12-13 实测：把它提到 39 之后，开机 20 分钟内网全断——不是 fw3 reload 冲掉了规则（单独验证过 reload 不清 UA3F 链），而是 **ua3f 在 S39 太早、自己没把规则建出来**（开机 +7 s 时 1080 还没监听，之后进程起来了但 mangle 里始终没有它的链）。S99 排在那次 `ifup of campus` 触发的 reload 之后，规则能活下来。
 
@@ -640,7 +638,7 @@ AutoChannelSelect=0
 | **进程 argv**   | `--data-urlencode "passwd=$PASSWORD"` 会让口令出现在 curl 的 command line 里，同机任意进程 `ps w` 可见（busybox ps 不遮挡）。现在改成把表单写成 curl 配置文件、`curl -K -` 从**管道**喂：仍由 curl 做 percent-encoding，argv 只剩 URL |
 | **磁盘 / /tmp** | 配置文件走管道，不落盘；`/tmp/$NAME.last`、`.hdr` 只有门户应答，没有请求体                                                                                                                                                            |
 | **日志**        | 账号打码（`1341****964`），完整学号不进 syslog；门户回显的 `passwd=` 在留档前擦掉                                                                                                                                                     |
-| **备份 / 归档** | `/etc/config` 必然进 sysupgrade 备份、`backup.tar.gz`、LuCI 导出；`wb-blackbox` 归档到共享盘 = 全内网可读。所以归档前 `scrub_dir` 擦 `passwd/password/pwd/JSESSIONID`，导出的 `backup.tar.gz` 用完即删                                |
+| **备份 / 归档** | `/etc/config` 必然进 sysupgrade 备份、`backup.tar.gz`、LuCI 导出；`net-guardian.sh box` 归档到共享盘 = 全内网可读。所以归档前 `scrub_dir` 擦 `passwd/password/pwd/JSESSIONID`，导出的 `backup.tar.gz` 用完即删                                |
 
 ```sh
 # 权限：必须在 uci commit 之后设，commit 会重写文件、可能带回默认值
@@ -672,13 +670,11 @@ logread | grep 'login attempt' | tail -3
 | 模块 | 类别 | 储存 | 常驻内存（RSS） |
 | --- | --- | --- | --- |
 | UA3F（外部 ipk，22 个文件） | 精简 | 15.20 MB | 20.9 MB（空闲；随连接数增长，见下） |
-| campus-drcom.sh（含 init.d） | 精简 | 20.5 KB | 1.0 MB（登录瞬间含 curl ≈3.5 MB） |
-| 自动认证依赖库（lan-gate.sh 8.7＋wan-probe.sh 4.7） | 精简 | 13.4 KB | 0 |
+| campus-drcom.sh（含 init.d） | 精简 | 20.2 KB | 1.0 MB（登录瞬间含 curl ≈3.5 MB） |
+| 自动认证依赖库（lan-gate.sh 9.1＋wan-probe.sh 4.7＋net-lib.sh 5.6） | 精简 | 19.4 KB | 0 |
 | 配置与自启（campus-drcom、wan-probe 的 uci 与 rc.d 链接） | 精简 | ≈0.4 KB | 0 |
-| campus-guard.sh（含 init.d） | 自定义 | 13.0 KB | 1.0 MB（含 curl 峰值 3.5 MB） |
-| wb-blackbox.sh（含 init.d） | 自定义 | 18.8 KB | 1.0 MB（抓快照时 ≈1.8 MB） |
-| disguise-gate.sh＋跳转 uhttpd | 自定义 | 14.1 KB | 1.6 MB（脚本 1.0＋uhttpd 0.6） |
-| probe-watchdog.sh（含 init.d） | 自定义 | 7.3 KB | 0（cron 每 5 分钟，运行瞬间 ≈1.5 MB） |
+| net-guardian.sh（看护脚本：出口看门狗 / 伪装闸门 / 黑匣子 / 进程看门狗四个角色） | 自定义 | 60.2 KB | 每个常驻角色一个进程：出口看门狗 1.0 MB（含 curl 峰值 3.5 MB）、伪装闸门 1.0 MB（另加跳转 uhttpd 0.6 MB）、黑匣子 1.0 MB（抓快照时 ≈1.8 MB）；进程看门狗走 cron，0（运行瞬间 ≈1.5 MB） |
+| 看护脚本的 4 个 init 包装＋guardian-gate.dsh | 自定义 | 4.1 KB | 0 |
 | 其余公共库与钩子（urandom / net-state / boot-order / portal-block.dsh / firewall.dsh） | 自定义 | 18.6 KB | 0 |
 | 其余配置与自启（crontab、rc.d、network、sysctl 增量） | 自定义 | ≈0.4 KB | 0 |
 | 状态面板 monitor（6 个文件） | 可选（选做 C） | 60.9 KB | 0.9 MB（轮询峰值 ≈3.3 MB） |
@@ -692,15 +688,15 @@ logread | grep 'login attempt' | tail -3
 | 模式 | 储存 | 常驻内存 | 口径 |
 | --- | --- | --- | --- |
 | 精简（仅装必要内容） | ≈15.24 MB | ≈21.9 MB | UA3F＋自动认证最小集：campus-drcom.sh ＋ 它直接 source 的 lan-gate.sh、wan-probe.sh ＋ 对应配置与自启；不含看门狗、黑匣子、伪装闸门、其余公共库与钩子 |
-| 全量 | ≈15.45 MB | ≈27.3 MB | 精简＋表内“自定义”与“可选”全部项目（wifi24off/apbridge 二选一，文件都计入；选做 A/E/G 不改常驻，B/F 互斥且都不常驻） |
+| 全量 | ≈15.46 MB | ≈27.3 MB | 精简＋表内“自定义”与“可选”全部项目（wifi24off/apbridge 二选一，文件都计入；选做 A/E/G 不改常驻，B/F 互斥且都不常驻） |
 | 用户自定义 | 15.24 MB＋所选增量 | 21.9 MB＋所选增量 | 精简＋按上表逐项相加（看门狗、黑匣子、闸门等原第 0–8 步项目也按增量选装） |
 
-- 自定义增量：看门狗 +13.0 KB / +1.0 MB；黑匣子 +18.8 KB / +1.0 MB；伪装闸门 +14.1 KB / +1.6 MB；probe-watchdog +7.3 KB / 0；其余公共库与钩子 +18.6 KB / 0；其余配置 +0.4 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0；diag-log +5.3 KB / +0.9 MB；wifi24off 或 apbridge +1 KB 左右 / 0。
-- 例：补齐原第 0–8 步完整核心（看门狗＋黑匣子＋伪装闸门＋probe-watchdog＋其余公共库与配置）≈15.31 MB 储存、25.5 MB 内存；精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存。
-- 精简为什么还留两份库：campus-drcom.sh 启动即 `. /usr/libexec/lan-gate.sh || exit 1`，缺了直接退出；wan-probe.sh 缺失时回退脚本内硬编码探测地址。实测仅有这四项的最小组合可正常常驻（RSS 1,024 KB）。
+- 自定义增量：看护脚本 net-guardian.sh +64.2 KB（含 4 个 init 包装与 guardian-gate.dsh）/ 每个常驻角色 +1.0 MB（闸门另加跳转 uhttpd 0.6 MB；进程看门狗走 cron，0，运行瞬间 ≈1.5 MB）；其余公共库与钩子 +18.6 KB / 0；其余配置 +0.4 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0；diag-log +5.3 KB / +0.9 MB；wifi24off 或 apbridge +1 KB 左右 / 0。
+- 例：补齐原第 0–8 步完整核心（看护脚本＋其余公共库与配置）≈15.32 MB 储存、25.5 MB 内存；精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存。
+- 精简为什么还留这几份库：campus-drcom.sh 启动即 `. /usr/libexec/net-lib.sh || exit 1` 和 `. /usr/libexec/lan-gate.sh || exit 1`，缺了直接退出；`net-lib.sh` 在 `wan-probe.sh` 缺失时退化成一次裸 `curl`（不写共享缓存）。合并前最小组合实测可正常常驻（RSS 1,024 KB）。
 - 内存随并发连接数增长（UA3F HTTP 代理模式，keep-alive 长连接实测）：0 条约 21 MB、10 条 22.8 MB、100 条 27–28 MB、500 条 41–42 MB、1000 条 54–55 MB、2000 条 72 MB（平均约 25–35 KB/连接）。连接全部断开后 RSS 2 分钟内不回落（fd 已回到基线），按峰值预留内存。
 - 跨版本全量占用（QEMU x86_64 隔离实测，含 OpenWrt 系统与内核，1100 条并发连接）：21.02.7 ≈88 MB、22.03.7 ≈94 MB、23.05.6 ≈93 MB、24.10.8 ≈98 MB、25.12.7 ≈97 MB；空闲时 ≈55–66 MB，UA3F 1100 连接 RSS ≈47–49 MB。128 MB 能跑完（25.12 仅剩 ≈3 MB 可用，24.10 约 6 MB），96 MB 实测 OOM。**路由器内存要求：最少 128 MB，推荐 256 MB 及以上。** 新版本只测内存占用，未验证仓库脚本在 fw4/nftables 上的兼容性。
-- 运行期还会在闪存留少量数据：wb-blackbox 最近一次快照约 48 KB、认证失败留档每份几 KB、edge-dns hosts/pool/state 1–3 KB；`/tmp` 下的状态、缓存都在内存，不计闪存。
+- 运行期还会在闪存留少量数据：net-guardian.sh box 最近一次快照约 48 KB、认证失败留档每份几 KB、edge-dns hosts/pool/state 1–3 KB；`/tmp` 下的状态、缓存都在内存，不计闪存。
 - 仓库里的 install.sh、local-toolbox.html、tools/ 不装到路由器系统目录（PC 侧或一次性工具），不计入。
 
 ## 选做内容
@@ -855,7 +851,7 @@ LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量
 | 2      | 探针 `offline`                     | 校园网断线（带 code 与结论年龄）                         |
 | 3      | 探针 `captive`                     | 校园网未认证，campus-drcom 正在退避重试                  |
 | 4      | 探针 `curfew`                      | 已认证但外网不通（疑似隐蔽宵禁），重登无用               |
-| 5      | `campus-guard` 有异常标记          | 出口连续 3 次探测失败（`degraded` 或 `curfew`）          |
+| 5      | `net-guardian.sh guard` 有异常标记 | 出口连续 3 次探测失败（`degraded` 或 `curfew`）          |
 | 6      | 都正常                             | 不显示                                                   |
 
 闸门状态优先显示。路由器本机仍能发起探测，但上游也可能断线。请结合横幅和出口探测结果判断原因。
@@ -1167,7 +1163,7 @@ curl -s -m 8 --interface "$BIP" -o /dev/null -w 'backup_probe=%{http_code}\n' \
 把第 4 步的只读看门狗**有条件地**升回"能摘路由"，但加一条硬前提：**先确认备份口自己有地址、有默认路由**。做不到就退回只读模式，不动路由。
 
 ```sh
-# 追加到 campus-guard.sh 顶部
+# 追加到 net-guardian.sh 的 guard 角色顶部
 BACKUP_IF=${BACKUP_IF:-apcli0}
 
 backup_usable() {
@@ -1291,11 +1287,11 @@ curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/                # 必须�
 
 - [ ] 未认证且面板可用时，从 LAN 客户端打开普通 HTTP 网页，`302` 的目标仅含路由器 LAN 地址和 `/monitor/`。HTTPS、QUIC 和其他外发流量被丢弃。路由器管理仍可用。
 - [ ] 未安装面板、采集停止或跳转端口不可用时，待下一轮检查后重试。HTTP 也应超时，无 `Location`，外网侧看不到测试流量。再检查已有连接、备用 WAN 和重载后的行为。
-- [ ] 校园口恢复在线且本机处理正常后，`sh /usr/libexec/disguise-gate.sh status` 显示 `rules: ok`、`auth: online`、`gate: open`。新建 HTTP 连接不再跳转。
+- [ ] 校园口恢复在线且本机处理正常后，`sh /usr/libexec/net-guardian.sh gate status` 显示 `rules: ok`、`auth: online`、`gate: open`。新建 HTTP 连接不再跳转。
 - [ ] `generate_204` = 204
 - [ ] `ip route show default` 首条是校园口
 - [ ] `https://www.baidu.com` 200
-- [ ] `pgrep -f campus-drcom`、`campus-guard`、`ua3f` 都在
+- [ ] `pgrep -f campus-drcom`、`pgrep -f 'net-guardian.sh guard'`、`ua3f` 都在
 - [ ] `iptables -S FORWARD | grep 3544` 有 DROP
 - [ ] 闸门已开时，内网设备访问门户端口被拒绝，路由器访问同一地址仍有响应。门户的 `RETURN` 规则应排在透明代理入口之前。
 - [ ] 抓包：单一源 IP、TTL 全 64、SYN 无 TS
@@ -1314,9 +1310,9 @@ curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/                # 必须�
 - [ ] 若做了 DNS 钉住（选做 D）：`cat /etc/edge-dns.pool` 每个域名 4–16 个地址（`EDNS_POOL_MIN`–`EDNS_POOL_MAX`）；抖动域名的池子会变大、稳定域名的池子会缩到 4 个后停住
 - [ ] 若做了 DNS 钉住（选做 D）：改动前做过 `sysupgrade -b` 备份，并验证过 `sysupgrade -r` 能恢复
 - [ ] **已告知用户**：每天 00:00 会被统一踢下线一次，属正常，脚本 ≤60s 自动重登（若开了夜间静默则要等静默结束）
-- [ ] 若学校属于"认证成功但外网不通"的隐蔽宵禁型：夜间 `cat /tmp/campus-guard.state` 为 `curfew`、`sh /usr/libexec/net-state.sh -g` 输出 `curfew`，面板横幅写"已认证但外网不通（疑似隐蔽宵禁）"；外网恢复后标记自动清除
+- [ ] 若学校属于"认证成功但外网不通"的隐蔽宵禁型：夜间 `cat /tmp/guardian-guard.state` 为 `curfew`、`sh /usr/libexec/net-state.sh -g` 输出 `curfew`，面板横幅写"已认证但外网不通（疑似隐蔽宵禁）"；外网恢复后标记自动清除
 - [ ] 断电重启后以上全部自动恢复
-- [ ] 若装了黑匣子：`sh /usr/libexec/wb-blackbox.sh disk` 输出的目录，就是电脑上挂载点能看到的那一层（不是高一层的磁盘根）
+- [ ] 若装了黑匣子：`sh /usr/libexec/net-guardian.sh box disk` 输出的目录，就是电脑上挂载点能看到的那一层（不是高一层的磁盘根）
 
 ## 回滚
 

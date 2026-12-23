@@ -9,10 +9,10 @@
 # 目标顺序（数字小的先起）：
 #   19 firewall      —— include 在这里把闸门建好（链底 DROP = 默认关）
 #   20 network
-#   40 disguise-gate —— 闸门进程尽早武装；此时闸门是关的（fail-closed）
+#   40 guardian-gate —— 闸门进程尽早武装；此时闸门是关的（fail-closed）
 #   93 diag-log
-#   94 probe-watchdog—— 看门狗先武装，75s 后才开火
-#   95 campus-guard  —— 先起看门狗
+#   94 guardian-check—— 看门狗先武装，75s 后才开火
+#   95 guardian-guard—— 先起看门狗
 #   96 campus-drcom  —— 再起认证保活
 #   99 ua3f          —— **必须放在最后**，见下面这段
 #
@@ -44,7 +44,7 @@ set_start() {
     _cur=$(sed -n 's/^START=//p' "$_f" 2>/dev/null | head -1)
 
     # 只动"本来就开着"的服务：改 START 不该顺手把一个 disabled 的服务打开。
-    # （campus-guard 随主程序安装启用，未验证校园口时不签发许可）
+    # （出口看门狗随主程序安装启用，未验证校园口时不签发许可）
     _enabled=0
     ls /etc/rc.d/S[0-9]*"$_name" >/dev/null 2>&1 && _enabled=1
 
@@ -83,10 +83,10 @@ set_start() {
 }
 
 say "== 开机顺序 =="
-set_start disguise-gate 40
+set_start guardian-gate  40
 set_start diag-log      93
-set_start probe-watchdog 94
-set_start campus-guard  95
+set_start guardian-check 94
+set_start guardian-guard 95
 set_start campus-drcom  96
 set_start ua3f          99
 
@@ -94,7 +94,7 @@ if [ "$DRY" = 0 ]; then
     say
     say "== /etc/rc.d 现状 =="
     ls -1 /etc/rc.d/ 2>/dev/null \
-        | grep -E '^S[0-9]+(ua3f|disguise-gate|diag-log|probe-watchdog|campus-guard|campus-drcom)$' \
+        | grep -E '^S[0-9]+(ua3f|guardian-gate|diag-log|guardian-check|guardian-guard|campus-drcom)$' \
         | sed 's/^/  /'
     say
     say "新增的顺序要下次开机才生效；本次想生效见 README「伪装闸门」一节的切换步骤。"

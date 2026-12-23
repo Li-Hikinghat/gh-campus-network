@@ -15,14 +15,15 @@ NAME=campus-drcom
 # 失败现场留档：门户应答每次都写到 /tmp/$NAME.last，而 /tmp 是 tmpfs，
 # 下一次登录（哪怕是几小时后的成功登录）就会把它覆盖掉 —— 2026-12-11 那次
 # "登录返回 200 但不放行"的原始应答就是这么永久丢失的。所以认证失败时
-# 另存一份到 flash，由 wb-blackbox 打包带走。
-AUTH_DIR_DEFAULT=/overlay/wb-blackbox/auth
-AUTH_DIR_FALLBACK=/tmp/wb-blackbox-auth
+# 另存一份到 flash，由断网黑匣子（net-guardian.sh box）打包带走。
+AUTH_DIR_DEFAULT=/overlay/guardian-box/auth
+AUTH_DIR_FALLBACK=/tmp/guardian-box-auth
 AUTH_KEEP=5
 
-# 出口探测结果共享（本脚本是"读方"：周期检查复用 campus-guard 的结果，
-# 只有登录后的确认和 once 模式才自己真探，见下面的 probe / probe_shared）
-. /usr/libexec/wan-probe.sh 2>/dev/null
+# 公共函数（网络信息 / 心跳 / 探测兜底）在 /usr/libexec/net-lib.sh，它顺带
+# source 了 wan-probe.sh：本脚本是探测的"读方"，周期检查复用出口看门狗的结果，
+# 只有登录后的确认和 once 模式才自己真探。
+. /usr/libexec/net-lib.sh || exit 1
 . /usr/libexec/lan-gate.sh || exit 1
 
 get() { uci -q get "$NAME.main.$1"; }
@@ -30,8 +31,7 @@ get() { uci -q get "$NAME.main.$1"; }
 load_creds() {
     IFACE=$(get iface);            IFACE=${IFACE:-eth0.2}
     # 跟随 netifd 实际把校园网 L3 挂在哪（eth0.2 或桥接后的 br-campus）
-    L3=$(ubus call network.interface.campus status 2>/dev/null \
-        | sed -n 's/.*"l3_device": "\([^"]*\)".*/\1/p' | head -1)
+    L3=$(net_iface_device campus)
     [ -n "$L3" ] && IFACE=$L3
     PORTAL=$(get portal);          PORTAL=${PORTAL:-http://1.1.1.1:8888}
     ACIP=$(get acip);              ACIP=${ACIP:-1.1.1.1}
@@ -45,11 +45,8 @@ load_creds() {
     PASSWORD=$(printf '%s' "$PASSWORD" | tr -d '\r')
     # 探测地址统一由 /etc/config/wan-probe 提供（主 + 备），见 wan-probe.sh。
     # 旧选项 campus-drcom.main.check_url 已废弃：两个来源并存时，一旦值不一致，
-    # 缓存键就对不上，四个脚本的共享会静默失效 —— 所以只留一个来源。
-    if command -v wan_probe_urls >/dev/null 2>&1; then
-        CHECK_URLS=$(wan_probe_urls)
-    fi
-    [ -n "${CHECK_URLS:-}" ] || CHECK_URLS=http://connect.rom.miui.com/generate_204
+    # 缓存键就对不上，几个脚本的共享会静默失效 —— 所以只留一个来源。
+    CHECK_URLS=$(net_probe_addresses)
     INTERVAL=$(get interval);      INTERVAL=${INTERVAL:-60}
     RETURN_URL=$(get return_url);  RETURN_URL=${RETURN_URL:-http://connect.rom.miui.com/}
     ENABLED=$(get enabled);        ENABLED=${ENABLED:-1}
@@ -121,10 +118,10 @@ redact_secrets() {
 }
 
 # ---- 心跳（2026-12）------------------------------------------------------
-# 为什么现在才有：campus-guard / diag-log / wb-blackbox 早就写了 /tmp/<名字>.hb，
-# 由 probe-watchdog 每 5 分钟查一次；唯独"真正维持上网"的这个脚本没有心跳，
-# 于是它卡死在一次 curl/ubus 里时，procd 看不见（进程还在）、看门狗也看不见
-# （它不在名单里）。表现是"一切正常，直到 00:00 门户踢人，然后整夜断网"。
+# 为什么现在才有：出口看门狗 / diag-log / 黑匣子早就写了 /tmp/<名字>.hb，
+# 由进程看门狗（net-guardian.sh check）每 5 分钟查一次；唯独"真正维持上网"的
+# 这个脚本没有心跳，于是它卡死在一次 curl/ubus 里时，procd 看不见（进程还在）、
+# 看门狗也看不见（它不在名单里）。表现是"一切正常，直到 00:00 门户踢人，然后整夜断网"。
 #
 # 为什么用 nap 而不是直接 sleep：本脚本退避最长会到 1800s。
 # 如果只在循环顶部刷心跳，30 分钟退避期间心跳就会一直过期，看门狗每 5 分钟
@@ -134,18 +131,20 @@ redact_secrets() {
 HB=${CAMPUS_DRCOM_HB:-/tmp/$NAME.hb}
 NAP_CHUNK=${CAMPUS_DRCOM_NAP_CHUNK:-30}
 
-beat() { date +%s > "$HB" 2>/dev/null; }
-
 nap() {
-    _n=${1:-0}
-    case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
-    beat
-    while [ "$_n" -gt 0 ]; do
-        if [ "$_n" -gt "$NAP_CHUNK" ]; then _s=$NAP_CHUNK; else _s=$_n; fi
-        sleep "$_s"
-        _n=$((_n - _s))
-        # 还有下一片才刷：最后一片后面紧接着就是循环顶部的 beat
-        [ "$_n" -gt 0 ] && beat
+    remaining_seconds=${1:-0}
+    case "$remaining_seconds" in ''|*[!0-9]*) remaining_seconds=0 ;; esac
+    net_write_heartbeat "$HB"
+    while [ "$remaining_seconds" -gt 0 ]; do
+        if [ "$remaining_seconds" -gt "$NAP_CHUNK" ]; then
+            slice_seconds=$NAP_CHUNK
+        else
+            slice_seconds=$remaining_seconds
+        fi
+        sleep "$slice_seconds"
+        remaining_seconds=$((remaining_seconds - slice_seconds))
+        # 还有下一片才刷：最后一片后面紧接着就是循环顶部的刷新
+        [ "$remaining_seconds" -gt 0 ] && net_write_heartbeat "$HB"
     done
 }
 
@@ -171,38 +170,13 @@ in_quiet_hours() {
     return 1
 }
 
-iface_ip() {
-    ip -4 addr show dev "$IFACE" 2>/dev/null \
-        | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -1
-}
-
 iface_mac() { cat "/sys/class/net/$IFACE/address" 2>/dev/null; }
 
-iface_gw() {
-    ubus call network.interface.campus status 2>/dev/null \
-        | sed -n 's/.*"nexthop": "\([0-9.]*\)".*/\1/p' | head -1
-}
-
-probe() {
-    # 强制真探（主备顺序，见 wan-probe.sh）。登录后确认结果（login 里那句）必须用它：
-    # 那一刻要回答的是"我刚提交的登录生效了吗"，吃缓存会把 20s 前的 302 当答案。
-    if command -v wan_probe_run_fallback >/dev/null 2>&1; then
-        wan_probe_run_fallback "$CHECK_URLS" 8
-        return
-    fi
-    curl -s -m 8 -o /dev/null -w '%{http_code}' "${CHECK_URLS%% *}" 2>/dev/null
-}
-
-probe_shared() {
-    # 周期检查用。和 campus-guard 探的是同一个 URL、同一条默认路由，
-    # 20s 内的结果就是同一件事，没必要再发一次请求。
-    # 缓存过期（campus-guard 挂了，或它进了 FALLBACK 态不再写）时自动回落真探。
-    if command -v wan_probe_shared >/dev/null 2>&1; then
-        wan_probe_shared "$CHECK_URLS" 8 35
-        return
-    fi
-    probe
-}
+# 探测统一走公共库（net-lib.sh）：
+#   net_probe_force_code   强制真探（主备顺序）。登录后确认必须用它 —— 那一刻要回答
+#                          的是"我刚提交的登录生效了吗"，吃缓存会把 20s 前的 302 当答案。
+#   net_probe_shared_code  周期检查用。和出口看门狗探的是同一个 URL、同一条默认路由，
+#                          缓存够新就是同一件事，没必要再发一次请求；写方不转时自动回落真探。
 
 # 留档目录：优先 flash（跨重启、跨登录都在），写不进去就退回 tmpfs
 auth_dir() {
@@ -240,7 +214,7 @@ keep_auth_evidence() {
     {
         echo "time=$(date '+%F %T %Z')"
         echo "http=${http:-none} probe=${pr:-timeout} body_bytes=${bytes:-0}"
-        echo "iface=$IFACE ip=$(iface_ip) gw=$(iface_gw)"
+        echo "iface=$IFACE ip=$(net_iface_ipv4 "$IFACE") gw=$(net_iface_gateway campus)"
         echo "portal=$PORTAL acname=$ACNAME vlan=$VLAN"
         echo "location=${loc:-none}"
     } > "$base.meta" 2>&1
@@ -253,7 +227,7 @@ keep_auth_evidence() {
 # keep the portal reachable through the campus port, whatever the default route is
 pin_portal_route() {
     local gw pip
-    gw=$(iface_gw)
+    gw=$(net_iface_gateway campus)
     pip=$(echo "$PORTAL" | sed -n 's|^https\?://\([0-9.]*\).*|\1|p')
     [ -n "$gw" ] && [ -n "$pip" ] && \
         ip route replace "$pip/32" via "$gw" dev "$IFACE" 2>/dev/null
@@ -262,7 +236,7 @@ pin_portal_route() {
 login() {
     local ip mac qs ck sid code p
     lg_revoke || :  # 先撤销转发，再检查参数或尝试登录。登录脚本不签发放行许可。
-    ip=$(iface_ip)
+    ip=$(net_iface_ipv4 "$IFACE")
     if [ -z "$ip" ]; then
         log "no IPv4 on $IFACE yet, skip"
         return 1
@@ -309,7 +283,7 @@ login() {
 
     log "login attempt: user=$(mask_id "$USERID") ip=$ip http=${code:-none}"
     sleep 3
-    p=$(probe)
+    p=$(net_probe_force_code "$CHECK_URLS" 8)
     if [ "$p" = "204" ]; then
         log "authenticated OK (probe 204)"
         rm -f "/tmp/$NAME.hdr"
@@ -321,7 +295,7 @@ login() {
 }
 
 # ---- 登录互斥（2026-12）--------------------------------------------------
-# 两个入口都会去登录门户：常驻的 `run` 循环每 60s 一次，`campus-guard` 在链路恢复
+# 两个入口都会去登录门户：常驻的 `run` 循环每 60s 一次，出口看门狗在链路恢复
 # 时还会额外拉起一次 `once`。它们互不知情，短时间内对同一账号重复提交登录，
 # 门户会回 503 或直接风控（表现就是"登录成功但不放行"）。
 # 用一把目录锁把"同一时刻只允许一个登录者"钉死：拿不到锁就跳过本轮，不改退避。
@@ -412,7 +386,7 @@ if [ "$1" = "once" ]; then
     trap 'lock_drop; exit 0' INT TERM
     trap 'lock_drop' EXIT
     lg_revoke || :
-    p=$(probe)
+    p=$(net_probe_force_code "$CHECK_URLS" 8)
     log "once: probe ${p:-timeout}"
     login && exit 0
     exit 1
@@ -425,12 +399,12 @@ fails=0
 
 log "started: iface=$IFACE portal=$PORTAL acname=$ACNAME vlan=$VLAN interval=${INTERVAL}s"
 [ -n "$QUIET_START" ] && log "quiet hours: ${QUIET_START}-${QUIET_END} (no login attempts)"
-beat
+net_write_heartbeat "$HB"
 
 while :; do
     [ ! -d "$LOCK" ] || lock_clean stale
     load_creds
-    beat
+    net_write_heartbeat "$HB"
 
     if [ "$ENABLED" != "1" ]; then
         lg_revoke || :
@@ -440,14 +414,14 @@ while :; do
     fi
 
     # 接口还没拿到地址（刚开机 / 刚换桥）时，短等重试，不要当成认证失败去退避
-    if [ -z "$(iface_ip)" ]; then
+    if [ -z "$(net_iface_ipv4 "$IFACE")" ]; then
         lg_revoke || :
         log "waiting for IPv4 on $IFACE (link not ready yet)"
         nap 10
         continue
     fi
 
-    p=$(probe_shared)
+    p=$(net_probe_shared_code "$CHECK_URLS" 8 35)
     if [ "$p" = "204" ] && [ "$force" = "0" ]; then
         fails=0
         backoff=$INTERVAL
@@ -464,7 +438,7 @@ while :; do
     fi
 
     [ "$force" = "1" ] && log "forced login (probe ${p:-timeout})"
-    # 拿不到锁说明 campus-guard 拉起的 `once` 正在登录：跳过本轮，
+    # 拿不到锁说明出口看门狗拉起的 `once` 正在登录：跳过本轮，
     # 不计失败、不动退避（那不是"登录失败"，是"没轮到"）。
     if ! lock_take; then
         log "login skipped: another login is in progress (lock $LOCK)"

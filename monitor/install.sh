@@ -36,9 +36,9 @@ sleep 3
 
 # 先装主程序再装面板时，通知正在运行的闸门补上独立跳转站点。
 # 单装面板不创建防火墙规则，也不启用用户停用的服务。
-if [ -x /usr/libexec/monitor-jump/jump ] && [ -x /etc/init.d/disguise-gate ] &&
-   ubus call service list '{"name":"disguise-gate"}' 2>/dev/null | grep -q '"running": *true'; then
-    /etc/init.d/disguise-gate reload || echo '  跳转入口加载失败，未认证时保持丢弃'
+if [ -x /usr/libexec/monitor-jump/jump ] && [ -x /etc/init.d/guardian-gate ] &&
+   ubus call service list '{"name":"guardian-gate"}' 2>/dev/null | grep -q '"running": *true'; then
+    /etc/init.d/guardian-gate reload || echo '  跳转入口加载失败，未认证时保持丢弃'
 fi
 
 echo "== 自检 =="

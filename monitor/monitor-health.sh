@@ -10,7 +10,7 @@
 #   2. 探针 offline    -> 校园网链路断
 #   3. 探针 captive    -> 未认证，门户在劫持（连续失败 3 次以上会点明"口令被改/风控"）
 #   4. 探针 curfew     -> 门户仍应答（能认证）但外网连续不通：隐蔽宵禁，重登无用
-#   5. campus-guard 的标记 -> 连续 3 次探测失败（degraded 或 curfew）
+#   5. 出口看门狗的标记 -> 连续 3 次探测失败（degraded 或 curfew）
 #   6. 都正常          -> level=ok，页面不显示任何横幅
 #
 # **额外输出 `cred`（与上面六条独立）**：凭据文件权限/属主不合格时的说明。
@@ -20,8 +20,8 @@
 # 只读三个小文件，**不发任何网络请求**：net-state 的结论由 daemon 在后台刷新后
 # 落到 NET_JSON，这里只读。放在 1 秒循环里也不会被 curl 阻塞。
 
-GATE_STATE=${GATE_STATE:-/tmp/disguise-gate.state}
-GUARD_STATE=${GUARD_STATE:-/tmp/campus-guard.state}
+GATE_STATE=${GATE_STATE:-/tmp/guardian-gate.state}
+GUARD_STATE=${GUARD_STATE:-/tmp/guardian-guard.state}
 NET_JSON=${NET_JSON:-/tmp/monitor.ns.json}
 SINCE_FILE=${SINCE_FILE:-/tmp/monitor.bad_since}
 FAIL_FILE=${FAIL_FILE:-/tmp/campus-drcom.fail}
@@ -67,7 +67,7 @@ health_json() {
     fi
     guard=""
     if [ -s "$GUARD_STATE" ]; then
-        # 标记内容由 campus-guard 写：degraded（真不通）或 curfew（能认证但外网不通）。
+        # 标记内容由出口看门狗写：degraded（真不通）或 curfew（能认证但外网不通）。
         guard=$(tr -d '\r\n' < "$GUARD_STATE" 2>/dev/null)
     fi
 
@@ -130,7 +130,7 @@ health_json() {
     elif [ "$guard" = degraded ]; then
         level=warn
         title="校园出口连续探测失败（已标记降级）"
-        detail="campus-guard 连续 3 次探测失败才打这个标记。认证许可单独判定，默认路由不变。"
+        detail="出口看门狗连续 3 次探测失败才打这个标记。认证许可单独判定，默认路由不变。"
     fi
 
     # 故障起始时间：只在"正常 -> 异常"那一刻记一次，用来显示"已持续多久"。

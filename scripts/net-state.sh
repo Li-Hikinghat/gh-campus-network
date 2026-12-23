@@ -34,7 +34,7 @@
 #   net-state.sh -w captive -t 60   # 等某个状态，超时返回 124
 #
 # 设计约束：
-#   - **只读优先**：能复用共享缓存就不发请求，避免和 campus-guard 重复探测。
+#   - **只读优先**：能复用共享缓存就不发请求，避免和出口看门狗重复探测。
 #   - 自己探时沿用 wan_probe_run_fallback，原子写缓存（`.$$` 再 mv），不与写方抢。
 #   - 状态词是给人和脚本看的稳定契约，不要在调用方再做字符串裁剪。
 
@@ -43,16 +43,19 @@
 NET_STATE_LIB=1
 
 NET_STATE_CACHE="${NET_STATE_CACHE:-${WAN_PROBE_CACHE:-/tmp/wan-probe.cache}}"
-# 缓存新鲜度：写方 campus-guard 每 20s 一轮，40s 内视为可信
+# 缓存新鲜度：写方（出口看门狗）每 12–28s 一轮，40s 内视为可信
 NET_STATE_TTL="${NET_STATE_TTL:-40}"
-# 看门狗的降级标记（存在即已连续 3 次失败）
-NET_STATE_GUARD="${NET_STATE_GUARD:-/tmp/campus-guard.state}"
 # 自己探时的单次超时
 NET_STATE_TIMEOUT="${NET_STATE_TIMEOUT:-6}"
 
 WAN_PROBE_CACHE="$NET_STATE_CACHE"
 _net_lib=/usr/libexec/wan-probe.sh
 [ -r "$_net_lib" ] && . "$_net_lib"
+# 公共库里有"出口看门狗标记文件"的唯一路径定义；有就跟随它，没有就用兜底。
+_net_guard_lib=/usr/libexec/net-lib.sh
+[ -r "$_net_guard_lib" ] && . "$_net_guard_lib" 2>/dev/null
+# 看门狗的降级标记（存在即已连续 3 次失败）
+NET_STATE_GUARD="${NET_STATE_GUARD:-${NET_GUARD_STATE:-/tmp/guardian-guard.state}}"
 
 # 码 → 状态。单独成函数，方便测（也给调用方复用自己的判定）
 net_classify() {

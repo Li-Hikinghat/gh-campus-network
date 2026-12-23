@@ -15,16 +15,17 @@ campus-network/
 ├── .github/workflows/privacy.yml  # 提交和合并请求的隐私检查
 ├── scripts/
 │   ├── campus-drcom.sh / .init    # 认证保活（每轮重读配置，改密码无需重启）
-│   ├── campus-guard.sh / .init    # 校园口探测、续期认证许可、标记 degraded / curfew，不改路由
+│   ├── net-guardian.sh            # 看护脚本一个文件四个角色：guard（出口看门狗）/ gate（伪装闸门）/ box（黑匣子）/ check（进程看门狗）
+│   ├── net-lib.sh                 # 公共库：接口设备/网关/IPv4、心跳、真随机区间、探测兜底（各脚本 source）
+│   ├── guardian-guard.init        # 出口看门狗服务（START=95）
+│   ├── guardian-gate.init         # 伪装闸门服务（START=40，含跳转实例 jump）
+│   ├── guardian-gate.dsh          # fw3 include：重载后重建阻断规则，等待重新验证
+│   ├── guardian-box.init          # 断网黑匣子服务（出错时抓现场，可归档到大盘）
+│   ├── guardian-check.init        # 开机 75s 补一轮进程看门狗（cron 要等开机后 0–5 分钟）
 │   ├── lan-gate.sh                # LAN 外发阻断规则、短期许可与面板自检
 │   ├── monitor-jump.sh            # 独立本地站点的 HTTP 302 跳转 CGI
-│   ├── wb-blackbox.sh / .init     # 断网黑匣子（出错时抓现场，可归档到大盘）
 │   ├── wan-probe.sh               # 出口探测库：地址来源、主备顺序、结果共享
 │   ├── net-state.sh               # "有网/没网"五态判定（online/captive/curfew/offline/unknown），所有模块共用
-│   ├── disguise-gate.sh / .init   # 检查认证和本机处理状态，按需启动本地跳转服务
-│   ├── disguise-gate.dsh          # fw3 include：重载后重建阻断规则，等待重新验证
-│   ├── probe-watchdog.sh          # 进程心跳检查与故障恢复
-│   ├── probe-watchdog.init        # 开机 75s 补一轮看门狗（cron 要等开机后 0–5 分钟）
 │   ├── boot-order.sh              # 开机顺序唯一出处（幂等，UA3F 升级后重跑）
 │   ├── diag-log.sh / .init        # 可选：断网取证采样器（30±10s 一行，定位完就停）
 │   ├── urandom.sh                 # 真随机节拍（/dev/urandom + 拒绝采样，无取模偏置）

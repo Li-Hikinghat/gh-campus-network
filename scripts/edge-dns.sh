@@ -217,20 +217,14 @@ list_minus() {
 	}'
 }
 
-# 真随机抖动：±N%，取不到熵就返回非 0（由调用方退回无抖动，不退回伪随机）
+# 真随机抖动：±N%，取不到熵就返回非 0（由调用方退回无抖动，不退回伪随机）。
+# 实现在公共库 /usr/libexec/net-lib.sh 的 net_random_range（拒绝采样、无取模偏置、
+# 支持负下界）；这里只留一层薄封装，保留旧名 rnd 以免改动各调用点。
+# 公共库缺失或熵源不可用时 rnd 直接失败，行为与"取不到熵"一致：调用方退回无抖动。
+[ -r /usr/libexec/net-lib.sh ] && . /usr/libexec/net-lib.sh 2>/dev/null
 rnd() { # $1 lo $2 hi → [lo,hi]
-	value=""
-	if command -v od >/dev/null 2>&1; then
-		value=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' \n')
-	fi
-	case "$value" in
-		''|*[!0-9]*)
-			value=$(hexdump -n 2 -e '2/1 "%02x"' /dev/urandom 2>/dev/null)
-			case "$value" in ''|*[!0-9a-f]*) return 1 ;; esac
-			value=$((0x$value))
-			;;
-	esac
-	echo $(( $1 + value % ($2 - $1 + 1) ))
+	command -v net_random_range >/dev/null 2>&1 || return 1
+	net_random_range "$1" "$2"
 }
 
 # 数值解析：只接受十进制整数（可带一个前导负号，不评分状态哨兵值为 -1）；

@@ -69,7 +69,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 ### 探针地址不是硬编码，也别让它成单点
 
 这个端点（小米 MIUI 的联网检测，`Server: MiFE`）哪天返回 404/503，整条判据链会一起失效：
-所有脚本都会把"探针坏了"当"网断了"：`campus-guard` 记假 strike 并标 `degraded`，`campus-drcom` 会反复去重登录（白刷门户风控）。
+所有脚本都会把"探针坏了"当"网断了"：`net-guardian.sh guard` 记假 strike 并标 `degraded`，`campus-drcom` 会反复去重登录（白刷门户风控）。
 进程全都活着、日志全都正常，但判断依据本身没了——**进程健康不等于判据健康**。
 
 所以地址收在 `/etc/config/wan-probe`（UCI），主备两个，顺序短路：

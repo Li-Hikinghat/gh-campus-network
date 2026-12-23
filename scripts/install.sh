@@ -74,7 +74,9 @@ done
 if [ -d /proc/sys/net/ipv6 ]; then
     command -v ip6tables >/dev/null || die "IPv6 已启用，但缺少 ip6tables"
 fi
-for lib in wan-probe.sh urandom.sh net-state.sh lan-gate.sh monitor-jump.sh disguise-gate.sh disguise-gate.init disguise-gate.dsh; do
+for lib in wan-probe.sh urandom.sh net-state.sh net-lib.sh lan-gate.sh monitor-jump.sh \
+           net-guardian.sh guardian-gate.init guardian-check.init guardian-guard.init \
+           guardian-box.init guardian-gate.dsh; do
     [ -s "$HERE/$lib" ] || die "缺少 $lib，请上传完整的 scripts/ 目录"
 done
 . "$HERE/lan-gate.sh" || die "无法读取 LAN 阻断规则"
@@ -112,25 +114,102 @@ install_script() {
 }
 mkdir -p /usr/libexec/monitor-jump || die "无法创建跳转站点目录"
 install_script monitor-jump.sh /usr/libexec/monitor-jump/jump
-for lib in wan-probe.sh urandom.sh net-state.sh boot-order.sh lan-gate.sh; do
+for lib in wan-probe.sh urandom.sh net-state.sh net-lib.sh boot-order.sh lan-gate.sh; do
     install_script "$lib" "/usr/libexec/$lib"
 done
-for svc in campus-drcom campus-guard wb-blackbox probe-watchdog disguise-gate; do
-    install_script "$svc.sh" "/usr/libexec/$svc.sh"
+install_script campus-drcom.sh /usr/libexec/campus-drcom.sh
+install_script campus-drcom.init /etc/init.d/campus-drcom
+# 四个看护角色（闸门 / 进程看门狗 / 出口看门狗 / 黑匣子）合并成一个脚本，
+# 但开机顺序和独立重启还得保留，所以各配一个薄 init.d 包装。
+install_script net-guardian.sh /usr/libexec/net-guardian.sh
+for svc in guardian-gate guardian-check guardian-guard guardian-box; do
     install_script "$svc.init" "/etc/init.d/$svc"
 done
 install_script portal-block.dsh /etc/portal-block.dsh
-install_script disguise-gate.dsh /etc/disguise-gate.dsh
+install_script guardian-gate.dsh /etc/guardian-gate.dsh
+
+say "迁移旧看护服务（四个看门狗已合并改名）"
+# 旧名服务和新名服务会抢同一份 ipset 许可、各写各的心跳文件，必须先停再删。
+# 顺序：停旧服务 → 换 fw3 include → 搬数据与配置 → 删旧文件。
+# 任何一步失败都只影响"旧文件还留着"，不会出现"旧闸门停了、新闸门还没建"的空档：
+# 下面的"先阻断 LAN 外发"紧接着就会 arm 新闸门。
+for old_service in disguise-gate campus-guard wb-blackbox probe-watchdog; do
+    if [ -x "/etc/init.d/$old_service" ]; then
+        /etc/init.d/"$old_service" stop >/dev/null 2>&1
+        /etc/init.d/"$old_service" disable >/dev/null 2>&1
+        rm -f "/etc/init.d/$old_service"
+        echo "  已停用并删除 /etc/init.d/$old_service"
+    fi
+    rm -f /etc/rc.d/*"$old_service" "/usr/libexec/$old_service.sh" 2>/dev/null
+done
+if uci -q get firewall.disguise_gate >/dev/null 2>&1; then
+    uci -q delete firewall.disguise_gate && uci -q commit firewall &&
+        echo "  已删除旧的 firewall.disguise_gate include"
+fi
+rm -f /etc/disguise-gate.dsh
+
+# 数据与配置改名：只在新名字不存在时搬，避免覆盖已有内容
+move_once() {
+    if [ -f "$1" ] && [ ! -e "$2" ]; then
+        mv "$1" "$2" && echo "  已迁移 $1 -> $2"
+    fi
+    return 0
+}
+[ -d /overlay/wb-blackbox ] && [ ! -d /overlay/guardian-box ] &&
+    mv /overlay/wb-blackbox /overlay/guardian-box && echo "  已迁移 /overlay/wb-blackbox -> /overlay/guardian-box"
+move_once /etc/wb-blackbox.conf /etc/guardian-box.conf
+move_once /etc/wb-blackbox.heal /etc/guardian-box.heal
+move_once /etc/probe-watchdog.conf /etc/guardian-check.conf
+# 旧配置键没有角色前缀，改名后会被新脚本忽略，这里一并改成 BOX_*
+if [ -f /etc/guardian-box.conf ]; then
+    sed -i \
+        -e 's/^ARCHIVE_BASE=/BOX_ARCHIVE_BASE=/' \
+        -e 's/^INTERVAL=/BOX_INTERVAL=/' \
+        -e 's/^TAIL_LINES=/BOX_TAIL_LINES=/' \
+        -e 's/^WARMUP=/BOX_WARMUP=/' \
+        -e 's/^SNAP_COOLDOWN=/BOX_SNAP_COOLDOWN=/' \
+        -e 's/^MIN_DISK_KB=/BOX_MIN_DISK_KB=/' \
+        -e 's/^QUOTA_PCT=/BOX_QUOTA_PCT=/' \
+        -e 's/^HEAL_FLAG=\/etc\/wb-blackbox\.heal/BOX_HEAL_FLAG=\/etc\/guardian-box.heal/' \
+        -e 's/^HEAL_FLAG=/BOX_HEAL_FLAG=/' \
+        /etc/guardian-box.conf
+fi
+if [ "$(uci -q get campus-drcom.main.auth_dir)" = /overlay/wb-blackbox/auth ]; then
+    uci -q set campus-drcom.main.auth_dir=/overlay/guardian-box/auth
+    uci -q commit campus-drcom
+    echo "  已更新 campus-drcom 的留档目录"
+fi
+# 归档目录与归档文件名跟着改名（电脑上看到的名字也一起换）
+if [ -f /etc/guardian-box.conf ]; then
+    archive_base=$(sed -n 's/^BOX_ARCHIVE_BASE=//p' /etc/guardian-box.conf | tail -1 | tr -d "\"'\r")
+    if [ -n "$archive_base" ] && [ -d "$archive_base/wb-blackbox" ] && [ ! -d "$archive_base/guardian-box" ]; then
+        mv "$archive_base/wb-blackbox" "$archive_base/guardian-box" &&
+            echo "  已迁移归档目录 $archive_base/wb-blackbox -> guardian-box"
+    fi
+    if [ -n "$archive_base" ] && [ -d "$archive_base/guardian-box" ]; then
+        for old_archive in "$archive_base"/guardian-box/wb-blackbox-*; do
+            [ -e "$old_archive" ] || continue
+            new_archive="$archive_base/guardian-box/guardian-box-${old_archive##*/wb-blackbox-}"
+            [ -e "$new_archive" ] && continue
+            mv "$old_archive" "$new_archive"
+        done
+        [ -f "$archive_base/guardian-box/latest.txt" ] &&
+            sed -i 's/wb-blackbox-/guardian-box-/g' "$archive_base/guardian-box/latest.txt" 2>/dev/null
+        echo "  已改名归档文件"
+    fi
+fi
+# /tmp 里的旧心跳、旧状态、旧锁：改名后没人再读，留着只会误导排查
+rm -f /tmp/campus-guard.* /tmp/wb-blackbox.* /tmp/disguise-gate.* /tmp/probe-watchdog.* 2>/dev/null
 
 say "先阻断 LAN 外发，保留路由器认证和 LAN 管理"
 # 先挂钩再改网络。失败时保留暂停标记，重跑成功后才允许重新探测。
 : > "$LG_HOLD" || die "无法暂停放行"
-/usr/libexec/disguise-gate.sh arm || die "无法建立 LAN 阻断规则，请先断开校园出口并检查防火墙依赖"
-uci -q set firewall.disguise_gate=include &&
-uci -q set firewall.disguise_gate.type='script' &&
-uci -q set firewall.disguise_gate.path='/etc/disguise-gate.dsh' &&
-uci -q set firewall.disguise_gate.enabled='1' &&
-uci -q set firewall.disguise_gate.reload='1' &&
+/usr/libexec/net-guardian.sh gate arm || die "无法建立 LAN 阻断规则，请先断开校园出口并检查防火墙依赖"
+uci -q set firewall.guardian_gate=include &&
+uci -q set firewall.guardian_gate.type='script' &&
+uci -q set firewall.guardian_gate.path='/etc/guardian-gate.dsh' &&
+uci -q set firewall.guardian_gate.enabled='1' &&
+uci -q set firewall.guardian_gate.reload='1' &&
 uci -q commit firewall || die "无法保存 LAN 阻断规则"
 
 say "写入凭据（0600，明文）"
@@ -152,7 +231,7 @@ chmod 600 /etc/config/campus-drcom
 echo "  user=$USERID  acip=$ACIP  acname=$ACNAME  vlan=$VLAN"
 
 say "写探测地址（/etc/config/wan-probe，主 + 备）"
-# 探测地址只在这一处：campus-guard / campus-drcom / wb-blackbox / diag-log 都读它。
+# 探测地址只在这一处：出口看门狗 / campus-drcom / 黑匣子 / diag-log 都读它。
 # 以前是四个脚本各自硬编码，换地址要改代码；现在 uci set 一行就行。
 # 已存在就不覆盖 —— 重装时保留用户改过的地址。
 if [ ! -f /etc/config/wan-probe ]; then
@@ -169,7 +248,7 @@ else
     uci -q show wan-probe | sed 's/^/    /'
 fi
 echo "  改地址：uci set wan-probe.main.check_url='http://…/generate_204'; uci commit wan-probe"
-echo "  改完要 /etc/init.d/campus-guard restart（长驻脚本启动时只读一次）"
+echo "  改完要 /etc/init.d/guardian-guard restart（长驻脚本启动时只读一次）"
 
 if [ "$NEW_CAMPUS" = 1 ]; then
     say "新建 campus 接口（不接收默认路由）"
@@ -250,13 +329,13 @@ fi
 
 say "应用防火墙并检查 LAN 阻断规则"
 check_gate() {
-    /usr/libexec/disguise-gate.sh check && return 0
-    /usr/libexec/disguise-gate.sh arm || die "LAN 阻断规则缺失，请断开校园出口并检查防火墙"
+    /usr/libexec/net-guardian.sh gate check && return 0
+    /usr/libexec/net-guardian.sh gate arm || die "LAN 阻断规则缺失，请断开校园出口并检查防火墙"
     die "重载后阻断规则缺失，已重新阻断，请检查 fw3 include"
 }
 /etc/init.d/firewall reload || { check_gate; die "防火墙重载失败"; }
 check_gate
-/etc/init.d/disguise-gate enable && /etc/init.d/disguise-gate restart || die "启动闸门失败"
+/etc/init.d/guardian-gate enable && /etc/init.d/guardian-gate restart || die "启动闸门失败"
 echo "  LAN 外发暂停，等待安装完成后重新确认校园口认证和本机处理状态"
 
 say "启动认证保活"
@@ -266,33 +345,33 @@ sleep 8
 if pgrep -f campus-drcom.sh >/dev/null; then echo "  campus-drcom: running"; else echo "  campus-drcom: NOT running"; fi
 
 say "启动黑匣子（只读采样，不动网络）"
-# 只在出错时抓一次现场到 /overlay/wb-blackbox/last，平时不写盘；
+# 只在出错时抓一次现场到 /overlay/guardian-box/last，平时不写盘；
 # 不碰路由/防火墙，不重启任何服务，断网也能事后查因。
-/etc/init.d/wb-blackbox enable >/dev/null 2>&1
-/etc/init.d/wb-blackbox restart >/dev/null 2>&1
+/etc/init.d/guardian-box enable >/dev/null 2>&1
+/etc/init.d/guardian-box restart >/dev/null 2>&1
 sleep 2
-if pgrep -f wb-blackbox.sh >/dev/null; then echo "  wb-blackbox: running"; else echo "  wb-blackbox: NOT running"; fi
-echo "  看现场: sh /usr/libexec/wb-blackbox.sh report"
+if pgrep -f 'net-guardian.sh box' >/dev/null; then echo "  guardian-box: running"; else echo "  guardian-box: NOT running"; fi
+echo "  看现场: sh /usr/libexec/net-guardian.sh box report"
 
-say "装探针看门狗（cron 每 5 分钟 + 开机 75s 补一轮）"
+say "装进程看门狗（cron 每 5 分钟 + 开机 75s 补一轮）"
 # procd 只认"进程退出"，认不出"进程还在、循环卡死"——这一块靠心跳文件补。
 #
 # 闸门只有 procd 常驻的 run 一个评估入口。旧版会再写一条每分钟的
 # `disguise-gate.sh once` 自检；两套评估并发时撞 iptables 锁会误关闸，
 # 已移除（同时顺手把旧机子上的残留行过滤掉）。进程死了由上面的看门狗兜底。
-CRON_WD='*/5 * * * * /usr/libexec/probe-watchdog.sh'
-( crontab -l 2>/dev/null | grep -vE 'probe-watchdog\.sh|disguise-gate\.sh'
+CRON_WD='*/5 * * * * /usr/libexec/net-guardian.sh check'
+( crontab -l 2>/dev/null | grep -vE 'probe-watchdog\.sh|disguise-gate\.sh|net-guardian\.sh'
   echo "$CRON_WD" ) | crontab -
-if crontab -l 2>/dev/null | grep -q 'probe-watchdog\.sh'; then
+if crontab -l 2>/dev/null | grep -q 'net-guardian\.sh check'; then
     echo "  已写入 crontab（看门狗 5min）"
 else
     echo "  !! crontab 写入失败，看门狗不会自动跑"
 fi
 # 开机补一轮：cron 在 S50 才起，第一轮实际落在开机后 0–5 分钟的随机位置，
 # 最坏情况是"服务起不来，5 分钟后才被发现"。这个 init 在开机 75s 补判一次。
-/etc/init.d/probe-watchdog enable >/dev/null 2>&1
-echo "  看管对象：campus-guard / diag-log / wb-blackbox / campus-drcom / disguise-gate"
-echo "  手工查一轮: sh /usr/libexec/probe-watchdog.sh -v"
+/etc/init.d/guardian-check enable >/dev/null 2>&1
+echo "  看管对象：guardian-guard / diag-log / guardian-box / campus-drcom / guardian-gate"
+echo "  手工查一轮: sh /usr/libexec/net-guardian.sh check -v"
 
 say "认证结果"
 logread | grep campus-drcom | tail -5
@@ -326,13 +405,13 @@ rollback_switch() {
         fi
     fi
     if [ "$GUARD_RUNNING" = 0 ]; then
-        /etc/init.d/campus-guard stop || echo "  !! 停止看门狗失败" >&2
+        /etc/init.d/guardian-guard stop || echo "  !! 停止看门狗失败" >&2
     fi
     exit 1
 }
 
 guard_running() {
-    ubus call service list '{"name":"campus-guard"}' 2>/dev/null | grep -q '"running": *true'
+    ubus call service list '{"name":"guardian-guard"}' 2>/dev/null | grep -q '"running": *true'
 }
 
 if [ "$SWITCH" = 1 ]; then
@@ -347,7 +426,7 @@ if [ "$SWITCH" = 1 ]; then
     trap rollback_switch EXIT
     trap 'exit 1' HUP INT TERM
     # 升级时也必须加载新版探测逻辑，旧进程不会签发认证许可。
-    /etc/init.d/campus-guard restart || die "看门狗启动失败，取消切换"
+    /etc/init.d/guardian-guard restart || die "看门狗启动失败，取消切换"
     sleep 3
     guard_running || die "看门狗未运行，取消切换"
     check_gate
@@ -365,11 +444,11 @@ if [ "$SWITCH" = 1 ]; then
         [ "$code" = 200 ] || die "校园口联网检查失败（HTTP ${code:-000}）"
     guard_running || die "看门狗已退出"
     check_gate
-    /etc/init.d/campus-guard enable || die "看门狗自启设置失败"
+    /etc/init.d/guardian-guard enable || die "看门狗自启设置失败"
     trap - EXIT HUP INT TERM
     echo "  切换成功，默认出口为 $IFACE"
 else
-    /etc/init.d/campus-guard enable && /etc/init.d/campus-guard restart || die "看门狗启动失败"
+    /etc/init.d/guardian-guard enable && /etc/init.d/guardian-guard restart || die "看门狗启动失败"
     sleep 3
     guard_running || die "看门狗未运行"
     check_gate
@@ -384,7 +463,7 @@ say "统一开机顺序"
 sh /usr/libexec/boot-order.sh 2>/dev/null | sed 's/^/  /'
 
 say "完成"
-echo "  日志: logread | grep -E 'campus-drcom|campus-guard|disguise-gate'"
+echo "  日志: logread | grep -E 'campus-drcom|guardian-guard|guardian-gate'"
 echo "  网络配置备份: /etc/config/network.bak.$TS（手动回滚前请确认原线路仍可用）"
-echo "  查看认证和转发状态: sh /usr/libexec/disguise-gate.sh status"
+echo "  查看认证和转发状态: sh /usr/libexec/net-guardian.sh gate status"
 echo "  未认证时只在面板可用时引导普通 HTTP 到 /monitor/，否则丢弃 LAN 外发。"

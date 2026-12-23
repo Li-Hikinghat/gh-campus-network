@@ -1,10 +1,11 @@
 # CODEOWNERS — 保护隐私门禁不被 PR 顺手改写
 #
-# 生效前提：在 GitHub 仓库 Settings → Branches（或 Rules → Rulesets）里，
-# 给 main 开启 “Require review from Code Owners”（要求代码所有者审查）。
-# 只加这个文件、不开分支保护，它不会拦下任何合并。
+# 分支保护由仓库规则集（Settings → Rules → Rulesets）实现：
+#   - main-checks（不可绕过）：要求 privacy 与 checks 状态检查通过，禁止删除 main 与强推
+#   - main-review：开启 Require review from Code Owners，修改下列路径的 PR 须经 @Li-Hikinghat 批准
+# 仓库管理员只能在 PR 中绕过 main-review（自己合并自己的 PR），绕不过 main-checks 里的隐私检查。
 #
-# 只有 @Li-Hikinghat 能批准下面这些路径的改动。第三方 PR 若改了隐私门禁
+# 只有 @Li-Hikinghat 是下列路径的代码所有者。第三方 PR 若改了隐私门禁
 # （例如放宽规则、清空模式表、改 workflow），必须经仓库所有者批准才能合并。
 
 # CI 工作流与 CODEOWNERS 自身：防止 PR 把 privacy 检查删掉或改松

@@ -9,7 +9,7 @@
 # 让域名解析落到**能通且快**的那个 IP。只在"换 IP 能改善"的场景下成立——
 # 若换哪个边缘 IP 都被断（域名级封锁），钉住只是负功。
 #
-# 规则总表（打分、淘汰、池扩缩容、节拍、失败回落、落盘介质）见 reference/edge-dns.md。
+# 规则总表（打分、淘汰、池扩缩容、节拍、探测与并发、失败回落、落盘介质）见 reference/edge-dns.md。
 # 本文件是唯一实现，文档与代码不一致时以代码为准，并请同步两处。
 #
 # 落点与介质（改 env 只能改路径，不能改介质）：
@@ -90,7 +90,11 @@ DOH_ALIYUN="${EDNS_DOH_ALIYUN:-https://dns.alidns.com/resolve}" # 阿里 DoH（�
 PROBE_TIMEOUT="${EDNS_PROBE_TIMEOUT:-8}"
 # 探测节流：每批最多探测 EDNS_PROBE_BATCH 个不同 IP；超过一批时，批间冷却
 # [EDNS_PROBE_COOLDOWN_MIN, EDNS_PROBE_COOLDOWN_MAX] 秒（/dev/urandom 真随机）。
-# 一轮内需要探测的 IP 数 ≤ 一批时不触发冷却。
+# 一轮内需要探测的 IP 数 ≤ 一批时不触发冷却。冷却记账由父进程统一执行，并发子进程不重复触发。
+#
+# 探测方式：评分表已有超时记录的地址跳过 HEAD、只做 GET 前 1 KB，curl 返回码 0 即算通
+# （不看 HTTP 状态码）；新地址 / 无超时记录维持先 HEAD、失败再 GET 的原流程。
+# 扫池并发只作用于可达性探测（probe），测速（measure）始终串行；分档见下方 PROBE_PARALLEL_*。
 PROBE_BATCH="${EDNS_PROBE_BATCH:-3}"
 PROBE_COOLDOWN_MIN="${EDNS_PROBE_COOLDOWN_MIN:-3}"
 PROBE_COOLDOWN_MAX="${EDNS_PROBE_COOLDOWN_MAX:-7}"
@@ -102,6 +106,18 @@ MEASURE_TIMEOUT="${EDNS_MEASURE_TIMEOUT:-12}"
 MEASURE_BYTES="${EDNS_MEASURE_BYTES:-16384}"  # 测速取样体积；见 reference/edge-dns.md §3
 MEASURE_BATCH="${EDNS_MEASURE_BATCH:-6}"      # 每评分轮最多测速几个 IP
 MEAS_FAIL_MAX="${EDNS_MEAS_FAIL_MAX:-3}"      # 连续测速失败达此次数按记一次超时处理（0 = 关闭）
+
+# ---- 扫池并发分档（只作用于可达性探测 probe；测速 measure 始终串行）----
+# 池 ≤ 小池上限：尽量少并发——当前钉住地址与择优单候选确认串行，扫池先串行试首个
+# 候选，失败后其余候选每批最多小池批大小个并发。
+# 池 > 小池上限：无首候选串行特例，全部候选直接分批并发首探；每批并发数在
+# [大池下限, 大池上限] 间取真随机（/dev/urandom），熵读取失败保底大池兜底值，
+# 剩余不足一批时不补位、剩几个并发几个；首探通过者回父进程串行二次确认。
+PROBE_PARALLEL_SMALL_MAX=11
+PROBE_PARALLEL_SMALL_BATCH=3
+PROBE_PARALLEL_LARGE_MIN=4
+PROBE_PARALLEL_LARGE_MAX=6
+PROBE_PARALLEL_LARGE_FALLBACK=4
 
 # ---- 打分（权重固定 3:7，改不着；这里只调刻度）----
 LAT_FAST="${EDNS_LAT_FAST:-80}"      # ms，≤此值延迟满分
@@ -925,8 +941,9 @@ probe_cooldown() { # ip
 	ROUND_PROBE_COUNT=$(( ROUND_PROBE_COUNT + 1 ))
 }
 
-probe() { # host url ip → 0 通 / 1 不通；成功时 probe_ms = TLS 建连耗时（ms）
-	probe_cooldown "$3"
+# probe_once: 单地址可达性探测（不做冷却记账；冷却由父进程在派发并发批次前统一走 probe_cooldown）。
+# host url ip → 0 通 / 1 不通；成功时全局 probe_ms = TLS 建连耗时（ms）
+probe_once() {
 	if [ -n "$FAKE" ]; then
 		set -- "$1" "$2" "$3" $(awk -v host="$1" -v ip="$3" '$1 == host && $2 == ip { print $3, $4, $5; exit }' "$FAKE" 2>/dev/null)
 		probe_ms=$(num "$4" 0)
@@ -934,14 +951,67 @@ probe() { # host url ip → 0 通 / 1 不通；成功时 probe_ms = TLS 建连�
 		return
 	fi
 	# 必须发完整 HTTPS：只测 TCP 会被透明代理骗过（time_connect 恒 0.5 ms，见 reference/edge-dns.md §8.4）
-	# 先 HEAD（几百字节响应头），失败再 GET 前 1 KB；只判可达性，不看状态码
-	curl_output=$(curl -sS -I -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
-		-w '%{time_appconnect} %{time_total}' --resolve "$1:443:$3" "$2" 2>/dev/null) || \
-	curl_output=$(curl -sS -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
-		--range 0-1023 -w '%{time_appconnect} %{time_total}' --resolve "$1:443:$3" "$2" 2>/dev/null) || return 1
+	timeout_count=$(num "$(sc_field "$1" "$3" 5)" 0)
+	if [ "$timeout_count" -gt 0 ]; then
+		# 评分表里已有超时记录的地址：跳过 HEAD，只做 GET 前 1 KB。只看 curl 返回码——
+		# 任何 HTTP 响应都算通（rc=0 即可达），rc!=0 才算失败。
+		curl_output=$(curl -sS -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
+			--range 0-1023 -w '%{time_appconnect} %{time_total}' --resolve "$1:443:$3" "$2" 2>/dev/null) || return 1
+	else
+		# 新地址 / 无超时记录：维持先 HEAD（几百字节响应头）、失败再 GET 前 1 KB；只判可达性，不看状态码
+		curl_output=$(curl -sS -I -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
+			-w '%{time_appconnect} %{time_total}' --resolve "$1:443:$3" "$2" 2>/dev/null) || \
+		curl_output=$(curl -sS -o /dev/null --connect-timeout 4 --max-time "$PROBE_TIMEOUT" \
+			--range 0-1023 -w '%{time_appconnect} %{time_total}' --resolve "$1:443:$3" "$2" 2>/dev/null) || return 1
+	fi
 	set -- $curl_output
 	probe_ms=$(awk -v appconnect_seconds="${1:-0}" -v total_seconds="${2:-0}" 'BEGIN{ if (appconnect_seconds + 0 > 0) printf "%d", appconnect_seconds * 1000; else printf "%d", total_seconds * 1000 }')
 	return 0
+}
+
+probe() { # host url ip → 0 通 / 1 不通；成功时 probe_ms = TLS 建连耗时（ms）
+	probe_cooldown "$3"
+	probe_once "$1" "$2" "$3"
+}
+
+# probe_batch_run: 并发探测一批候选（仅可达性），结果逐行输出 "ip reachable probe_ms"。
+# $1 host $2 url $3 空格分隔 IP 列表；本批并发数由调用方按池大小定好，父进程已统一走过冷却记账。
+# 子进程只把结果写进本批临时目录；批内后台子进程 pid 记入 PROBE_BATCH_PIDS，父进程逐个
+# wait 回收后从列表移除，按池顺序读取结果，结束即清理临时文件；中断时由 trap 兜底 kill 残留子进程。
+probe_batch_run() {
+	batch_host="$1"; batch_url="$2"; batch_ip_list="$3"
+	batch_ip_count=$(wcount "$batch_ip_list")
+	[ "$batch_ip_count" -eq 0 ] && return 0
+	result_dir="$RUN/probe-batch.$$"
+	mkdir -p "$result_dir" 2>/dev/null || return 1
+	PROBE_BATCH_PIDS=""
+	batch_index=0
+	for batch_ip in $batch_ip_list; do
+		batch_index=$((batch_index + 1))
+		(
+			if probe_once "$batch_host" "$batch_url" "$batch_ip"; then
+				printf '%s 0 %s\n' "$batch_ip" "${probe_ms:-0}" > "$result_dir/$batch_index"
+			else
+				printf '%s 1 0\n' "$batch_ip" > "$result_dir/$batch_index"
+			fi
+		) &
+		PROBE_BATCH_PIDS="${PROBE_BATCH_PIDS:+$PROBE_BATCH_PIDS }$!"
+	done
+	while [ -n "$PROBE_BATCH_PIDS" ]; do
+		batch_reap_pid=$(printf '%s' "$PROBE_BATCH_PIDS" | awk '{print $1}')
+		wait "$batch_reap_pid"
+		PROBE_BATCH_PIDS=$(printf '%s' "$PROBE_BATCH_PIDS" | awk -v done_pid="$batch_reap_pid" '{ for (pid_index=1; pid_index<=NF; pid_index++) { field_value = $pid_index; if (field_value != done_pid) printf "%s ", field_value } print "" }')
+	done
+	result_index=1
+	for result_ip in $batch_ip_list; do
+		if [ -f "$result_dir/$result_index" ]; then
+			cat "$result_dir/$result_index"
+		else
+			printf '%s 1 0\n' "$result_ip"
+		fi
+		result_index=$((result_index + 1))
+	done
+	rm -rf "$result_dir" 2>/dev/null
 }
 
 measure() { # host url ip → 0/1；成功时 measure_latency_ms（ms）、measure_speed_kbps（KB/s，按有效传输段折算）
@@ -1393,13 +1463,63 @@ round_one() { # host probe_url [measure_url]
 		[ -n "$current_ip" ] && log "$host: current $current_ip unreachable, scan pool ($(wcount "$(pool_get "$host")"))"
 		[ -n "$current_ip" ] && { sc_upd "$host" "$current_ip" fail; }
 		found_ip=""
-		for ip in $(pool_get "$host"); do
-			[ "$ip" = "$current_ip" ] && continue
-			probed_count=$((probed_count + 1))
-			if probe "$host" "$probe_url" "$ip" && { probe "$host" "$probe_url" "$ip"; }; then
-				found_ip=$ip; sc_upd "$host" "$ip" ok "$probe_ms"; break
+		pool_list=$(pool_get "$host")
+		pool_total=$(wcount "$pool_list")
+		candidate_list=$(list_minus "$pool_list" "$current_ip")
+		if [ "$pool_total" -le "$PROBE_PARALLEL_SMALL_MAX" ]; then
+			# 小池：首候选串行试（含二次顺序确认）；失败后其余候选每批最多 3 个并发
+			first_candidate=$(printf '%s' "$candidate_list" | awk '{print $1}')
+			rest_candidates=$(printf '%s' "$candidate_list" | awk '{ $1=""; sub(/^ +/, ""); print }')
+			if [ -n "$first_candidate" ]; then
+				probed_count=$((probed_count + 1))
+				if probe "$host" "$probe_url" "$first_candidate" \
+					&& probe "$host" "$probe_url" "$first_candidate"; then
+					found_ip="$first_candidate"
+				else
+					sc_upd "$host" "$first_candidate" fail
+				fi
 			fi
-			sc_upd "$host" "$ip" fail
+		else
+			# 大池：无串行特例，全部候选直接按随机 4–6 分批并发首探；通过者回父进程串行二次确认
+			rest_candidates="$candidate_list"
+		fi
+		while [ -z "$found_ip" ] && [ -n "$rest_candidates" ]; do
+			rest_count=$(wcount "$rest_candidates")
+			if [ "$pool_total" -le "$PROBE_PARALLEL_SMALL_MAX" ]; then
+				batch_size="$PROBE_PARALLEL_SMALL_BATCH"
+				[ "$batch_size" -gt "$rest_count" ] && batch_size="$rest_count"
+			else
+				batch_size=$(rnd "$PROBE_PARALLEL_LARGE_MIN" "$PROBE_PARALLEL_LARGE_MAX" 2>/dev/null) || batch_size=""
+				case "$batch_size" in
+					''|*[!0-9]*) batch_size="$PROBE_PARALLEL_LARGE_FALLBACK" ;;
+				esac
+				[ "$batch_size" -gt "$rest_count" ] && batch_size="$rest_count"
+			fi
+			batch_ips=$(printf '%s' "$rest_candidates" | awk -v take="$batch_size" '{ for (idx=1; idx<=take && idx<=NF; idx++) printf "%s ", $idx; print "" }')
+			rest_candidates=$(printf '%s' "$rest_candidates" | awk -v take="$batch_size" '{ for (idx=take+1; idx<=NF; idx++) printf "%s ", $idx; print "" }')
+			# 父进程统一走冷却记账（批内并发子进程不再各自触发冷却 / 睡眠）
+			for cooldown_ip in $batch_ips; do probe_cooldown "$cooldown_ip"; done
+			probed_count=$((probed_count + $(wcount "$batch_ips")))
+			batch_results=$(probe_batch_run "$host" "$probe_url" "$batch_ips")
+			# 按池顺序归集首轮结果：先过首轮的候选逐个二次确认，确认通过即定为替代地址
+			batch_reachable=""; batch_failed=""
+			for result_ip in $batch_ips; do
+				result_line=$(printf '%s\n' "$batch_results" | awk -v want="$result_ip" '$1 == want { print; exit }')
+				result_status=$(printf '%s' "$result_line" | awk '{print $2}')
+				if [ "$result_status" = 0 ]; then
+					batch_reachable="${batch_reachable:+$batch_reachable }$result_ip"
+				else
+					batch_failed="${batch_failed:+$batch_failed }$result_ip"
+				fi
+			done
+			for fail_ip in $batch_failed; do sc_upd "$host" "$fail_ip" fail; done
+			for reachable_ip in $batch_reachable; do
+				if probe "$host" "$probe_url" "$reachable_ip"; then
+					found_ip="$reachable_ip"
+					break
+				fi
+				sc_upd "$host" "$reachable_ip" fail
+			done
 		done
 
 		if [ -n "$found_ip" ]; then
@@ -1490,7 +1610,11 @@ if [ -d "$LOCK" ]; then
 	[ $(( $(date +%s) - lock_timestamp )) -gt 600 ] && rm -rf "$LOCK" 2>/dev/null
 fi
 mkdir "$LOCK" 2>/dev/null && { date +%s > "$LOCK/ts" 2>/dev/null; } || exit 0
-trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM HUP
+trap '
+	for batch_kill_pid in $PROBE_BATCH_PIDS; do kill "$batch_kill_pid" 2>/dev/null; done
+	rm -rf "$LOCK" "$RUN/probe-batch.$$" 2>/dev/null
+	PROBE_BATCH_PIDS=""
+' EXIT INT TERM HUP
 
 # 夜间静默（默认关；需要"整夜零周期流量"时设 EDNS_NIGHT_QUIET=00-07，见 reference/edge-dns.md 与 scripts/edge-dns.env.example）
 if [ -n "$NIGHT_QUIET" ]; then

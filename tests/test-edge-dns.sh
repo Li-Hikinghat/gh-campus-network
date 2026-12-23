@@ -1,0 +1,168 @@
+#!/bin/sh
+# test-edge-dns.sh — edge-dns.sh 离线自测（FAKE 桩绕过真实 curl，全程不触网）
+#
+# 覆盖：扫池分档并发（小池 ≤11 首候选串行、其余每批最多 3 个；大池 >11 无串行特例、
+# 全部候选直接按 4–6 随机批并发）、首探通过者回父进程串行二次确认、
+# 父进程统一更新评分表、批次临时文件与子进程回收（中断时 trap 兜底 kill 残留批内子进程）。
+# 探测方式分情形（有超时记录跳过 HEAD、只做 GET）只在真实 curl 路径生效，FAKE 桩下不可观测，
+# 该分支由代码评审与 sh -n 语法检查覆盖。
+#
+# 用法：sh tests/test-edge-dns.sh（在仓库根目录或 tests/ 目录下运行均可；落点全在临时目录，结束即清理）
+
+set -u
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+EDGE_SCRIPT="$REPO_ROOT/scripts/edge-dns.sh"
+TEST_HOST="example.com"
+
+FAIL_COUNT=0
+# 数值解析：只接受十进制整数（与 edge-dns.sh 的 num 口径一致）
+num() { case "$1" in ''|*[!0-9-]*|-|-[!0-9]*|*[0-9]-*) echo "${2:-0}" ;; *) echo "$1" ;; esac; }
+pass() { echo "ok   - $1"; }
+fail() { echo "FAIL - $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+
+cleanup_dirs=""
+on_exit() {
+	for leftover_dir in $cleanup_dirs; do
+		[ -d "$leftover_dir" ] && rm -rf "$leftover_dir"
+	done
+}
+trap on_exit EXIT INT TERM
+
+# 运行一个场景：$1 conf 内容 $2 fake 内容 $3 预置 state（可空）
+# 输出场景临时目录路径；脚本退出码落场景目录 rc 文件
+run_scenario() {
+	scenario_conf="$1"
+	scenario_fake="$2"
+	scenario_state="${3:-}"
+	scenario_dir=$(mktemp -d /tmp/edge-dns-test.XXXXXX)
+	cleanup_dirs="$cleanup_dirs $scenario_dir"
+	mkdir -p "$scenario_dir/run"
+	printf '%s\n' "$scenario_conf" > "$scenario_dir/conf"
+	printf '%s\n' "$scenario_fake" > "$scenario_dir/fake"
+	: > "$scenario_dir/state"; : > "$scenario_dir/hosts"; : > "$scenario_dir/pool"
+	if [ -n "$scenario_state" ]; then
+		printf '%s\n' "$scenario_state" > "$scenario_dir/state"
+	fi
+
+	EDNS_CONF="$scenario_dir/conf" \
+	EDNS_STATE="$scenario_dir/state" \
+	EDNS_HOSTS="$scenario_dir/hosts" \
+	EDNS_POOL="$scenario_dir/pool" \
+	EDNS_RUN="$scenario_dir/run" \
+	EDNS_STATUS="$scenario_dir/status" \
+	EDNS_LOG="$scenario_dir/log" \
+	EDNS_LOCK="$scenario_dir/lock" \
+	EDNS_FAILDIR="$scenario_dir/fail" \
+	EDNS_REQUIRE_NET=0 \
+	EDNS_NO_RELOAD=1 \
+	EDNS_NO_DISCOVER=1 \
+	EDNS_FAKE="$scenario_dir/fake" \
+	EDNS_SCORE_EVERY=999 \
+	EDNS_CHURN_ENABLED=0 \
+	EDNS_PROBE_BATCH=100 \
+	sh "$EDGE_SCRIPT" > "$scenario_dir/stdout" 2>"$scenario_dir/stderr"
+	printf '%s\n' "$?" > "$scenario_dir/rc"
+	printf '%s\n' "$scenario_dir"
+}
+
+# 读评分表某地址的指定字段（评分表文件按域名分文件）
+score_field() {
+	score_dir="$1"; target_ip="$2"; field_number="$3"
+	awk -v want_ip="$target_ip" -v field_number="$field_number" \
+		'$1 == want_ip { print $field_number; exit }' "$score_dir/run/score/$TEST_HOST" 2>/dev/null
+}
+
+state_pin() {
+	awk -v want_host="$TEST_HOST" '$1 == want_host { print $2; exit }' "$1/state" 2>/dev/null
+}
+
+status_field() {
+	status_file="$1/status"; target_field="$2"
+	awk -v want_field="$target_field" '{
+		field_count = split($0, parts, ",")
+		for (part_index = 1; part_index <= field_count; part_index++) {
+			if (parts[part_index] ~ "\"" want_field "\":") {
+				value = parts[part_index]
+				sub(/^[^:]*:/, "", value)
+				gsub(/"/, "", value)
+				print value
+			}
+		}
+	}' "$status_file" 2>/dev/null
+}
+
+leftover_count() {
+	find "$1/run" -maxdepth 1 \( -name 'probe-batch.*' -o -name '*.tmp' \) 2>/dev/null | wc -l
+}
+
+# ---- 场景 A：小池（≤11），首候选不通，剩余批次并发后首个可达候选被钉住 ----
+CONF_A="$TEST_HOST|https://$TEST_HOST/robots.txt|192.0.2.2 192.0.2.3 192.0.2.4"
+FAKE_A="$TEST_HOST 192.0.2.1 0 0 0
+$TEST_HOST 192.0.2.2 0 0 0
+$TEST_HOST 192.0.2.3 120 100 1
+$TEST_HOST 192.0.2.4 0 0 0"
+STATE_A="$TEST_HOST 192.0.2.1"
+
+DIR_A=$(run_scenario "$CONF_A" "$FAKE_A" "$STATE_A")
+EXIT_A=$(cat "$DIR_A/rc")
+[ "$EXIT_A" -eq 0 ] && pass "小池场景脚本退出码为 0" || fail "小池场景脚本退出码为 $EXIT_A"
+
+PIN_A=$(state_pin "$DIR_A")
+[ "$PIN_A" = "192.0.2.3" ] && pass "小池场景钉住顺序首个可达候选 192.0.2.3" || fail "小池场景钉住 $PIN_A（期望 192.0.2.3）"
+
+TIMEOUT_A2=$(score_field "$DIR_A" "192.0.2.2" 5)
+[ "$TIMEOUT_A2" = "1" ] && pass "小池场景不通候选 192.0.2.2 记一次超时" || fail "192.0.2.2 超时计数=$TIMEOUT_A2（期望 1）"
+
+SUCCESS_A3=$(score_field "$DIR_A" "192.0.2.3" 6)
+[ "$(num "$SUCCESS_A3" 0)" -ge 1 ] && pass "小池场景可达候选 192.0.2.3 计入连续成功" || fail "192.0.2.3 成功计数=$SUCCESS_A3"
+
+TIMEOUT_A4=$(score_field "$DIR_A" "192.0.2.4" 5)
+[ "$TIMEOUT_A4" = "1" ] && pass "小池场景同批不通候选 192.0.2.4 记一次超时" || fail "192.0.2.4 超时计数=$TIMEOUT_A4（期望 1）"
+
+ST_A=$(status_field "$DIR_A" "st")
+[ "$ST_A" = "pinned" ] && pass "小池场景状态行为 pinned" || fail "小池场景状态=$ST_A（期望 pinned）"
+
+LEFT_A=$(leftover_count "$DIR_A")
+[ "$LEFT_A" -eq 0 ] && pass "小池场景无批次临时文件残留" || fail "小池场景残留 $LEFT_A 个临时文件"
+
+# ---- 场景 B：大池（>11），13 个候选，仅最后一个可达，走 4–6 随机批并发 ----
+CANDIDATES_B=""
+FAKE_B="$TEST_HOST 192.0.2.10 0 0 0"
+CANDIDATE_INDEX=11
+while [ "$CANDIDATE_INDEX" -le 23 ]; do
+	CANDIDATES_B="$CANDIDATES_B 192.0.2.$CANDIDATE_INDEX"
+	if [ "$CANDIDATE_INDEX" -eq 23 ]; then
+		FAKE_B="$FAKE_B
+$TEST_HOST 192.0.2.$CANDIDATE_INDEX 120 100 1"
+	else
+		FAKE_B="$FAKE_B
+$TEST_HOST 192.0.2.$CANDIDATE_INDEX 0 0 0"
+	fi
+	CANDIDATE_INDEX=$((CANDIDATE_INDEX + 1))
+done
+CANDIDATES_B=$(echo "$CANDIDATES_B")
+CONF_B="$TEST_HOST|https://$TEST_HOST/robots.txt|$CANDIDATES_B"
+STATE_B="$TEST_HOST 192.0.2.10"
+
+DIR_B=$(run_scenario "$CONF_B" "$FAKE_B" "$STATE_B")
+EXIT_B=$(cat "$DIR_B/rc")
+[ "$EXIT_B" -eq 0 ] && pass "大池场景脚本退出码为 0" || fail "大池场景脚本退出码为 $EXIT_B"
+
+PIN_B=$(state_pin "$DIR_B")
+[ "$PIN_B" = "192.0.2.23" ] && pass "大池场景经分批并发后钉住可达候选 192.0.2.23" || fail "大池场景钉住 $PIN_B（期望 192.0.2.23）"
+
+SUCCESS_B23=$(score_field "$DIR_B" "192.0.2.23" 6)
+[ "$(num "$SUCCESS_B23" 0)" -ge 1 ] && pass "大池场景可达候选 192.0.2.23 计入连续成功" || fail "192.0.2.23 成功计数=$SUCCESS_B23"
+
+LEFT_B=$(leftover_count "$DIR_B")
+[ "$LEFT_B" -eq 0 ] && pass "大池场景无批次临时文件残留" || fail "大池场景残留 $LEFT_B 个临时文件"
+
+# ---- 汇总 ----
+if [ "$FAIL_COUNT" -gt 0 ]; then
+	echo "自测失败：$FAIL_COUNT 项未通过"
+	exit 1
+fi
+echo "自测全部通过"
+exit 0

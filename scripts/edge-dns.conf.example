@@ -31,7 +31,7 @@
 # 默认全部注释掉——装了但没配的模块应该是"什么都不做"，不能拿示例 IP 去钉真域名
 # example.com|https://example.com/robots.txt|203.0.113.10 203.0.113.11 203.0.113.12
 
-# 例：接口域名同样用 robots.txt（HEAD 只取响应头，不碰业务接口）
+# 例：接口域名同样用 robots.txt（小体请求，只取响应头 / 前 1 KB，不碰业务接口）
 # api.example.com|https://api.example.com/robots.txt|198.51.100.10 198.51.100.11
 # 例：需要测速维度时单独给第 4 段测速 URL
 # static.example.com|https://static.example.com/robots.txt|203.0.113.20 203.0.113.21|https://static.example.com/static/app.js

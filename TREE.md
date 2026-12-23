@@ -49,6 +49,8 @@ campus-network/
 │   ├── net-state.md               # "有网/没网"的口径：五态理由、判据顺序、新增模块怎么写
 │   ├── probe-cadence.md           # 探测节拍实测：路由器各脚本的真实间隔 + 小米设备的行为
 │   └── edge-dns.md                # DNS 钉住：判定方法、评分/池规则、客户端侧坑、故障注入与回滚
+├── tests/
+│   └── test-edge-dns.sh            # edge-dns.sh 离线自测（FAKE 桩，覆盖扫池分档并发与评分表更新）
 └── tools/
     ├── privacy-audit.py           # 发布前自检：手机号/MAC/内网IP/口令/令牌/私钥/身份证/本地路径
     ├── privacy-check.sh           # 用本机 .privacy-terms 黑名单扫暂存区 + 全部历史

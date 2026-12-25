@@ -26,6 +26,7 @@ cnt=0
 disk='{"root":{"used":0,"total":1,"pct":0},"tmp":{"used":0,"total":1,"pct":0}}'
 share='{"used":0,"total":1,"avail":0,"pct":0}'
 emmc='{"life":"-","eol":"-"}'
+has_disk=0
 
 # 上一轮状态：total idle now wan_rx wan_tx lan_rx lan_tx dio_r dio_w phys_rx phys_tx r24_rx r24_tx r5_rx r5_tx
 state="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
@@ -45,11 +46,18 @@ while :; do
             "${tu:-0}" "${tt:-1}" \
             "$(awk -v u="${tu:-0}" -v t="${tt:-1}" 'BEGIN{print (t>0)?100*u/t:0}')")
 
-        sh=$(df -k "$SHARE_DIR" 2>/dev/null | awk 'NR==2{print $3" "$2" "$4}')
-        if [ -n "$sh" ]; then
-            set -- $sh
+        # 外置盘：块设备存在，或 SHARE_DIR 真的挂在非根文件系统上。
+        # 只看 df 能不能跑不够——目录留在根文件系统上时 df 也会给出根分区的数字。
+        has_disk=0
+        if [ -e "/sys/block/$DEV" ]; then has_disk=1; fi
+        share_line=$(df -k "$SHARE_DIR" 2>/dev/null | awk 'NR==2 && $6 != "/" {print $3" "$2" "$4}')
+        if [ -n "$share_line" ]; then
+            has_disk=1
+            set -- $share_line
             share=$(printf '{"used":%s,"total":%s,"avail":%s,"pct":%.1f}' \
-                "$1" "$2" "$3" "$(awk -v u="$1" -v t="$2" 'BEGIN{print (t>0)?100*u/t:0}')")
+                "$1" "$2" "$3" "$(awk -v used_kb="$1" -v total_kb="$2" 'BEGIN{print (total_kb>0)?100*used_kb/total_kb:0}')")
+        else
+            share='{"used":0,"total":1,"avail":0,"pct":0}'
         fi
 
         D=/sys/block/$DEV/device
@@ -78,6 +86,7 @@ while :; do
 
     out=$(awk -v st="$state" \
               -v srxa="$s_rx" -v stxa="$s_tx" -v disk="$disk" -v share="$share" -v emmc="$emmc" \
+              -v has_disk="$has_disk" \
               -v wan="$WAN_IF" -v lan="$LAN_IF" -v phys="$PHYS_IF" \
               -v r24="$R24_IF" -v r5="$R5_IF" -v dev="$DEV" -v pinf="$pinf" '
     function rate(cur, prev, dt) {
@@ -179,7 +188,7 @@ while :; do
         printf "\"wifi\":{\"r24\":{\"rx\":%.0f,\"tx\":%.0f},\"r5\":{\"rx\":%.0f,\"tx\":%.0f}},", a_rx, a_tx, b_rx, b_tx
         printf "\"conn\":{\"n\":%.0f,\"max\":%.0f},", conn, cmax
         printf "\"dio\":{\"r\":%.0f,\"w\":%.0f,\"r_total\":%.0f,\"w_total\":%.0f},", dio_r, dio_w, drd, dwr
-        printf "\"emmc\":%s,\"pin\":[%s],\"health\":%s}\n", emmc, plist, ENVIRON["MG_HEALTH"]
+        printf "\"has_disk\":%s,\"emmc\":%s,\"pin\":[%s],\"health\":%s}\n", (has_disk ? "true" : "false"), emmc, plist, ENVIRON["MG_HEALTH"]
 
         printf "%.0f %.0f %.3f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", \
             total, idle, nowf, wr, wt, lr, lt, drd, dwr, pr, pt, ar, at, br, bt > "/dev/stderr"

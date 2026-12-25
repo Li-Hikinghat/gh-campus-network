@@ -136,7 +136,7 @@
     <div class="stat"><span>/tmp</span><b id="disk_tmp">—</b></div>
   </div>
 
-  <div class="card">
+  <div class="card" id="disk_card">
     <h2>硬盘 eMMC（外置盘）</h2>
     <div class="big"><span id="dio_total">—</span><span class="unit">/s</span></div>
     <div class="row"><span>读 <b id="dio_r">—</b>/s</span><span>写 <b id="dio_w">—</b>/s</span></div>
@@ -184,8 +184,8 @@
     <h2>累计流量（自开机）</h2>
     <div class="stat"><span>WAN 下行</span><b id="t_rx">—</b></div>
     <div class="stat"><span>WAN 上行</span><b id="t_tx">—</b></div>
-    <div class="stat"><span>硬盘累计读</span><b id="dio_rt">—</b></div>
-    <div class="stat"><span>硬盘累计写</span><b id="dio_wt">—</b></div>
+    <div class="stat" id="dio_rt_row"><span>硬盘累计读</span><b id="dio_rt">—</b></div>
+    <div class="stat" id="dio_wt_row"><span>硬盘累计写</span><b id="dio_wt">—</b></div>
     <div class="stat"><span>本面板统计</span><b id="t_sess">—</b></div>
   </div>
 
@@ -285,6 +285,13 @@ function setText(el, txt) {
   } else if (el.textContent !== txt) {
     el.textContent = txt;
   }
+}
+
+// 整块显示/隐藏（用 style.display 而不是 hidden：.stat 的 display:flex 会盖掉 [hidden]）。
+// 只在状态变化时写一次，避免每次刷新都碰 DOM 打断选区。
+function setShown(el, shown) {
+  const value = shown ? '' : 'none';
+  if (el.style.display !== value) el.style.display = value;
 }
 
 function ageText(sec) {
@@ -500,25 +507,33 @@ async function tick() {
     setText(document.getElementById('disk_root'), fmtB(d.disk.root.used * 1024) + ' / ' + fmtB(d.disk.root.total * 1024));
     setText(document.getElementById('disk_tmp'), fmtB(d.disk.tmp.used * 1024) + ' / ' + fmtB(d.disk.tmp.total * 1024));
 
-    if (d.dio) {
-      setText(document.getElementById('dio_r'), fmtB(d.dio.r));
-      setText(document.getElementById('dio_w'), fmtB(d.dio.w));
-      setText(document.getElementById('dio_total'), fmtB(d.dio.r + d.dio.w));
-      setText(document.getElementById('dio_rt'), fmtB(d.dio.r_total));
-      setText(document.getElementById('dio_wt'), fmtB(d.dio.w_total));
-      H.dioR.push(d.dio.r); H.dioW.push(d.dio.w);
-    }
-    if (d.share) {
-      document.getElementById('share_bar').style.width = Math.min(100, d.share.pct) + '%';
-      setText(document.getElementById('share_used'),
-        fmtB(d.share.used * 1024) + ' / ' + fmtB(d.share.total * 1024));
-      setText(document.getElementById('share_avail'), fmtB(d.share.avail * 1024));
-    }
-    if (d.emmc) {
-      setText(document.getElementById('emmc_life'), lifeText(d.emmc.life));
-      const eol = document.getElementById('emmc_eol');
-      setText(eol, eolText(d.emmc.eol));
-      eol.className = d.emmc.eol === '0x01' ? 'ok-color' : 'warn-color';
+    // 路由器没有外置盘（采集器 has_disk 为 false）时整块隐藏硬盘卡，
+    // 累计流量里的硬盘累计读/写两行也一并隐藏。旧采集器没有该字段，缺省照常显示。
+    const showDisk = d.has_disk !== false;
+    setShown(document.getElementById('disk_card'), showDisk);
+    setShown(document.getElementById('dio_rt_row'), showDisk);
+    setShown(document.getElementById('dio_wt_row'), showDisk);
+    if (showDisk) {
+      if (d.dio) {
+        setText(document.getElementById('dio_r'), fmtB(d.dio.r));
+        setText(document.getElementById('dio_w'), fmtB(d.dio.w));
+        setText(document.getElementById('dio_total'), fmtB(d.dio.r + d.dio.w));
+        setText(document.getElementById('dio_rt'), fmtB(d.dio.r_total));
+        setText(document.getElementById('dio_wt'), fmtB(d.dio.w_total));
+        H.dioR.push(d.dio.r); H.dioW.push(d.dio.w);
+      }
+      if (d.share) {
+        document.getElementById('share_bar').style.width = Math.min(100, d.share.pct) + '%';
+        setText(document.getElementById('share_used'),
+          fmtB(d.share.used * 1024) + ' / ' + fmtB(d.share.total * 1024));
+        setText(document.getElementById('share_avail'), fmtB(d.share.avail * 1024));
+      }
+      if (d.emmc) {
+        setText(document.getElementById('emmc_life'), lifeText(d.emmc.life));
+        const eol = document.getElementById('emmc_eol');
+        setText(eol, eolText(d.emmc.eol));
+        eol.className = d.emmc.eol === '0x01' ? 'ok-color' : 'warn-color';
+      }
     }
 
     const cpct = d.conn.max ? 100 * d.conn.n / d.conn.max : 0;
@@ -560,7 +575,7 @@ async function tick() {
     draw('c_cpu', [H.cpu]);
     draw('c_mem', [H.mem]);
     draw('c_conn', [H.conn]);
-    draw('c_dio', [H.dioR, H.dioW]);
+    if (showDisk) draw('c_dio', [H.dioR, H.dioW]);
     draw('c_wan', [H.wanRx, H.wanTx]);
     draw('c_lan', [H.lanRx, H.lanTx]);
     draw('c_wifi', [H.w5Rx, H.w5Tx, H.w24Rx, H.w24Tx]);

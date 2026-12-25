@@ -39,7 +39,12 @@
   tr.grp td{padding:10px 12px 6px;border-top:1px solid var(--line);background:rgba(74,163,255,.04)}
   tbody tr:first-child td{border-top:0}
   .gname{font-weight:600;font-size:13px}
+  .gtoggle{margin-left:8px;padding:1px 7px;border:1px solid var(--line);border-radius:6px;background:#141920;
+           color:var(--dim);font:inherit;font-size:11px;line-height:1.5;cursor:pointer}
+  .gtoggle:hover{color:var(--fg);border-color:#3b4656}
+  .gtoggle:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
   .gmeta{margin-left:10px;font-size:11px;color:var(--dim)}
+  tbody tr[hidden]{display:none}
   .st{font-weight:500}
   .good .st,.st.good{color:var(--green)}
   .warn .st,.st.warn{color:var(--orange)}
@@ -118,6 +123,7 @@ const PIN_SERVICE_GROUPS = [
 const TWO_LEVEL_SUFFIX = new Set(['com.cn','net.cn','org.cn','gov.cn','edu.cn','ac.cn',
   'co.uk','org.uk','ac.uk','com.hk','com.tw','com.au','co.jp','com.sg']);
 const PIN_STALE = 1200;
+const PIN_AUTO_FOLD = 6; // 域名数量达到该值的大类默认折叠
 
 function setText(element, text) {
   text = String(text);
@@ -210,6 +216,8 @@ const tbody = document.getElementById('tbody');
 const emptyEl = document.getElementById('empty');
 const rows = new Map();       // key -> {tr, ...}
 let upSec = 0;                // 路由器开机时长（秒），用于算 IP 更换频率
+const foldOverrides = new Map(); // 大类 key -> 手动折叠状态（true 为折叠）
+let lastList = [], lastNow = 0;
 
 function makeRow(kind) {
   const rowElement = document.createElement('tr');
@@ -217,10 +225,12 @@ function makeRow(kind) {
     const cellElement = document.createElement('td');
     cellElement.colSpan = 6; cellElement.className = 'grp';
     const groupName = document.createElement('span'); groupName.className = 'gname';
+    const groupToggle = document.createElement('button');
+    groupToggle.type = 'button'; groupToggle.className = 'gtoggle';
     const groupMeta = document.createElement('span'); groupMeta.className = 'gmeta';
-    cellElement.appendChild(groupName); cellElement.appendChild(groupMeta);
+    cellElement.appendChild(groupName); cellElement.appendChild(groupToggle); cellElement.appendChild(groupMeta);
     rowElement.appendChild(cellElement);
-    return {rowElement, groupName, groupMeta};
+    return {rowElement, groupName, groupToggle, groupMeta};
   }
   const cells = [];
   for (let index = 0; index < 6; index++) {
@@ -238,11 +248,17 @@ function makeRow(kind) {
 }
 
 function render(list, now) {
+  lastList = list; lastNow = now;
   const groups = groupPins(list);
+  const collapsedGroups = new Map();
+  for (const group of groups) {
+    const override = foldOverrides.get(group.key);
+    collapsedGroups.set(group.key, override !== undefined ? override : group.members.length >= PIN_AUTO_FOLD);
+  }
   const items = [];
   for (const group of groups) {
     if (group.members.length > 1) items.push({key: 'g:' + group.key, kind: 'group', group});
-    for (const entry of group.members) items.push({key: 'm:' + entry.h, kind: 'member', entry});
+    for (const entry of group.members) items.push({key: 'm:' + entry.h, kind: 'member', entry, groupKey: group.key});
   }
   emptyEl.hidden = list.length > 0;
   let newest = 0;
@@ -278,10 +294,17 @@ function render(list, now) {
       if (row.rowElement.className !== rowClass) row.rowElement.className = rowClass;
       setText(row.groupName, group.label);
       setText(row.groupMeta, group.members.length + ' 个域名 · ' + PIN_LABEL[group.st]);
+      const collapsed = collapsedGroups.get(group.key);
+      row.groupToggle.dataset.groupKey = group.key;
+      row.groupToggle.setAttribute('aria-expanded', String(!collapsed));
+      row.groupToggle.setAttribute('aria-label', (collapsed ? '展开 ' : '折叠 ') + group.label);
+      row.groupToggle.title = collapsed ? '展开该大类的域名列表' : '折叠该大类的域名列表';
+      setText(row.groupToggle, collapsed ? '▸ 展开' : '▾ 折叠');
     } else {
       const entry = item.entry;
       const state = pinState(entry);
       const cells = row.cells;
+      row.rowElement.hidden = collapsedGroups.get(item.groupKey) === true;
       setText(cells[0], entry.h);
       setText(cells[1], PIN_LABEL[state]);
       cells[1].className = 'st ' + sev(state);
@@ -324,6 +347,15 @@ function render(list, now) {
   const age = newest ? Math.max(0, now - newest) : 0;
   setText(document.getElementById('age'), newest ? ageText(age) + (age > PIN_STALE ? ' · 已过时' : '') : '—');
 }
+
+tbody.addEventListener('click', (event) => {
+  const button = event.target.closest ? event.target.closest('.gtoggle') : null;
+  if (!button || !tbody.contains(button)) return;
+  const key = button.dataset.groupKey;
+  if (!key) return;
+  foldOverrides.set(key, button.getAttribute('aria-expanded') === 'true');
+  render(lastList, lastNow);
+});
 
 let busy = false;
 async function tick() {

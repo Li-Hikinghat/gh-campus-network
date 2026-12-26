@@ -20,7 +20,7 @@
 # 记一条日志后退出（那边的屏蔽由 UCI 规则负责）。
 
 if ! command -v iptables >/dev/null 2>&1; then
-    logger -t portal-block "iptables not found (fw4?); portal bypass skipped"
+    logger -t portal-block -p user.warn "event=portal_block.no_iptables level=warn ts=$(date +%s) iptables not found (fw4?); portal bypass skipped"
     exit 0
 fi
 
@@ -42,10 +42,13 @@ EN=$(uci -q get firewall.block_portal_lan.enabled)
 EN=${EN:-1}
 
 # 关掉屏蔽时把旁路一并撤掉，避免留下一条「跳过 UA3F」的规则
-if [ "$EN" != "1" ]; then
-    iptables -t mangle -D PREROUTING -i "$LANDEV" -d "$ACIP" -p tcp --dport "$PPORT" -j RETURN 2>/dev/null
-    exit 0
-fi
+# 布尔口径统一：只有明确的 0/false/no/off/disabled 才算关闭（true/yes/on 也算开启）
+case "$(printf '%s' "$EN" | tr 'A-Z' 'a-z')" in
+    0|false|no|off|disabled)
+        iptables -t mangle -D PREROUTING -i "$LANDEV" -d "$ACIP" -p tcp --dport "$PPORT" -j RETURN 2>/dev/null
+        exit 0
+        ;;
+esac
 
 # 必须排在 UA3F 的 `-A PREROUTING -p tcp -j UA3F` 之前，所以插到第 1 位
 iptables -t mangle -C PREROUTING -i "$LANDEV" -d "$ACIP" -p tcp --dport "$PPORT" -j RETURN 2>/dev/null || \

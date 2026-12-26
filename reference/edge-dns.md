@@ -102,12 +102,14 @@ done
 - **节拍**：每域名独立自适应 60–300 s（`EDNS_IV_MIN=60`、`EDNS_IV_MAX=300`、`EDNS_IV_INIT=120`、`EDNS_IV_STEP=60`）：稳定轮 +60 s、切换轮 −60 s、全不通立即压到 60 s。
 - **池默认值**：`EDNS_POOL_MIN=4`、`EDNS_POOL_MAX=16`、`EDNS_POOL_GROW=2`、`EDNS_POOL_MULTI_MAX` 默认跟随 `EDNS_POOL_MAX`（16）、`EDNS_SHRINK_ROUNDS=4`、`EDNS_DUP_RETRY_POOL_MIN=3`。
 - **DoH 源**：池 ≤ `EDNS_POOL_MULTI_MAX` 时随机用腾讯 `doh.pub` 与阿里 `dns.alidns.com/resolve` 双源；第一个源给出的地址探通就短路。两源应答去重排序后完全相同且池 > `EDNS_DUP_RETRY_POOL_MIN` 时，向先请求的源再要一次。
+- **首次启用自动建池**：`edge-dns.conf` 的候选列可以留空（`域名|探测URL`），首次见到该域名时按地址族分别向 DoH 询问 A / AAAA 记录，合并去重后最多取 `EDNS_DOH_SEED_MAX`（默认 4）个地址播种；配置里写了候选仍按原逻辑播种（上限 `EDNS_SEED_MAX=24`）。DoH 源没有给出任何可用地址时该域名本轮保持直连并记一条告警（`edge.pool_seed_empty`）。
+- **地址族与 IPv6**：`EDNS_IPV6=1`（默认）且检测到 IPv6 时，每个域名同时维护 IPv4 节点（节点键即域名）与 IPv6 节点（节点键 `域名@6`），AAAA 候选走与 IPv4 相同的探测、评分、淘汰与切换规则；`EDNS_IPV6=0` 时只跑 IPv4 且不做网络栈检测。网络栈在首次开机与每天 04:00 各检测一次（结果为 `ipv4` / `ipv6` / `dual` / `none`，写入 overlay 的 `EDNS_STACK_FILE`，默认 `/etc/edge-dns.stack`）；没有 IPv6 时按 `EDNS_IPV6_DETECT_BACKOFF_BASE`（默认 600 s）起始指数退避、封顶 `EDNS_IPV6_DETECT_BACKOFF_MAX`（默认 2592000 s = 30 天），避免不支持 IPv6 的线路反复无效检测。
 
 规则总表与实现细节以 `scripts/edge-dns.sh` 头部注释为准。
 
 ## 4. 客户端侧多 A 池（只下发验证过的地址）
 
-- `rebuild_hosts` 为每个已钉住域名写 hosts 多 A：**当前钉住 IP 排第一**，其后按池优先级列出最近 `EDNS_MULTI_A_MAX_AGE`（默认 3600 s）内有过成功探测/测速记录的池内候选。从未成功、只有超时记录或测点过期的地址不下发（`0` 关闭年龄上限，回退为全池）。
+- `rebuild_hosts` 为每个已钉住域名写 hosts 多 A/AAAA：**当前钉住 IP 排第一**，其后按池优先级列出最近 `EDNS_MULTI_A_MAX_AGE`（默认 3600 s）内有过成功探测/测速记录的池内候选。从未成功、只有超时记录或测点过期的地址不下发（`0` 关闭年龄上限，回退为全池）。双栈时 IPv4 节点写 A、IPv6 节点（`域名@6`）写 AAAA；未激活的地址族不写 hosts。
 - `dnsmasq` 一次应答返回全部 A 记录，按查询轮转顺序（无优先级字段，轮转顺序不可控）——所以只把验证过的地址放进池。
 - hosts TTL=0，`kill -HUP $(pidof dnsmasq)` 生效；新增域名可能被旧缓存压住，校验失败时 `restart` 兜底。
 - 漂移检测按「期望集合 vs 实际集合」排序后比较（顺序不敏感）。`state` 与 hosts 不一致（被手改）立即重建；只是候选集合变化（新候选达标 / 过期）时节流到每 `EDNS_HOSTS_SYNC_INTERVAL`（默认 3600 s）重建一次，避免每轮候选进出都重写 hosts + HUP。
@@ -120,9 +122,10 @@ done
 `$EDNS_STATUS`（默认 `/tmp/edge-dns.status`）每行一个 JSON，前 5 个字段顺序固定，新增字段只追加在末尾：
 
 ```json
-{"h":"<域名>","st":"pinned|failing|unpinned|silent|offline","ip":"<当前地址>","n":<连续失败轮数>,"c":<本轮实探数>,"sc":<决策分>,"iv":<当前节拍秒>,"po":<池大小>,"v":<近1小时切换次数>,"ts":<时刻>,"ch":"low|neutral|high","cv":<变动分>}
+{"h":"<域名>","st":"pinned|failing|unpinned|silent|offline","ip":"<当前地址>","n":<连续失败轮数>,"c":<本轮实探数>,"sc":<决策分>,"iv":<当前节拍秒>,"po":<池大小>,"v":<近1小时切换次数>,"ts":<时刻>,"ch":"low|neutral|high","cv":<变动分>,"st6":"pinned|failing|unpinned","ip6":"<当前 IPv6 地址>","n6":<连续失败轮数>,"c6":<本轮实探数>,"sc6":<决策分>,"iv6":<当前节拍秒>,"po6":<池大小>,"v6":<近1小时切换次数>,"ts6":<时刻>,"ch6":"low|neutral|high","cv6":<变动分>}
 ```
 
+- 前 12 个字段（`h` 到 `cv`）是 IPv4 / 原有字段，顺序不可变；IPv6 字段统一追加在末尾（`st6`/`ip6`/`n6`/`c6`/`sc6`/`iv6`/`po6`/`v6`/`ts6`/`ch6`/`cv6`），语义与对应 IPv4 字段一致；无 IPv6 活动时 `st6` 为空、`ip6` 为空、数值字段为 0。
 - `sc`：当前地址决策分（0–100；负数表示该域名当前不评分）；
 - `iv`：该域名当前探测间隔；
 - `po`：池内地址数；
@@ -167,7 +170,9 @@ printf '%s\n' 'EDNS_CONF=/etc/wb-pin.conf' 'EDNS_STATE=/etc/wb-pin.state' \
   'EDNS_STATUS=/tmp/dns-pin.status' > /etc/edge-dns.env
 ```
 
-注意：`EDNS_STATUS` 若指向旧状态文件，面板无需改配置即可读到新数据；状态行里 `po` 是池大小、`v` 是近 1 小时切换次数。可调项全在 `scripts/edge-dns.env.example`，包含路径、池、节拍、探测超时、夜间静默与变动分参数。
+注意：`EDNS_STATUS` 若指向旧状态文件，面板无需改配置即可读到新数据；状态行里 `po` 是池大小、`v` 是近 1 小时切换次数，IPv6 字段追加在末尾。可调项全在 `scripts/edge-dns.env.example`（按“运维可调 / 内部与排障 / 离线测试桩”三栏列出全部 `EDNS_*` 变量，CI 校验示例与脚本变量集合一致）；`scripts/edge-dns.conf.example` 只给通用占位域名，不列现场清单。
+
+**配置自检**：`edge-dns.sh --check-config` 只读校验数值上下限、`POOL_MIN ≤ POOL_MAX`、`COOLDOWN_MIN ≤ MAX`、conf 是否存在及每行域名/URL/候选 IP 格式，打印生效参数并以非 0 退出码标出错误；设置未知的 `EDNS_*` 变量名时启动会记一条 `edge.unknown_env` 告警（不中断运行）。`--version` 打印模块标识，`-h/--help` 打印用法并以 0 退出；未知参数以 2 退出。
 
 ## 7. 验证
 
@@ -175,8 +180,10 @@ printf '%s\n' 'EDNS_CONF=/etc/wb-pin.conf' 'EDNS_STATE=/etc/wb-pin.state' \
 cat /tmp/edge-dns.status                 # 每行一个域名：st / ip / sc / iv / po / v / ch / cv / ts
 awk 'NF==2' /etc/edge-dns.hosts | sort  # 多 A：同一域名应有多行
 nslookup <域名> 127.0.0.1               # 返回当前钉住 IP + 近期验证候选（不是全池/坏 IP）
-tail -n 30 /tmp/edge-dns.log            # 评分、淘汰、切换、churn、DoH 记录
+tail -n 30 /tmp/edge-dns.log            # 评分、淘汰、切换、churn、DoH 记录（单行：时间 级别 event= 正文；满 256 KB 滚动为 .1）
 ```
+
+日志约定：文件日志 `/tmp/edge-dns.log` 每行 `YYYY-MM-DD HH:MM:SS <级别> event=<事件> <正文>`，超过 `EDNS_LOG_MAX_BYTES`（默认 262144 字节）滚动为 `.1`、最多保留两份；syslog 只在实跑时写（`EDNS_DRY=1` 干跑绝不写 syslog），格式 `event=<事件> level=<级别> ts=<epoch> <正文>`，级别为 `debug/info/notice/warn/err`；批量过程（`pool expand/prune/churn`、`probe cooldown`）为 `debug`，关键切换（`pinned`/`optimize`）为 `notice`，`ALL-FAIL`/空建池为 `warn`，缺配置为 `err`；`single ip stable` 与 `rnd` 熵源退化限频 3600 s 记一次。运行期按域记录文件在 `$EDNS_RUN/record/<节点键>`（IPv4 节点键为域名、IPv6 为 `域名@6`；`score` 段在文件末尾，评分行无前缀），重启即清。
 
 面板：`/monitor/` 的 DNS 钉住卡与详情页（`detail.html`）直接读取状态行；详情页「当前IP池大小」读 `po`，「IP更换」显示近 1 小时切换次数（`X 次/时`），`st=offline` 显示「无网」。
 
@@ -242,10 +249,10 @@ cron 与手动执行可能撞车：用 `mkdir` 锁。切换要"当前 IP 可用�
 
 | 类别 | 文件 | 介质 | 重启后 |
 |---|---|---|---|
-| 需跨重启保留 | `conf` / `state` / `hosts` / `pool` | `/etc`（overlay） | 保留 |
-| 一次性 | `status` / `log` / `lock` / `skip` / `fail` / `score` / `round` / `sched` / `iv` / `vol` / `churn` 等运行期文件 | `/tmp/edge-dns/`（tmpfs） | 清空 |
+| 需跨重启保留 | `conf` / `state` / `hosts` / `pool` / `stack` | `/etc`（overlay） | 保留 |
+| 一次性 | `status` / `log`（及 `.1`） / `lock` / `fail` / `record/`（一域一文件，含评分段） / `.loggate.*` 等运行期文件 | `/tmp/edge-dns/`（tmpfs） | 清空 |
 
-`/etc/edge-dns.env` 只改路径、不改介质：把 `state` 指到 `/etc/wb-pin.*` 仍在 overlay 上。别为了省写入把 `state` 迁到 `/tmp`——代价是重启后所有域名一起回落上游解析，直到下一轮探测。
+`stack` 是网络栈检测结果（`mode next_detect_ts fail_count`），放 overlay 才不会每次重启都重新探测。`/etc/edge-dns.env` 只改路径、不改介质：把 `state` 指到 `/etc/wb-pin.*` 仍在 overlay 上。别为了省写入把 `state` 迁到 `/tmp`——代价是重启后所有域名一起回落上游解析，直到下一轮探测。
 
 ## 9. 客户端侧三个隐形坑
 

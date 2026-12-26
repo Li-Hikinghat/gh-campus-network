@@ -7,10 +7,15 @@ API/GitHub tokens, private keys, ID-card numbers, local home paths,
 e-mail addresses and known personal device names.
 
 Usage:
-    python3 tools/privacy-audit.py [repo-root] [--quiet]
+    python3 tools/privacy-audit.py [repo-root] [--verbose|--quiet]
+
+Env:
+    PRIVACY_ROOT  仓库根目录（未给位置参数时生效，CI 可统一用环境变量指定）
 
 Exit code 1 when anything is found, so it can be used in CI.
-`--quiet` 只输出 文件:行号 + 词种，不回显匹配值 —— 公共仓库的 CI 日志必须用它。
+默认**不回显匹配到的真实值**（只输出 文件:行号 + 词种 + 打码后的行内容），
+公共仓库的 CI 日志不会因为命中而再泄一次；只有显式加 --verbose 才打印原始值。
+--quiet 仍被接受（与默认行为一致：只输出 文件:行号 + 词种）。
 Placeholders such as 10.x.x.x, aa:bb:cc:dd:ee:ff, <你的IP>, $PASSWORD,
 *** and $(cmd) are ignored.
 """
@@ -18,9 +23,13 @@ import os
 import re
 import sys
 
-QUIET = "--quiet" in sys.argv
+VERBOSE = "--verbose" in sys.argv
+QUIET = "--quiet" in sys.argv or not VERBOSE  # 默认不回显真实值
 _POS = [a for a in sys.argv[1:] if not a.startswith("--")]
-ROOT = _POS[0] if _POS else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = _POS[0] if _POS else (
+    os.environ.get("PRIVACY_ROOT")
+    or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 
 PATTERNS = {
     "手机号": re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
@@ -132,12 +141,13 @@ def main():
         return 0
 
     if QUIET:
-        # CI 用：public 仓库的构建日志是公开的，命中时**不能**回显匹配到的值，
-        # 否则等于换个地方再泄一次。只给 文件:行号 + 词种。
-        print("FOUND %d hit(s) in %d file(s)（--quiet：不回显匹配值）"
+        # 默认/CI：命中时**不能**回显匹配到的值，否则等于换个地方再泄一次。
+        # 只给 文件:行号 + 词种 + 打码后的行内容。
+        print("FOUND %d hit(s) in %d file(s)（默认不回显匹配值；--verbose 查看）"
               % (len(hits), len({h[0] for h in hits})))
-        for f, ln, label, _value, _line in sorted(hits):
-            print("  %s:%d [%s]" % (f, ln, label))
+        for f, ln, label, value, line in sorted(hits):
+            masked = line.replace(value, "***") if value else line
+            print("  %s:%d [%s] %s" % (f, ln, label, masked))
         return 1
 
     print("FOUND %d hit(s):\n" % len(hits))

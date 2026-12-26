@@ -2,12 +2,13 @@
 # 校园网自动认证 —— 一键安装（默认只安装，不切换出口）
 #
 # 用法:
-#   sh install.sh <账号> <密码> --vlan <楼栋VLAN> [--switch] [--iface eth0.2]
-#                 [--acname hhxy] [--acip 1.1.1.1] [--portal http://1.1.1.1:8888]
+#   sh install.sh <账号> <密码> --vlan <楼栋VLAN> [--switch] [--dry-run]
+#                 [--iface eth0.2] [--acname hhxy] [--acip 1.1.1.1] [--portal http://1.1.1.1:8888]
 #
 #   --vlan     必填。从门户跳转的 302 Location 里取（`vlan=` 后面那串四位数字），
 #              每栋楼不同，本文档不写具体值
 #   --switch   启动看门狗后试切校园口，验证失败则恢复切换前的路由设置
+#   --dry-run  只做只读检查并打印将要执行的步骤（凭据打码），不写任何文件/配置
 #   --acip     AC（网关）地址；不给就取 --portal 里的 IP，再退回 1.1.1.1
 #
 # 不带 --switch 时保留已有接口设置，新建接口不接收默认路由。
@@ -24,30 +25,37 @@ ACIP=1.1.1.1
 ACIP_SET=0
 VLAN=""
 PORTAL=http://1.1.1.1:8888
+DRY_RUN=0
 
 usage() {
-    sed -n '2,13p' "$0"
-    exit 1
+    sed -n '2,14p' "$0"
+    exit "${1:-0}"
+}
+
+require_value() { # require_value <option> <count-of-remaining-args>
+    [ "$2" -ge 2 ] || { echo "install.sh: $1 requires a value" >&2; usage 64; }
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --switch) SWITCH=1; shift ;;
-        --iface)  IFACE=$2; shift 2 ;;
-        --acname) ACNAME=$2; shift 2 ;;
-        --acip)   ACIP=$2; ACIP_SET=1; shift 2 ;;
-        --vlan)   VLAN=$2; shift 2 ;;
-        --portal) PORTAL=$2; shift 2 ;;
-        -h|--help) usage ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        --iface)  require_value "$1" $#; IFACE=$2; shift 2 ;;
+        --acname) require_value "$1" $#; ACNAME=$2; shift 2 ;;
+        --acip)   require_value "$1" $#; ACIP=$2; ACIP_SET=1; shift 2 ;;
+        --vlan)   require_value "$1" $#; VLAN=$2; shift 2 ;;
+        --portal) require_value "$1" $#; PORTAL=$2; shift 2 ;;
+        -h|--help) usage 0 ;;
+        -*) echo "install.sh: unknown option: $1" >&2; usage 64 ;;
         *) if [ -z "$USERID" ]; then USERID=$1
            elif [ -z "$PASSWD" ]; then PASSWD=$1
-           else usage; fi
+           else echo "install.sh: too many arguments" >&2; usage 64; fi
            shift ;;
     esac
 done
 
-[ -n "$USERID" ] && [ -n "$PASSWD" ] || usage
-[ -n "$VLAN" ] || { printf '\n!! 缺少 --vlan：从门户跳转的 302 Location 里取（vlan= 后面那串数字），每栋楼不同\n' >&2; exit 1; }
+{ [ -n "$USERID" ] && [ -n "$PASSWD" ]; } || { echo "install.sh: 缺少账号或密码" >&2; usage 64; }
+[ -n "$VLAN" ] || { printf '\n!! 缺少 --vlan：从门户跳转的 302 Location 里取（vlan= 后面那串数字），每栋楼不同\n' >&2; exit 64; }
 
 # 门户地址是唯一来源：--acip 显式给了就听它的，否则用 --portal 里的 IP。
 # （campus-drcom 与防火墙规则必须指向同一个 AC，否则要么认证失败、要么规则拦空）
@@ -62,7 +70,29 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TS=$(date +%s)
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
-die() { printf '\n!! %s\n' "$*" >&2; exit 1; }
+
+# 结构化安装摘要：每步一行 step=... status=... ts=...（不含账号明文/密码）
+# 干跑不写任何文件（摘要丢到 /dev/null），只有实跑才落 /tmp/campusnet-install-summary。
+if [ "$DRY_RUN" = 1 ]; then
+    SUMMARY=${INSTALL_SUMMARY:-/dev/null}
+else
+    SUMMARY=${INSTALL_SUMMARY:-/tmp/campusnet-install-summary}
+fi
+summary_step() { # summary_step <step> <status|ok|failed|skipped> [detail]
+    printf 'step=%s status=%s ts=%s %s\n' "$1" "$2" "$(date +%s)" "${3:-}" >> "$SUMMARY" 2>/dev/null
+}
+mask_id() {
+    mask_src=${1:-}
+    if [ -z "$mask_src" ]; then printf '(empty)'
+    else printf '%s***' "$(printf '%s' "$mask_src" | cut -c1)"; fi
+}
+die() {
+    printf '\n!! %s\n' "$*" >&2
+    summary_step failed failed "$*"
+    exit 1
+}
+: > "$SUMMARY" 2>/dev/null
+summary_step start ok "iface=${IFACE:-auto} vlan=$VLAN user=$(mask_id "$USERID") switch=$SWITCH dry_run=$DRY_RUN"
 
 say "环境检查"
 [ -f /etc/openwrt_release ] || die "这不是 OpenWrt 系统"
@@ -100,6 +130,23 @@ else
     NEW_CAMPUS=1
 fi
 [ -d "/sys/class/net/$IFACE" ] || die "接口 $IFACE 不存在，请核对校园口设备"
+summary_step env-check ok "iface=$IFACE campus=$( [ "$NEW_CAMPUS" = 1 ] && echo new || echo existing ) user=$(mask_id "$USERID") vlan=$VLAN acip=$ACIP acname=$ACNAME portal=$PORTAL"
+
+if [ "$DRY_RUN" = 1 ]; then
+    say "干跑（--dry-run）：只做只读检查，不修改任何文件/配置"
+    echo "  campus 接口: $IFACE（$([ "$NEW_CAMPUS" = 1 ] && echo 新建 || echo 保留现有)）"
+    echo "  凭据: user=$(mask_id "$USERID") password=***（写入 /etc/config/campus-drcom，0600）"
+    echo "  门户/AC: portal=$PORTAL acip=$ACIP acname=$ACNAME vlan=$VLAN"
+    echo "  将安装脚本到 /usr/libexec 与 /etc/init.d（campus-drcom、guardian-*）"
+    echo "  将写 wan-probe 探测地址（若 /etc/config/wan-probe 不存在）"
+    echo "  将设置 firewall.block_portal_lan（$ACIP:$PPORT REJECT）与 guardian_gate include"
+    echo "  将禁用空转服务开机自启（已装的）"
+    [ "$SWITCH" = 1 ] && echo "  将试切默认出口到 $IFACE（带看门狗，失败自动回滚）" || echo "  不切换默认出口"
+    echo "  将写 cron 看门狗条目: */5 * * * * /usr/libexec/net-guardian.sh check"
+    echo "  可选: scripts/firewall.dsh 封 Teredo 不在安装器内，手工步骤见 SKILL.md"
+    summary_step dry-run ok "no files changed"
+    exit 0
+fi
 
 say "备份 /etc/config/network"
 cp -p /etc/config/network "/etc/config/network.bak.$TS" || die "备份 network 失败"
@@ -107,6 +154,7 @@ cp -p /etc/config/network "/etc/config/network.bak.$TS" || die "备份 network �
 # 和"配置导出"一起走，所以副本也按凭据文件对待，确认没问题后删掉。
 chmod 600 "/etc/config/network.bak.$TS" || die "无法限制备份文件权限"
 echo "  -> /etc/config/network.bak.$TS（600，确认无误后删除）"
+summary_step backup ok "file=/etc/config/network.bak.$TS"
 
 say "安装脚本"
 install_script() {
@@ -127,6 +175,7 @@ for svc in guardian-gate guardian-check guardian-guard guardian-box; do
 done
 install_script portal-block.dsh /etc/portal-block.dsh
 install_script guardian-gate.dsh /etc/guardian-gate.dsh
+summary_step install-scripts ok "libexec=/usr/libexec init=/etc/init.d"
 
 say "迁移旧看护服务（四个看门狗已合并改名）"
 # 旧名服务和新名服务会抢同一份 ipset 许可、各写各的心跳文件，必须先停再删。
@@ -211,6 +260,7 @@ uci -q set firewall.guardian_gate.path='/etc/guardian-gate.dsh' &&
 uci -q set firewall.guardian_gate.enabled='1' &&
 uci -q set firewall.guardian_gate.reload='1' &&
 uci -q commit firewall || die "无法保存 LAN 阻断规则"
+summary_step gate-arm ok "include=/etc/guardian-gate.dsh"
 
 say "写入凭据（0600，明文）"
 touch /etc/config/campus-drcom
@@ -228,7 +278,8 @@ uci -q commit campus-drcom
 # commit 之后必须再设一次：uci 落盘是重写文件，权限可能被带回默认值。
 # 这就是"明明 chmod 过、审计还是报明文可读"的常见原因。
 chmod 600 /etc/config/campus-drcom
-echo "  user=$USERID  acip=$ACIP  acname=$ACNAME  vlan=$VLAN"
+echo "  user=$(mask_id "$USERID")  acip=$ACIP  acname=$ACNAME  vlan=$VLAN"
+summary_step credentials ok "user=$(mask_id "$USERID") file=/etc/config/campus-drcom"
 
 say "写探测地址（/etc/config/wan-probe，主 + 备）"
 # 探测地址只在这一处：出口看门狗 / campus-drcom / 黑匣子 / diag-log 都读它。
@@ -296,6 +347,7 @@ uci -q set firewall.portal_block.path='/etc/portal-block.dsh'
 uci -q set firewall.portal_block.reload='1'
 uci -q commit firewall || die "保存防火墙配置失败"
 echo "  LAN -> $ACIP:$PPORT  REJECT（独立于未认证时的全出口阻断）"
+summary_step portal-block ok "rule=block_portal_lan dest=$ACIP:$PPORT"
 
 say "关闭空转服务的开机自启"
 # 这些服务装了、也 enable 过，但开机拉起来立刻退出（或根本起不来）：
@@ -342,7 +394,7 @@ say "启动认证保活"
 /etc/init.d/campus-drcom enable >/dev/null 2>&1
 /etc/init.d/campus-drcom restart >/dev/null 2>&1
 sleep 8
-if pgrep -f campus-drcom.sh >/dev/null; then echo "  campus-drcom: running"; else echo "  campus-drcom: NOT running"; fi
+if pgrep -f campus-drcom.sh >/dev/null; then echo "  campus-drcom: running"; summary_step campus-drcom ok running; else echo "  campus-drcom: NOT running"; summary_step campus-drcom failed not_running; fi
 
 say "启动黑匣子（只读采样，不动网络）"
 # 只在出错时抓一次现场到 /overlay/guardian-box/last，平时不写盘；
@@ -447,12 +499,14 @@ if [ "$SWITCH" = 1 ]; then
     /etc/init.d/guardian-guard enable || die "看门狗自启设置失败"
     trap - EXIT HUP INT TERM
     echo "  切换成功，默认出口为 $IFACE"
+    summary_step route-switch ok "iface=$IFACE"
 else
     /etc/init.d/guardian-guard enable && /etc/init.d/guardian-guard restart || die "看门狗启动失败"
     sleep 3
     guard_running || die "看门狗未运行"
     check_gate
     echo "  未切换出口。若校园口不是默认出口，LAN 将保持阻断。"
+    summary_step route-switch skipped "no --switch"
 fi
 # 只解除安装暂停，不直接放行。两份许可必须从头取得。
 lg_revoke && rm -f "$LG_HOLD" || die "无法结束安装暂停，请检查 ipset 和临时目录"
@@ -467,3 +521,6 @@ echo "  日志: logread | grep -E 'campus-drcom|guardian-guard|guardian-gate'"
 echo "  网络配置备份: /etc/config/network.bak.$TS（手动回滚前请确认原线路仍可用）"
 echo "  查看认证和转发状态: sh /usr/libexec/net-guardian.sh gate status"
 echo "  未认证时只在面板可用时引导普通 HTTP 到 /monitor/，否则丢弃 LAN 外发。"
+echo "  可选加固: scripts/firewall.dsh（封 Teredo UDP 3544）不会自动装，手工步骤见 SKILL.md"
+echo "  安装摘要: $SUMMARY"
+summary_step complete ok "summary=$SUMMARY"

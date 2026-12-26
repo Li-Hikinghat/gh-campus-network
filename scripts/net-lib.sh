@@ -68,6 +68,118 @@ net_guard_mark() {
     printf '%s\n' "${mark:-normal}"
 }
 
+# ---------------- 统一日志 ----------------
+# 全项目统一一行一条写 syslog：
+#   event=<事件> level=<级别> ts=<epoch> <正文>
+# 只写 syslog 一个通道（交互终端直接运行时由这里顺手回显一行，均不重复记录）。
+# 级别统一用：debug / info / notice / warn / err（syslog 标准名）。
+net_log() { # net_log <tag> <level> <event> <message...>
+    net_log_tag=${1:-campusnet}
+    net_log_level=${2:-info}
+    net_log_event=${3:-event}
+    shift 3
+    case "$net_log_level" in
+        debug|info|notice|warn|err) ;;
+        warning) net_log_level=warn ;;
+        crit|alert|emerg) net_log_level=err ;;
+        *) net_log_level=info ;;
+    esac
+    net_log_line="event=${net_log_event} level=${net_log_level} ts=$(date +%s) $*"
+    logger -t "$net_log_tag" -p "user.${net_log_level}" "$net_log_line" 2>/dev/null
+    if [ -t 1 ]; then
+        printf '%s %s %s\n' "$(date '+%F %T')" "$net_log_tag" "$net_log_line"
+    fi
+    return 0
+}
+
+# 日志限频闸门：net_log_gate <状态文件> <当前状态> [间隔秒，默认 600]
+#   返回 0 = 现在该记；1 = 抑制。状态变化立即记，状态不变时每 interval 秒最多提醒一次。
+#   用来挡住"每轮循环都写同一句"的刷屏日志（禁用待机 / 等 IPv4 / 宵禁跳过 等）。
+net_log_gate() {
+    net_gate_file=${1:-}
+    net_gate_state=${2:-}
+    net_gate_interval=${3:-600}
+    [ -n "$net_gate_file" ] || return 0
+    net_gate_now=$(date +%s)
+    net_gate_prev=""
+    net_gate_prev_ts=0
+    if [ -f "$net_gate_file" ]; then
+        IFS=' ' read -r net_gate_prev net_gate_prev_ts < "$net_gate_file" 2>/dev/null
+    fi
+    net_is_integer "$net_gate_prev_ts" || net_gate_prev_ts=0
+    if [ "$net_gate_prev" != "$net_gate_state" ] ||
+       [ $((net_gate_now - net_gate_prev_ts)) -ge "$net_gate_interval" ]; then
+        printf '%s %s\n' "$net_gate_state" "$net_gate_now" > "$net_gate_file" 2>/dev/null
+        return 0
+    fi
+    return 1
+}
+
+# 布尔口径统一：1/true/yes/on/enabled 视为启用（大小写不敏感），其余视为未启用。
+net_enabled() {
+    case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in
+        1|true|yes|on|enabled) return 0 ;;
+    esac
+    return 1
+}
+
+# 账号脱敏：只留首字符，其余隐藏（用于安装摘要、日志；密码一律不打印）。
+net_mask_id() {
+    case "${1:-}" in
+        '') printf '%s\n' '(empty)' ;;
+        *) printf '%s***\n' "${1%"${1#?}"}" ;;
+    esac
+}
+
+# 凭据擦除：只隐藏账户名与密码（含等号、引号、URL 表单写法），vlan/acip/acname/gwmac 等拓扑字段保留。
+# 由 campus-drcom 留档与黑匣子快照共用；原地改写文本文件，无变化时不改。
+net_redact_creds() {
+    local redact_file=${1:-} redact_tmp
+    [ -s "$redact_file" ] || return 0
+    redact_tmp="$redact_file.redact.$$"
+    awk '
+    function value_end(line, pos,    ch, j, q) {
+        ch = substr(line, pos, 1)
+        if (ch == "\"" || ch == "'"'"'") {
+            q = ch; j = pos + 1
+            while (j <= length(line) && substr(line, j, 1) != q) j++
+            return (j <= length(line)) ? j + 1 : j
+        }
+        j = pos
+        while (j <= length(line) && index("&;\"'"'"'<> \t", substr(line, j, 1)) == 0) j++
+        return j
+    }
+    BEGIN {
+        nkeys = split("pass" "wd= " "pass" "word= " "pwd= userid= username= user= account=", keys, " ")
+    }
+    {
+        line = $0; low = tolower(line); pos = 1; out = ""
+        while (pos <= length(line)) {
+            best = 0; best_len = 0
+            for (k = 1; k <= nkeys; k++) {
+                p = index(substr(low, pos), keys[k])
+                if (p > 0 && (best == 0 || p < best || (p == best && length(keys[k]) > best_len))) {
+                    best = p; best_len = length(keys[k])
+                }
+            }
+            if (best == 0) { out = out substr(line, pos); break }
+            st = pos + best - 1
+            out = out substr(line, pos, st - pos) substr(line, st, best_len) "***"
+            pos = value_end(line, st + best_len)
+        }
+        print out
+    }' "$redact_file" > "$redact_tmp" 2>/dev/null && mv -f "$redact_tmp" "$redact_file" || {
+        rm -f "$redact_tmp"
+        # 无 awk 或改写失败时退回 sed，至少覆盖常见等号形式
+        sed -i -e 's/passwd=[^&"'"'"' ]*/passwd=***/g' \
+               -e 's/password=[^&"'"'"' ]*/password=***/g' \
+               -e 's/pwd=[^&"'"'"' ]*/pwd=***/g' \
+               -e 's/[Uu][Ss][Ee][Rr][Ii][Dd]=[^&"'"'"' ]*/userid=***/g' \
+               -e 's/[Uu][Ss][Ee][Rr][Nn][Aa][Mm][Ee]=[^&"'"'"' ]*/username=***/g' \
+               -e 's/[Uu][Ss][Ee][Rr]=[^&"'"'"' ]*/user=***/g' "$redact_file" 2>/dev/null
+    }
+}
+
 # ---------------- 心跳 ----------------
 
 # 写 epoch 秒心跳。进程看门狗靠"心跳年龄"区分"活着"和"活着但卡死"。

@@ -15,13 +15,13 @@ start_service() {
         i=0
         while [ $i -lt 30 ]; do
             if iwinfo ra0 info 2>/dev/null | grep -q "Mode: Master" && ifconfig ra0 down; then
-                logger -t wifi24off "2.4G AP ra0 brought down"
+                logger -t wifi24off -p user.notice "event=wifi24off.down level=notice ts=$(date +%s) 2.4G AP ra0 brought down"
                 exit 0
             fi
             i=$((i+1))
             sleep 2
         done
-        logger -t wifi24off "failed to bring down ra0 after 60s"
+        logger -t wifi24off -p user.err "event=wifi24off.failed level=err ts=$(date +%s) failed to bring down ra0 after 60s"
         exit 1
     '
     procd_close_instance

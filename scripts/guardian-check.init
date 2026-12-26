@@ -21,7 +21,7 @@ STOP=01
 start() {
     (
         sleep 75
-        logger -t guardian-check "boot check (75s after boot)"
+        logger -t guardian-check -p user.info "event=check.boot level=info ts=$(date +%s) boot check (75s after boot)"
         /usr/libexec/net-guardian.sh check
     ) &
 }

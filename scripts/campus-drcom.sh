@@ -23,8 +23,8 @@ AUTH_KEEP=5
 # 公共函数（网络信息 / 心跳 / 探测兜底）在 /usr/libexec/net-lib.sh，它顺带
 # source 了 wan-probe.sh：本脚本是探测的"读方"，周期检查复用出口看门狗的结果，
 # 只有登录后的确认和 once 模式才自己真探。
-. /usr/libexec/net-lib.sh || exit 1
-. /usr/libexec/lan-gate.sh || exit 1
+. /usr/libexec/net-lib.sh || { echo 'campus-drcom: 缺少 /usr/libexec/net-lib.sh' >&2; exit 1; }
+. /usr/libexec/lan-gate.sh || { echo 'campus-drcom: 缺少 /usr/libexec/lan-gate.sh' >&2; exit 1; }
 
 get() { uci -q get "$NAME.main.$1"; }
 
@@ -58,9 +58,13 @@ load_creds() {
     MAX_FAIL=$(get max_fail);      MAX_FAIL=${MAX_FAIL:-8}
 }
 
-log() {
-    logger -t "$NAME" "$*"
-    echo "$(date '+%F %T') $*"
+# 统一日志：event=<事件> level=<级别> ts=<epoch> 正文，只写 syslog 一个通道
+# （以前 logger + echo 双写，在 procd 下 stdout 又被收集一次，每条日志出现两遍）。
+log_event() { # log_event <level> <event> <message...>
+    local log_level=$1
+    local log_event_name=$2
+    shift 2
+    net_log "$NAME" "$log_level" "$log_event_name" "$*"
 }
 
 # ---- 凭据卫生（2026-12-13）-------------------------------------------------
@@ -108,13 +112,11 @@ post_config() {
     printf 'data-urlencode = "url=%s"\n'         "$(cfg_val "$RETURN_URL")"
 }
 
-# 留档时擦掉可能被门户回显的凭据字段（有的门户把登录表单原样回吐在错误页里）
+# 留档时擦掉凭据字段（门户错误页可能回显登录表单；账户名与密码都隐藏，拓扑字段保留）
 redact_secrets() {
     local _f=$1
     [ -s "$_f" ] || return 0
-    sed -i -e 's/passwd=[^&"'"'"' ]*/passwd=***/g' \
-           -e 's/password=[^&"'"'"' ]*/password=***/g' \
-           -e 's/pwd=[^&"'"'"' ]*/pwd=***/g' "$_f" 2>/dev/null
+    net_redact_creds "$_f"
 }
 
 # ---- 心跳（2026-12）------------------------------------------------------
@@ -221,7 +223,7 @@ keep_auth_evidence() {
     ls -1t "$dir"/auth-*.meta 2>/dev/null | tail -n +$((AUTH_KEEP + 1)) | while read -r f; do
         rm -f "${f%.meta}.body" "${f%.meta}.hdr" "$f" 2>/dev/null
     done
-    log "auth evidence kept: $base.meta (http=${http:-none} probe=${pr:-timeout})"
+    log_event info drcom.auth_evidence "auth evidence kept: $base.meta (http=${http:-none} probe=${pr:-timeout})"
 }
 
 # keep the portal reachable through the campus port, whatever the default route is
@@ -238,15 +240,15 @@ login() {
     lg_revoke || :  # 先撤销转发，再检查参数或尝试登录。登录脚本不签发放行许可。
     ip=$(net_iface_ipv4 "$IFACE")
     if [ -z "$ip" ]; then
-        log "no IPv4 on $IFACE yet, skip"
+        log_event warn drcom.no_ipv4 "no IPv4 on $IFACE yet, skip"
         return 1
     fi
     if [ -z "$USERID" ] || [ -z "$PASSWORD" ]; then
-        log "account/password empty in /etc/config/campus-drcom"
+        log_event err drcom.no_credentials "account/password empty in /etc/config/campus-drcom"
         return 1
     fi
     if [ -z "$VLAN" ]; then
-        log "vlan empty in /etc/config/campus-drcom (uci campus-drcom.main.vlan)，从门户 302 的 Location 里取，每栋楼不同"
+        log_event err drcom.no_vlan "vlan empty in /etc/config/campus-drcom (uci campus-drcom.main.vlan)，从门户 302 的 Location 里取，每栋楼不同"
         return 1
     fi
     mac=$(iface_mac)
@@ -256,7 +258,7 @@ login() {
     rm -f "$ck"
 
     if ! curl -s -m 10 -c "$ck" -o /dev/null "$PORTAL/webauth.do?$qs"; then
-        log "portal unreachable at $PORTAL"
+        log_event warn drcom.portal_unreachable "portal unreachable at $PORTAL"
         keep_auth_evidence "" "" portal-down
         return 1
     fi
@@ -268,28 +270,28 @@ login() {
     url_session="$PORTAL/webauth.do;JSESSIONID-BOSS-0=$sid?$qs"
     if [ -z "$sid" ]; then
         url_session="$PORTAL/webauth.do?$qs"
-        log "WARN: no JSESSIONID in cookie jar ($ck), posting to plain webauth.do"
+        log_event warn drcom.no_session "no JSESSIONID in cookie jar ($ck), posting to plain webauth.do"
     fi
 
     # 口令里若有换行，-K 配置会被切成两行、发出去的是半截表单。
     # 宁可明确失败，也不要把半个请求送到门户（那会记成"登录失败"污染退避）。
     if [ "$(printf '%s' "$PASSWORD" | wc -l)" -gt 0 ]; then
-        log "password contains a newline; refusing to build the login form"
+        log_event err drcom.bad_password "password contains a newline; refusing to build the login form"
         return 1
     fi
 
     code=$(post_config "$ip" "$mac" | curl -s -m 15 -b "$ck" -D /tmp/$NAME.hdr -o /tmp/$NAME.last \
         -w '%{http_code}' -K - "$url_session" 2>/dev/null)
 
-    log "login attempt: user=$(mask_id "$USERID") ip=$ip http=${code:-none}"
+    log_event info drcom.login_attempt "user=$(mask_id "$USERID") ip=$ip http=${code:-none}"
     sleep 3
     p=$(net_probe_force_code "$CHECK_URLS" 8)
     if [ "$p" = "204" ]; then
-        log "authenticated OK (probe 204)"
+        log_event notice drcom.auth_ok "authenticated OK (probe 204)"
         rm -f "/tmp/$NAME.hdr"
         return 0
     fi
-    log "still blocked after login (probe ${p:-timeout})"
+    log_event warn drcom.auth_blocked "still blocked after login (probe ${p:-timeout})"
     keep_auth_evidence "$code" "$p"
     return 1
 }
@@ -378,7 +380,9 @@ load_creds
 
 if [ "$1" = "once" ]; then
     if ! lock_take; then
-        log "once: another login is in progress, skip"
+        if net_log_gate "/tmp/$NAME.log-gate" lock-skip 300; then
+            log_event info drcom.once_lock "once: another login is in progress, skip"
+        fi
         exit 0
     fi
     # TERM 必须 exit：只放锁然后继续跑，procd 等 5 秒会发 SIGKILL，
@@ -387,7 +391,7 @@ if [ "$1" = "once" ]; then
     trap 'lock_drop' EXIT
     lg_revoke || :
     p=$(net_probe_force_code "$CHECK_URLS" 8)
-    log "once: probe ${p:-timeout}"
+    log_event info drcom.once_probe "probe ${p:-timeout}"
     login && exit 0
     exit 1
 fi
@@ -397,8 +401,8 @@ force=0
 backoff=$INTERVAL
 fails=0
 
-log "started: iface=$IFACE portal=$PORTAL acname=$ACNAME vlan=$VLAN interval=${INTERVAL}s"
-[ -n "$QUIET_START" ] && log "quiet hours: ${QUIET_START}-${QUIET_END} (no login attempts)"
+log_event notice drcom.started "started: iface=$IFACE portal=$PORTAL acname=$ACNAME vlan=$VLAN interval=${INTERVAL}s"
+[ -n "$QUIET_START" ] && log_event info drcom.quiet_config "quiet hours: ${QUIET_START}-${QUIET_END} (no login attempts)"
 net_write_heartbeat "$HB"
 
 while :; do
@@ -406,9 +410,11 @@ while :; do
     load_creds
     net_write_heartbeat "$HB"
 
-    if [ "$ENABLED" != "1" ]; then
+    if ! net_enabled "$ENABLED"; then
         lg_revoke || :
-        log "disabled in config, idling"
+        if net_log_gate "/tmp/$NAME.log-gate" disabled 600; then
+            log_event info drcom.disabled "disabled in config, idling"
+        fi
         nap 60
         continue
     fi
@@ -416,7 +422,9 @@ while :; do
     # 接口还没拿到地址（刚开机 / 刚换桥）时，短等重试，不要当成认证失败去退避
     if [ -z "$(net_iface_ipv4 "$IFACE")" ]; then
         lg_revoke || :
-        log "waiting for IPv4 on $IFACE (link not ready yet)"
+        if net_log_gate "/tmp/$NAME.log-gate" waiting-ipv4 600; then
+            log_event info drcom.waiting_ipv4 "waiting for IPv4 on $IFACE (link not ready yet)"
+        fi
         nap 10
         continue
     fi
@@ -432,16 +440,20 @@ while :; do
     lg_revoke || :
     # 宵禁时段：只探测，不登录。校区恢复后下一轮就会正常认证。
     if [ "$force" = "0" ] && in_quiet_hours; then
-        log "quiet hours ${QUIET_START}-${QUIET_END}, skip login (probe ${p:-timeout})"
+        if net_log_gate "/tmp/$NAME.log-gate" quiet 600; then
+            log_event info drcom.quiet_skip "quiet hours ${QUIET_START}-${QUIET_END}, skip login (probe ${p:-timeout})"
+        fi
         nap 300
         continue
     fi
 
-    [ "$force" = "1" ] && log "forced login (probe ${p:-timeout})"
+    [ "$force" = "1" ] && log_event info drcom.force_login "forced login (probe ${p:-timeout})"
     # 拿不到锁说明出口看门狗拉起的 `once` 正在登录：跳过本轮，
     # 不计失败、不动退避（那不是"登录失败"，是"没轮到"）。
     if ! lock_take; then
-        log "login skipped: another login is in progress (lock $LOCK)"
+        if net_log_gate "/tmp/$NAME.log-gate" lock-skip 300; then
+            log_event info drcom.lock_skip "login skipped: another login is in progress (lock $LOCK)"
+        fi
         [ "$backoff" -lt "$INTERVAL" ] && backoff=$INTERVAL
         force=0
         nap "$backoff"
@@ -458,7 +470,7 @@ while :; do
         if [ "$fails" -ge "$MAX_FAIL" ]; then
             backoff=1800
         fi
-        log "next retry in ${backoff}s (consecutive failures: $fails)"
+        log_event info drcom.retry "next retry in ${backoff}s (consecutive failures: $fails)"
     fi
     # 失败计数给面板看（/tmp 是 tmpfs，重启归零正合适）。
     # 用途：连续失败是"口令被改 / 被门户风控"的第一现象，比"未认证"具体得多。

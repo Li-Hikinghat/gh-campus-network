@@ -68,6 +68,10 @@ fi
 
 # 存在 = 已标记异常；内容 degraded 或 curfew（纯标记，不影响路由）
 GUARD_STATE=$NET_GUARD_STATE
+# lg_can_auth 被挡住的原因（install-hold / auth-lock / disabled / offload）；
+# 不存在 = 许可链路畅通。面板与日志靠它回答"看门狗为什么没在工作"。
+GUARD_BLOCK_FILE=/tmp/guardian-guard.blocked
+guard_last_block=""
 # 心跳：每轮无条件刷新，进程看门狗靠它区分"活着"和"活着但卡死"
 GUARD_HEARTBEAT=/tmp/guardian-guard.hb
 # 宵禁标记的写入时刻（uptime 秒）。只用来算保留期，按 uptime 算不受校时影响。
@@ -98,18 +102,31 @@ guard_uplink=""
 guard_probe_code=""
 guard_revoke_epoch=""
 
-guard_log() { logger -t guardian-guard "$*"; }
+# 统一日志级别：debug / info / notice / warn / err；事件名形如 guard.xxx / gate.xxx / box.xxx
+guard_log() { # guard_log <level> <event> <message...>
+    local guard_log_level=$1 guard_log_event=$2
+    shift 2
+    net_log guardian-guard "$guard_log_level" "$guard_log_event" "$*"
+}
 
 # 按状态取下一个间隔：已标异常慢、有失败未标异常紧、其余稳态。
 # 拿不到熵就退稳态下限，**绝不退回 $RANDOM / srand(时间)**——那种"随机"是周期序列。
 guard_next_gap() {
-    local gap_min=$GUARD_OK_MIN gap_max=$GUARD_OK_MAX
+    local gap_min=$GUARD_OK_MIN gap_max=$GUARD_OK_MAX gap_value
     if [ "$guard_marked" = 1 ]; then
         gap_min=$GUARD_DEG_MIN; gap_max=$GUARD_DEG_MAX
     elif [ "$guard_dead" -gt 0 ]; then
         gap_min=$GUARD_FAST_MIN; gap_max=$GUARD_FAST_MAX
     fi
-    net_random_gap "$gap_min" "$gap_max" "$GUARD_OK_MIN"
+    if gap_value=$(net_random_range "$gap_min" "$gap_max" 2>/dev/null); then
+        printf '%s\n' "$gap_value"
+        return 0
+    fi
+    # 熵源不可用：回落固定间隔，并限频记一条告警（不能悄悄退化成精确节拍）
+    if net_log_gate /tmp/guardian-guard.rnd-gate fallback 3600; then
+        guard_log warn guard.random_fallback "entropy source unavailable, falling back to fixed ${gap_min}s interval"
+    fi
+    printf '%s\n' "$gap_min"
 }
 
 # 门户是否还应答：一次 HTTP 请求，拿到任何状态码就算活着。
@@ -186,11 +203,11 @@ guard_mark_failure() {
         printf '%s\n' "$word" > "$GUARD_STATE"
         if [ "$word" = curfew ]; then
             net_uptime_seconds > "$GUARD_CURFEW_STAMP"
-            guard_log "CURFEW: portal still answers but uplink does not (probe=${probe_code:-timeout}); re-login cannot fix this, keep probing"
+            guard_log warn guard.curfew "CURFEW: portal still answers but uplink does not (probe=${probe_code:-timeout}); re-login cannot fix this, keep probing"
         else
             rm -f "$GUARD_CURFEW_STAMP"
             # 只标记，不动路由。真断了也修不了，如实说清楚，别再自己制造断网。
-            guard_log "DEGRADED: campus uplink unreachable (probe=${probe_code:-timeout}); routes untouched, keep probing"
+            guard_log warn guard.degraded "DEGRADED: campus uplink unreachable (probe=${probe_code:-timeout}); routes untouched, keep probing"
         fi
         return 0
     fi
@@ -220,12 +237,13 @@ guard_attempt_auth() {
     now_epoch=$(date +%s)
     [ $((now_epoch - guard_last_auth)) -lt "$GUARD_AUTH_COOLDOWN" ] && return
     guard_last_auth=$now_epoch
-    guard_log "campus line alive but blocked -> asking keeper to authenticate"
+    guard_log info guard.nudge_auth "campus line alive but blocked -> asking keeper to authenticate"
     /usr/libexec/campus-drcom.sh once >/dev/null 2>&1
 }
 
 guard_main() {
-    . /usr/libexec/lan-gate.sh || exit 1
+    . /usr/libexec/lan-gate.sh || { echo 'guardian-guard: 缺少 /usr/libexec/lan-gate.sh' >&2; exit 1; }
+    rm -f "$GUARD_BLOCK_FILE"
     lg_revoke || :
     trap 'lg_revoke' EXIT
     trap 'exit 0' HUP INT TERM
@@ -239,7 +257,7 @@ guard_main() {
     [ -n "$GUARD_PORTAL_URL" ] || GUARD_PORTAL_URL=http://1.1.1.1:8888
     GUARD_PORTAL_URL=${GUARD_PORTAL_URL%/}/
 
-    guard_log "started on $(lg_device campus) (gap ${GUARD_OK_MIN}-${GUARD_OK_MAX}s random, ${GUARD_FAST_MIN}-${GUARD_FAST_MAX}s while failing, ${GUARD_DEG_MIN}-${GUARD_DEG_MAX}s when degraded; ${GUARD_DEAD_LIMIT} strikes -> DEGRADED or CURFEW, route changes disabled)"
+    guard_log notice guard.started "started on $(lg_device campus) (gap ${GUARD_OK_MIN}-${GUARD_OK_MAX}s random, ${GUARD_FAST_MIN}-${GUARD_FAST_MAX}s while failing, ${GUARD_DEG_MIN}-${GUARD_DEG_MAX}s when degraded; ${GUARD_DEAD_LIMIT} strikes -> DEGRADED or CURFEW, route changes disabled)"
     if [ -f "$GUARD_STATE" ]; then
         guard_marked=1
         guard_mark_word=$(tr -d '\r\n' < "$GUARD_STATE" 2>/dev/null)
@@ -247,7 +265,7 @@ guard_main() {
             curfew|degraded) ;;
             *) guard_mark_word=degraded ;;
         esac
-        guard_log "started in marked state ($guard_mark_word, stale $GUARD_STATE from before restart), will keep probing"
+        guard_log notice guard.resume_marked "started in marked state ($guard_mark_word, stale $GUARD_STATE from before restart), will keep probing"
     fi
 
     while :; do
@@ -256,9 +274,28 @@ guard_main() {
         # 首次失败就撤销转发许可。连续三次只用于诊断标记。
         guard_probe_campus
 
+        if [ "$guard_probe_code" != blocked ] && [ -n "$guard_last_block" ]; then
+            guard_log info guard.unblocked "auth permit path unblocked (was $guard_last_block)"
+            guard_last_block=""
+            rm -f "$GUARD_BLOCK_FILE"
+        fi
+
         case "$guard_probe_code" in
             blocked)
                 # 安装、登录中或配置禁用，不把本地暂停误报成断线。
+                # 但"为什么不工作"必须留痕：原因变化时写状态文件 + 记一条日志。
+                lg_auth_block_reason || :
+                if [ "$LG_AUTH_REASON" != "$guard_last_block" ]; then
+                    guard_last_block=$LG_AUTH_REASON
+                    printf '%s\n' "$guard_last_block" > "$GUARD_BLOCK_FILE" 2>/dev/null
+                    case "$guard_last_block" in
+                        install-hold) guard_log info guard.blocked "install hold active; waiting for installer to finish" ;;
+                        auth-lock)    guard_log info guard.blocked "login lock held by campus-drcom; waiting" ;;
+                        disabled)     guard_log warn guard.blocked "disabled in config (campus-drcom.main.enabled); watchdog idling" ;;
+                        offload)      guard_log warn guard.blocked "flow offload/HNAT enabled; refusing to issue auth permit" ;;
+                        *)            guard_log info guard.blocked "blocked ($guard_last_block)" ;;
+                    esac
+                fi
                 sleep 3
                 continue
                 ;;
@@ -266,7 +303,7 @@ guard_main() {
                 guard_dead=0
                 if [ "$guard_marked" = 1 ]; then
                     guard_clear_mark
-                    guard_log "RECOVERED: campus uplink answers again (probe 204)"
+                    guard_log notice guard.recovered "RECOVERED: campus uplink answers again (probe 204)"
                 fi
                 ;;
             302|200)
@@ -280,7 +317,7 @@ guard_main() {
                         :
                     else
                         guard_clear_mark
-                        guard_log "RECOVERED: line answers (probe $guard_probe_code), portal blocks again -> nudge keeper"
+                        guard_log notice guard.recovered "RECOVERED: line answers (probe $guard_probe_code), portal blocks again -> nudge keeper"
                         guard_attempt_auth
                     fi
                 fi
@@ -288,7 +325,7 @@ guard_main() {
             *)
                 guard_dead=$((guard_dead + 1))
                 [ "$guard_dead" -le "$GUARD_DEAD_LIMIT" ] && \
-                    guard_log "probe=${guard_probe_code:-timeout} strike $guard_dead/$GUARD_DEAD_LIMIT"
+                    guard_log info guard.strike "probe=${guard_probe_code:-timeout} strike $guard_dead/$GUARD_DEAD_LIMIT"
                 if [ "$guard_dead" -ge "$GUARD_DEAD_LIMIT" ]; then
                     guard_mark_failure "${guard_uplink%% *}" "$guard_probe_code"
                 fi
@@ -331,7 +368,11 @@ gate_verify_output=0
 gate_verify_tproxy=0
 gate_verify_port=0
 
-gate_log() { logger -t "$GATE_TAG" "$*"; }
+gate_log() { # gate_log <level> <event> <message...>
+    local gate_log_level=$1 gate_log_event=$2
+    shift 2
+    net_log "$GATE_TAG" "$gate_log_level" "$gate_log_event" "$*"
+}
 
 # 端口是否在 LISTEN。优先 /proc（不起子进程），netstat 兜底。
 # /proc/net/tcp 格式：sl local_address rem_address st ...
@@ -487,7 +528,7 @@ gate_evaluate() {
     if ! lg_check && ! lg_arm; then
         lg_revoke || :
         gate_report_state error '无法确认 LAN 阻断规则，请断开校园出口并检查防火墙'
-        gate_log "$(gate_reason_of)"
+        gate_log err gate.rules_missing "$(gate_reason_of)"
         echo 0
         return
     fi
@@ -513,7 +554,7 @@ gate_evaluate() {
         ua3f_age=$(gate_proc_age "$(pidof ua3f 2>/dev/null | awk '{print $1}')")
         if { [ -z "$ua3f_age" ] || [ "$ua3f_age" -ge 20 ]; } &&
            gate_restore_guard_ok && gate_snapshot_restore; then
-            gate_log "UA3F 的 mangle 链不见了（进程已运行 ${ua3f_age:-?}s）-> 已按 $GATE_SNAP 重放恢复"
+            gate_log warn gate.mangle_restored "UA3F 的 mangle 链不见了（进程已运行 ${ua3f_age:-?}s）-> 已按 $GATE_SNAP 重放恢复"
             gate_verify
         fi
     fi
@@ -551,7 +592,7 @@ gate_main() {
     local lock_pid previous_result last_func_epoch now_epoch run_func_check
     local evaluate_result gate_reason boot_uptime next_interval
 
-    . /usr/libexec/lan-gate.sh || exit 1
+    . /usr/libexec/lan-gate.sh || { echo 'guardian-gate: 缺少 /usr/libexec/lan-gate.sh' >&2; exit 1; }
 
     case "${1:-run}" in
     arm)
@@ -594,7 +635,7 @@ gate_main() {
         lock_pid=$(cat "$GATE_LOCK/pid" 2>/dev/null)
         case "$lock_pid" in ''|*[!0-9]*) lock_pid=0 ;; esac
         if [ "$lock_pid" -gt 0 ] && [ "$lock_pid" != "$$" ] && [ -d "/proc/$lock_pid" ]; then
-            gate_log "another instance (pid $lock_pid) is running, exit"
+            gate_log info gate.duplicate_instance "another instance (pid $lock_pid) is running, exit"
             exit 0
         fi
         rm -rf "$GATE_LOCK" 2>/dev/null
@@ -607,7 +648,7 @@ gate_main() {
 
     previous_result=""
     last_func_epoch=0
-    gate_log "started: lan=$(lg_device lan) port=$GATE_PORT interval=${GATE_INTERVAL}s (fail-closed)"
+    gate_log notice gate.started "started: lan=$(lg_device lan) port=$GATE_PORT interval=${GATE_INTERVAL}s (fail-closed)"
 
     while :; do
         net_write_heartbeat "$GATE_HEARTBEAT"
@@ -625,10 +666,10 @@ gate_main() {
         if [ "$evaluate_result" != "$previous_result" ]; then
             gate_reason=$(gate_reason_of)
             if [ "$evaluate_result" = "1" ]; then
-                gate_log "GATE OPEN：校园口在线，处理许可有效 -> $gate_reason"
+                gate_log notice gate.open "GATE OPEN：校园口在线，处理许可有效 -> $gate_reason"
             else
-                gate_log "GATE CLOSED：$gate_reason"
-                gate_log "  认证与探测走 OUTPUT，不受影响；每 ${GATE_INTERVAL}s 重证一次，恢复后自动开闸"
+                # 一行一条：原因写在同一行里，状态文件里的换行也压成空格
+                gate_log warn gate.closed "GATE CLOSED：$(printf '%s' "$gate_reason" | tr '\n' ' ')（认证与探测走 OUTPUT 不受影响；每 ${GATE_INTERVAL}s 重证一次，恢复后自动开闸）"
             fi
             previous_result=$evaluate_result
         fi
@@ -688,7 +729,11 @@ BOX_QUOTA_PCT=2
 # 就在 /etc/guardian-box.conf 里写 ARCHIVE_BASE=/mnt/disk/share，日志才看得见。
 BOX_ARCHIVE_BASE=""
 
-box_log() { logger -t guardian-box "$*"; }
+box_log() { # box_log <level> <event> <message...>
+    local box_log_level=$1 box_log_event=$2
+    shift 2
+    net_log guardian-box "$box_log_level" "$box_log_event" "$*"
+}
 
 # 已留档的认证失败现场份数（两个目录都算）
 box_auth_count() {
@@ -725,7 +770,7 @@ box_archive_target() {
             base_mountpoint=$(df -P "$BOX_ARCHIVE_BASE" 2>/dev/null | awk 'NR==2{print $6}')
             root_mountpoint=$(df -P / 2>/dev/null | awk 'NR==2{print $6}')
             if [ -n "$base_mountpoint" ] && [ "$base_mountpoint" = "$root_mountpoint" ]; then
-                box_log "ARCHIVE: $BOX_ARCHIVE_BASE 与 / 同文件系统（盘没挂上？），本次不归档"
+                box_log warn box.archive_same_fs "ARCHIVE: $BOX_ARCHIVE_BASE 与 / 同文件系统（盘没挂上？），本次不归档"
                 return 1
             fi
             set -- $(df -P -k "$BOX_ARCHIVE_BASE" 2>/dev/null | awk 'NR==2{print $2, $4}')
@@ -751,7 +796,7 @@ box_enforce_quota() {
     used_kb=$(du -sk "$archive_dir" 2>/dev/null | awk '{print $1}')
     used_kb=${used_kb:-0}
     [ "$used_kb" -le "$quota_kb" ] && return 0
-    box_log "QUOTA: $archive_dir ${used_kb}KB > ${quota_kb}KB, pruning oldest"
+    box_log notice box.quota_prune "QUOTA: $archive_dir ${used_kb}KB > ${quota_kb}KB, pruning oldest"
     # 这里以前是 `while [ used -gt quota ]` + 静默 `rm -f`：
     # rm 一旦失败（只读挂载、文件被占、盘掉线），used 每轮都不变、old 每轮都是同一个，
     # 就是一个真正的死循环；看门狗 420s 后把它重启，重启后照样卡。
@@ -763,15 +808,15 @@ box_enforce_quota() {
         [ -z "$oldest_name" ] && break
         delete_count=$((delete_count + 1))
         if [ "$delete_count" -gt 200 ]; then
-            box_log "QUOTA: gave up after 200 deletes, ${used_kb}KB still > ${quota_kb}KB"
+            box_log warn box.quota_stuck "QUOTA: gave up after 200 deletes, ${used_kb}KB still > ${quota_kb}KB"
             break
         fi
         used_before=$used_kb
-        rm -f "$archive_dir/$oldest_name" 2>/dev/null || box_log "QUOTA: rm failed: $oldest_name"
+        rm -f "$archive_dir/$oldest_name" 2>/dev/null || box_log warn box.quota_rm_failed "QUOTA: rm failed: $oldest_name"
         used_kb=$(du -sk "$archive_dir" 2>/dev/null | awk '{print $1}')
         used_kb=${used_kb:-0}
         if [ "$used_kb" -ge "$used_before" ]; then
-            box_log "QUOTA: $oldest_name not removable (${used_before}KB -> ${used_kb}KB), stop pruning"
+            box_log warn box.quota_stuck "QUOTA: $oldest_name not removable (${used_before}KB -> ${used_kb}KB), stop pruning"
             break
         fi
     done
@@ -782,13 +827,13 @@ box_archive() (
     archive_reason=$1
     set -- $(box_archive_target)
     if [ -z "${1:-}" ]; then
-        box_log "ARCHIVE SKIPPED: 没有可用的归档盘（本地那份在 $BOX_LAST，仍然可查）"
+        box_log info box.archive_skipped "ARCHIVE SKIPPED: 没有可用的归档盘（本地那份在 $BOX_LAST，仍然可查）"
         exit 1
     fi
     archive_dir="$1/$BOX_ARCHIVE_DIR_NAME"
     total_kb=$2
     box_archive_failed() {
-        box_log "ARCHIVE FAILED ($1): $archive_reason"
+        box_log warn box.archive_failed "ARCHIVE FAILED ($1): $archive_reason"
         exit 1
     }
     mkdir -p "$archive_dir" && [ -w "$archive_dir" ] || box_archive_failed "目录不可写"
@@ -832,7 +877,7 @@ box_archive() (
     mv "$archive_tmp" "$archive_path" || box_archive_failed "发布归档"
     [ ! -d "$archive_dir/latest.txt" ] && mv "$summary_path" "$archive_dir/latest.txt" ||
         box_archive_failed "归档已保存为 $archive_name，发布摘要失败"
-    box_log "ARCHIVED $archive_reason -> $archive_path ($archive_bytes bytes)"
+    box_log info box.archived "ARCHIVED $archive_reason -> $archive_path ($archive_bytes bytes)"
     box_enforce_quota "$archive_dir" "$total_kb" "$archive_name"
 )
 
@@ -848,10 +893,9 @@ box_scrub_dir() {
                      "$scrub_target"/syslog.tail "$scrub_target"/auth.tail \
                      "$scrub_target"/auth/*.body "$scrub_target"/auth/*.hdr; do
         [ -s "$scrub_file" ] || continue
-        sed -i -e 's/passwd=[^&"'"'"' ]*/passwd=***/g' \
-               -e 's/password=[^&"'"'"' ]*/password=***/g' \
-               -e 's/pwd=[^&"'"'"' ]*/pwd=***/g' \
-               -e 's/JSESSIONID[=:][^;"'"'"' ]*/JSESSIONID=***/g' "$scrub_file" 2>/dev/null || return 1
+        # 账户名与密码统一交给 net_redact_creds；本处只额外擦 JSESSIONID 会话号。
+        net_redact_creds "$scrub_file" || return 1
+        sed -i -e 's/JSESSIONID[=:][^;"'"'"' ]*/JSESSIONID=***/g' "$scrub_file" 2>/dev/null || return 1
     done
     return 0
 }
@@ -922,23 +966,23 @@ box_snapshot() {
 
     if [ ! -s "$snapshot_tmp/meta.txt" ] || ! box_scrub_dir "$snapshot_tmp"; then
         rm -rf "$snapshot_tmp"
-        box_log "SNAPSHOT FAILED: 无法生成或脱敏快照"
+        box_log err box.snapshot_failed "SNAPSHOT FAILED: 无法生成或脱敏快照"
         return 1
     fi
     # 本地落盘失败时不能把上一次的现场当成这次的归档。
     previous_dir="$BOX_DIR/.prev.$$"
     if [ -d "$BOX_LAST" ] && ! mv "$BOX_LAST" "$previous_dir"; then
         rm -rf "$snapshot_tmp"
-        box_log "SNAPSHOT FAILED: 无法移开旧快照"
+        box_log err box.snapshot_failed "SNAPSHOT FAILED: 无法移开旧快照"
         return 1
     fi
     if ! mv "$snapshot_tmp" "$BOX_LAST"; then
         [ ! -d "$previous_dir" ] || mv "$previous_dir" "$BOX_LAST"
-        box_log "SNAPSHOT FAILED: 无法发布快照"
+        box_log err box.snapshot_failed "SNAPSHOT FAILED: 无法发布快照"
         return 1
     fi
     rm -rf "$previous_dir"
-    box_log "SNAPSHOT $snapshot_reason -> $BOX_LAST"
+    box_log notice box.snapshot "SNAPSHOT $snapshot_reason -> $BOX_LAST"
 
     # 大盘存在则追加一份压缩归档（本地那份照样覆盖，不占地方）
     box_archive "$snapshot_reason"
@@ -958,9 +1002,9 @@ box_run_loop() {
         set -- $target_line
         target_total_kb=${2:-0}
         target_free_kb=${3:-0}
-        box_log "started; archive base=$1 ($((target_total_kb / 1024 / 1024))G total, $((target_free_kb / 1024 / 1024))G free)"
+        box_log notice box.started "started; archive base=$1 ($((target_total_kb / 1024 / 1024))G total, $((target_free_kb / 1024 / 1024))G free)"
     else
-        box_log "started; no archive target, local overwrite only"
+        box_log notice box.started "started; no archive target, local overwrite only"
     fi
 
     while :; do
@@ -1019,7 +1063,10 @@ box_run_loop() {
 
             # 优雅拉起：仅在显式开启且进程确实消失时动作
             if [ "$ua3f_state" = down ] && [ -f "$BOX_HEAL_FLAG" ]; then
-                box_log "HEAL: ua3f down, restarting"
+                # 拉起动作每轮检查都做；日志按限频只留一行，避免每 60s 刷同一条
+                if net_log_gate "/tmp/guardian-box.heal-gate" heal 600; then
+                    box_log warn box.heal "HEAL: ua3f down, restarting"
+                fi
                 /etc/init.d/ua3f restart >/dev/null 2>&1
             fi
 
@@ -1079,7 +1126,7 @@ box_main() {
     # 升级兼容：旧版 wb-blackbox 的配置键没有角色前缀，这里一次性映射，
     # 避免升级后旧配置静默失效。安装脚本会把键名改过来，这里只兜手动升级。
     if [ -n "${ARCHIVE_BASE:-}${INTERVAL:-}${TAIL_LINES:-}${WARMUP:-}${SNAP_COOLDOWN:-}${MIN_DISK_KB:-}${QUOTA_PCT:-}${HEAL_FLAG:-}" ]; then
-        box_log "配置里还有旧键名（wb-blackbox 时代），本次按旧值生效；请改成 BOX_* 或重跑安装脚本"
+        box_log warn box.legacy_config "配置里还有旧键名（wb-blackbox 时代），本次按旧值生效；请改成 BOX_* 或重跑安装脚本"
     fi
     BOX_ARCHIVE_BASE=${BOX_ARCHIVE_BASE:-${ARCHIVE_BASE:-}}
     BOX_INTERVAL=${BOX_INTERVAL:-${INTERVAL:-60}}
@@ -1123,8 +1170,10 @@ campus-drcom /tmp/campus-drcom.hb 120
 guardian-gate /tmp/guardian-gate.hb 180
 monitor /tmp/monitor.json 60'
 
-check_say() {
-    [ "$CHECK_READ_ONLY" = 1 ] || logger -t "$CHECK_TAG" "$*"
+check_say() { # check_say <level> <event> <message...>
+    local check_log_level=$1 check_log_event=$2
+    shift 2
+    [ "$CHECK_READ_ONLY" = 1 ] || net_log "$CHECK_TAG" "$check_log_level" "$check_log_event" "$*"
     [ "$CHECK_VERBOSE" = 0 ] || printf '%s\n' "$*"
 }
 
@@ -1148,23 +1197,23 @@ check_recover() {
     last_uptime=$(cat "$stamp_file" 2>/dev/null)
     if check_is_number "$last_uptime" && [ "$last_uptime" -le "$check_uptime" ] &&
        [ $((check_uptime - last_uptime)) -lt "$CHECK_RESTART_GAP" ]; then
-        check_say "$key 仍异常（$reason），$((check_uptime - last_uptime))s 前已恢复过，跳过"
+        check_say info check.cooldown "$key 仍异常（$reason），$((check_uptime - last_uptime))s 前已恢复过，跳过"
         return 0
     fi
     if [ "$CHECK_READ_ONLY" = 1 ]; then
-        check_say "$key 需要 $action（$reason），仅检查"
+        check_say info check.readonly "$key 需要 $action（$reason），仅检查"
         return 0
     fi
-    check_say "$action $key：$reason"
+    check_say notice check.recover "$action $key：$reason"
     # jump 用 procd reload 重新提交实例定义，不走会清空闸门状态的 stop_service。
     /etc/init.d/"$check_service_name" "$action" </dev/null >/dev/null 2>&1
     return_code=$?
     if [ "$return_code" -ne 0 ]; then
-        check_say "$key $action 失败（rc=$return_code），下轮重试"
+        check_say err check.recover_failed "$key $action 失败（rc=$return_code），下轮重试"
         return 0
     fi
     if ! check_load_service || [ "$(check_field "$check_instance" running)" != true ]; then
-        check_say "$key 未确认运行，下轮重试"
+        check_say warn check.recover_unconfirmed "$key 未确认运行，下轮重试"
         return 0
     fi
     printf '%s\n' "$check_uptime" > "$stamp_file"
@@ -1224,15 +1273,17 @@ check_one() {
     local check_instance=instance1 check_service_json check_pid
     local running_flag age_value miss_file miss_count enabled_value
     case "$check_service_name" in ''|*[!a-zA-Z0-9_.-]*) return 0 ;; esac
-    check_is_number "$check_max_age" || { check_say "$check_service_name 心跳阈值无效"; return 0; }
+    check_is_number "$check_max_age" || { check_say warn check.bad_config "$check_service_name 心跳阈值无效"; return 0; }
     ls /etc/rc.d/S[0-9][0-9]"$check_service_name" >/dev/null 2>&1 || return 0
     case "$check_service_name" in
         campus-drcom)
             enabled_value=$(uci -q get campus-drcom.main.enabled 2>/dev/null)
-            case "$enabled_value" in 0|off|false|no|disabled) return 0 ;; esac ;;
+            if [ -n "$enabled_value" ] && ! net_enabled "$enabled_value"; then
+                return 0
+            fi ;;
         monitor) [ ! -e /tmp/monitor-stopped ] || return 0 ;;
     esac
-    check_load_service || { check_say "$check_service_name 无法读取 procd 状态，跳过"; return 0; }
+    check_load_service || { check_say warn check.no_ubus "$check_service_name 无法读取 procd 状态，跳过"; return 0; }
     running_flag=$(check_field "$check_instance" running)
     if [ -z "$running_flag" ]; then
         check_instance=main
@@ -1252,7 +1303,7 @@ check_one() {
             check_recover "$check_service_name" restart "心跳 ${age_value}s 超过 ${check_max_age}s"
             return 0
         fi
-        [ "$CHECK_VERBOSE" = 0 ] || check_say "$check_service_name 主进程运行中，心跳 ${age_value}s"
+        [ "$CHECK_VERBOSE" = 0 ] || check_say debug check.ok "$check_service_name 主进程运行中，心跳 ${age_value}s"
     else
         miss_count=$(cat "$miss_file" 2>/dev/null)
         check_is_number "$miss_count" || miss_count=0
@@ -1262,7 +1313,7 @@ check_one() {
             check_recover "$check_service_name" restart "连续 $miss_count 轮无有效心跳"
             return 0
         fi
-        [ "$CHECK_VERBOSE" = 0 ] || check_say "$check_service_name 无有效心跳（$miss_count/$CHECK_MISS_LIMIT）"
+        [ "$CHECK_VERBOSE" = 0 ] || check_say debug check.partial_heartbeat "$check_service_name 无有效心跳（$miss_count/$CHECK_MISS_LIMIT）"
     fi
     # 仅新版注册的可选跳转实例需要兜底。未装面板、LAN 尚未就绪时没有 jump。
     if [ "$check_service_name" = guardian-gate ] && [ "$(check_field jump running)" = false ] &&
@@ -1290,7 +1341,7 @@ check_main() {
     esac
     check_uptime=$(net_uptime_seconds)
     check_is_number "$check_uptime" && command -v jsonfilter >/dev/null 2>&1 ||
-        { check_say '缺少 uptime 或 jsonfilter，本轮跳过'; exit 1; }
+        { check_say err check.missing_tools '缺少 uptime 或 jsonfilter，本轮跳过'; exit 1; }
     if [ -s "$CHECK_CONF" ]; then
         check_run_list < "$CHECK_CONF"
     else

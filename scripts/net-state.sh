@@ -176,8 +176,22 @@ while [ $# -gt 0 ]; do
 		-g|--get)   MODE=get ;;
 		-r|--raw)   MODE=raw ;;
 		-j|--json)  MODE=json ;;
-		-w|--wait)  MODE=wait; shift; WANT=${1:-online} ;;
-		-t|--timeout) shift; TO=${1:-60} ;;
+		-w|--wait)
+			if [ $# -lt 2 ]; then
+				echo "net-state.sh: $1 requires STATE" >&2
+				exit 64
+			fi
+			MODE=wait; shift; WANT=$1 ;;
+		-t|--timeout)
+			if [ $# -lt 2 ]; then
+				echo "net-state.sh: $1 requires SECONDS" >&2
+				exit 64
+			fi
+			shift; TO=$1
+			case "$TO" in ''|*[!0-9]*)
+				echo "net-state.sh: invalid timeout: $TO" >&2
+				exit 64 ;;
+			esac ;;
 		-h|--help)
 			sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
 			exit 0 ;;

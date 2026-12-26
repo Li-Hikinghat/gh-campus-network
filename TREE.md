@@ -15,7 +15,7 @@ campus-network/
 ├── .github/
 │   ├── CODEOWNERS                 # 隐私门禁相关文件的所有者（需在 main 分支保护开启 Code Owners 审查才生效）
 │   ├── workflows/privacy.yml      # 提交和合并请求的隐私检查
-│   └── workflows/checks.yml       # 代码正确性检查（sh -n 语法检查 + python3 -m py_compile）
+│   └── workflows/checks.yml       # 代码正确性检查（sh -n 语法检查 + python3 -m py_compile + logger -p lint + edge-dns 离线自测 + env 示例一致性）
 ├── scripts/
 │   ├── campus-drcom.sh / .init    # 认证保活（每轮重读配置，改密码无需重启）
 │   ├── net-guardian.sh            # 看护脚本一个文件四个角色：guard（出口看门狗）/ gate（伪装闸门）/ box（黑匣子）/ check（进程看门狗）
@@ -32,9 +32,9 @@ campus-network/
 │   ├── boot-order.sh              # 开机顺序唯一出处（幂等，UA3F 升级后重跑）
 │   ├── diag-log.sh / .init        # 可选：断网取证采样器（30±10s 一行，定位完就停）
 │   ├── urandom.sh                 # 真随机节拍（/dev/urandom + 拒绝采样，无取模偏置）
-│   ├── edge-dns.sh                # DNS 钉住（评分 + 多 A）：域名钉到"当前可用"的边缘 IP，向面板上报钉住状态
-│   ├── edge-dns.conf.example      # 候选 IP 配置样例（host|探测URL|候选IP|测速URL）
-│   ├── edge-dns.env.example       # 路径、池、节拍等可调环境变量样例
+│   ├── edge-dns.sh                # DNS 钉住（评分 + 多 A/AAAA + IPv6 双栈 + 首次自动建池）：域名钉到"当前可用"的边缘 IP，向面板上报钉住状态
+│   ├── edge-dns.conf.example      # 候选 IP 配置样例（host|探测URL[|候选IP[|测速URL]]，候选可留空自动问 DoH）
+│   ├── edge-dns.env.example       # 全部 EDNS_* 环境变量样例（运维可调 / 内部与排障 / 离线测试桩三栏）
 │   ├── wifi24off.init             # 关 2.4G AP（等 ra0 出现再 down）
 │   ├── apbridge.init              # 开机把 ra0 挪进 br-campus（一次性任务）
 │   ├── firewall.dsh               # 封 Teredo
@@ -48,9 +48,11 @@ campus-network/
 │   ├── portal-protocol.md         # 门户协议与抓包证据
 │   ├── net-state.md               # "有网/没网"的口径：五态理由、判据顺序、新增模块怎么写
 │   ├── probe-cadence.md           # 探测节拍实测：路由器各脚本的真实间隔 + 小米设备的行为
-│   └── edge-dns.md                # DNS 钉住：判定方法、评分/池规则、客户端侧坑、故障注入与回滚
+│   ├── edge-dns.md                # DNS 钉住：判定方法、评分/池规则、IPv6 与自动建池、客户端侧坑、故障注入与回滚
+│   ├── logging.md                 # 日志约定：统一字段、级别、tag、轮转、限频、logd 容量与隐私口径
+│   └── interfaces.md              # 对外接口契约：edge-dns.status、net-state/edge-dns/install CLI、安装摘要、隐私工具
 ├── tests/
-│   └── test-edge-dns.sh            # edge-dns.sh 离线自测（FAKE 桩，覆盖扫池分档并发与评分表更新）
+│   └── test-edge-dns.sh            # edge-dns.sh 离线自测（FAKE 桩，覆盖扫池并发、评分表、日志级别/干跑、IPv6 双栈、--check-config）
 └── tools/
     ├── privacy-audit.py           # 发布前自检：手机号/MAC/内网IP/口令/令牌/私钥/身份证/本地路径
     ├── privacy-check.sh           # 用本机 .privacy-terms 黑名单扫暂存区 + 全部历史

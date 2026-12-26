@@ -18,6 +18,14 @@ NAP="sleep 1"
 # "为什么没网"的判定库。取不到就当没有 —— 面板主功能不能因为一段可选 UI 挂掉。
 . /usr/libexec/monitor-health.sh 2>/dev/null
 
+# 统一日志：event=<事件> level=<级别> ts=<epoch>；只在异常时写，不刷正常采样
+mon_log() { # mon_log <level> <event> <message...>
+    mon_level=$1; mon_event=$2; shift 2
+    logger -t monitor -p "user.$mon_level" "event=$mon_event level=$mon_level ts=$(date +%s) $*" 2>/dev/null
+}
+ns_fail_last=0
+write_fail_last=0
+
 health='{"level":"ok","title":"","detail":"","net":"unknown","code":"","gate":"","gate_reason":"","guard":"","cred":"","since":0}'
 
 s_rx=0
@@ -69,8 +77,19 @@ while :; do
         # ---- 断网原因（10 秒一次足够；横幅不需要 1 秒精度）----
         # net-state 放到后台刷：它在缓存过期时会自己 curl 一次，
         # 直接在 1 秒循环里调会把整个采集卡住（页面就停止更新了）。
-        ( sh /usr/libexec/net-state.sh -j > /tmp/monitor.ns.json.tmp 2>/dev/null \
-          && mv /tmp/monitor.ns.json.tmp /tmp/monitor.ns.json ) &
+        # 放后台刷，避免 net-state 的 curl 卡住 1 秒采样循环；失败按 10 分钟限频记一条日志
+        {
+            if ! ( sh /usr/libexec/net-state.sh -j > /tmp/monitor.ns.json.tmp 2>/dev/null \
+                   && mv /tmp/monitor.ns.json.tmp /tmp/monitor.ns.json ); then
+                now_epoch=$(date +%s)
+                last_fail=$(cat /tmp/monitor.ns-fail.stamp 2>/dev/null)
+                case "$last_fail" in ''|*[!0-9]*) last_fail=0 ;; esac
+                if [ $((now_epoch - last_fail)) -ge 600 ]; then
+                    printf '%s\n' "$now_epoch" > /tmp/monitor.ns-fail.stamp 2>/dev/null
+                    mon_log warn monitor.ns_refresh_failed "net-state.sh -j failed; /tmp/monitor.ns.json may be stale"
+                fi
+            fi
+        } &
         _h=$(health_json 2>/dev/null)
         [ -n "$_h" ] && health=$_h
     fi
@@ -194,7 +213,16 @@ while :; do
             total, idle, nowf, wr, wt, lr, lt, drd, dwr, pr, pt, ar, at, br, bt > "/dev/stderr"
     }' 2>/tmp/monitor.state)
 
-    [ -n "$out" ] && printf '%s\n' "$out" > "$TMP" && mv "$TMP" "$OUT"
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out" > "$TMP" && mv "$TMP" "$OUT" || {
+            now_epoch=$(date +%s); last_fail=$(cat /tmp/monitor.write-fail.stamp 2>/dev/null)
+            case "$last_fail" in ''|*[!0-9]*) last_fail=0 ;; esac
+            if [ $((now_epoch - last_fail)) -ge 600 ]; then
+                printf '%s\n' "$now_epoch" > /tmp/monitor.write-fail.stamp 2>/dev/null
+                mon_log err monitor.write_failed "failed to write $OUT"
+            fi
+        }
+    fi
     [ -s /tmp/monitor.state ] && state=$(cat /tmp/monitor.state)
 
     sr=$(printf '%s' "$out" | sed -n 's/.*"s_rx":\([0-9]*\).*/\1/p')

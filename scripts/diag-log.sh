@@ -26,7 +26,13 @@ JITTER=${DIAG_JITTER:-10}
 . /usr/libexec/net-lib.sh || { echo '缺少 /usr/libexec/net-lib.sh' >&2; exit 1; }
 
 next_gap() {
-    net_random_gap $(( INTERVAL - JITTER )) $(( INTERVAL + JITTER )) "$INTERVAL"
+    gap_value=$(net_random_range $(( INTERVAL - JITTER )) $(( INTERVAL + JITTER )) 2>/dev/null) || {
+        if net_log_gate /tmp/diag-log.rnd-gate fallback 3600; then
+            net_log diag warn diag.random_fallback "entropy source unavailable, falling back to fixed ${INTERVAL}s interval"
+        fi
+        gap_value=$INTERVAL
+    }
+    printf '%s\n' "$gap_value"
 }
 
 # 探测地址来自 UCI（/etc/config/wan-probe），主备列表；读不到用库里的默认值
@@ -77,6 +83,7 @@ while :; do
 
     bridge_client_mac_count=$(ra0_macs)
     gateway_mac=$(ip neigh show "$campus_gateway" 2>/dev/null | awk '{print $5}')
-    logger -t diag "wmac=$bridge_client_mac_count gwmac=${gateway_mac:-none} dev=$campus_device ip=${campus_ipv4:-none} def=${default_device:-none} gw=${default_gateway:-none} arp=${gateway_neigh_state:-none} p_def=${probe_code:-xxx} pcage=$probe_cache_age dns=$dns_status ua3f=$ua3f_status ct=$conntrack_count st=$guard_mark ppe=${ppe_bind_count:-na}"
+    # 高频调试采样：统一走 net_log，level=debug（logread -p notice 即可过滤掉这批噪声）
+    net_log diag debug diag.sample "wmac=$bridge_client_mac_count gwmac=${gateway_mac:-none} dev=$campus_device ip=${campus_ipv4:-none} def=${default_device:-none} gw=${default_gateway:-none} arp=${gateway_neigh_state:-none} p_def=${probe_code:-xxx} pcage=$probe_cache_age dns=$dns_status ua3f=$ua3f_status ct=$conntrack_count st=$guard_mark ppe=${ppe_bind_count:-na}"
     sleep "$(next_gap)"
 done

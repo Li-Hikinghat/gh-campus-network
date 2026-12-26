@@ -28,8 +28,37 @@ jobs:
         with:
           fetch-depth: 0          # 历史扫描需要完整历史
 
-      - name: 工作树模式审计（--quiet，不回显值）
-        run: python3 tools/privacy-audit.py --quiet
+      - name: 工作树模式审计（默认不回显值，PRIVACY_ROOT 指定根目录）
+        env:
+          PRIVACY_ROOT: ${{ github.workspace }}
+        run: python3 tools/privacy-audit.py
+
+      - name: privacy-check fail-closed 自检（缺少黑名单必须报错）
+        run: |
+          set -eu
+          rm -rf /tmp/pc-selftest && mkdir -p /tmp/pc-selftest/tools
+          cp tools/privacy-check.sh /tmp/pc-selftest/tools/
+          cd /tmp/pc-selftest
+          git init -q
+          if PRIVACY_REQUIRE_TERMS=1 sh tools/privacy-check.sh --staged >/tmp/pc-selftest.out 2>&1; then
+            echo "::error::PRIVACY_REQUIRE_TERMS=1 时缺少黑名单竟然返回 0"
+            exit 1
+          fi
+          echo "ok: PRIVACY_REQUIRE_TERMS=1 缺少黑名单时返回非 0"
+          # 有黑名单时默认只输出 文件:行 [黑名单]，不回显真实值
+          printf 'secret-token-value-xyz\n' > .privacy-terms
+          printf 'leak secret-token-value-xyz\n' > a.txt
+          git add a.txt
+          set +e
+          out=$(sh tools/privacy-check.sh --staged 2>&1); rc=$?
+          set -e
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::暂存区命中黑名单时未返回 1（rc=$rc）"
+            exit 1
+          fi
+          echo "$out" | grep -q 'a\.txt:1 \[黑名单\]' || { echo "::error::未按 文件:行 [黑名单] 输出"; echo "$out"; exit 1; }
+          echo "$out" | grep -q 'secret-token-value-xyz' && { echo "::error::privacy-check 默认回显了真实值"; exit 1; }
+          echo "ok: privacy-check 默认不回显真实值且输出 文件:行 [黑名单]"
 
       - name: 历史与提交信息扫描（泛化模式，只报计数）
         run: |

@@ -44,6 +44,38 @@ jobs:
           echo "共检查 $count 个 shell 文件"
           [ "$count" -gt 0 ]
 
+      - name: 日志调用必须带级别（logger -p）
+        run: |
+          set -eu
+          bad=0
+          for file in $(git ls-files); do
+            case "$file" in
+              scripts/*.sh|scripts/*.dsh|scripts/*.init|monitor/*.sh|monitor/monitor-daemon) ;;
+              *) continue ;;
+            esac
+            [ -f "$file" ] || continue
+            hits=$(grep -nE '\blogger\b' "$file" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -v -- ' -p ' || true)
+            if [ -n "$hits" ]; then
+              printf '%s\n' "$hits" | sed "s|^|$file:|"
+              bad=1
+            fi
+          done
+          [ "$bad" -eq 0 ]
+
+      - name: edge-dns.env.example 与脚本变量集合一致
+        run: |
+          set -eu
+          grep -oE 'EDNS_[A-Z0-9_]+' scripts/edge-dns.sh | sort -u > /tmp/edns-script.txt
+          grep -oE 'EDNS_[A-Z0-9_]+' scripts/edge-dns.env.example | sort -u > /tmp/edns-env.txt
+          diff -u /tmp/edns-script.txt /tmp/edns-env.txt
+          echo "ok: 示例与脚本变量集合一致（$(wc -l < /tmp/edns-script.txt) 个）"
+
+      - name: EdgeDNS 行为测试（tests/test-edge-dns.sh）
+        run: |
+          set -eu
+          command -v awk >/dev/null && command -v curl >/dev/null
+          sh tests/test-edge-dns.sh
+
       - name: Python 语法检查（py_compile）
         run: |
           set -eu

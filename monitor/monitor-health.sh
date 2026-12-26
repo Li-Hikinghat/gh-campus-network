@@ -22,6 +22,7 @@
 
 GATE_STATE=${GATE_STATE:-/tmp/guardian-gate.state}
 GUARD_STATE=${GUARD_STATE:-/tmp/guardian-guard.state}
+GUARD_BLOCK_FILE=${GUARD_BLOCK_FILE:-/tmp/guardian-guard.blocked}
 NET_JSON=${NET_JSON:-/tmp/monitor.ns.json}
 SINCE_FILE=${SINCE_FILE:-/tmp/monitor.bad_since}
 FAIL_FILE=${FAIL_FILE:-/tmp/campus-drcom.fail}
@@ -69,6 +70,18 @@ health_json() {
     if [ -s "$GUARD_STATE" ]; then
         # 标记内容由出口看门狗写：degraded（真不通）或 curfew（能认证但外网不通）。
         guard=$(tr -d '\r\n' < "$GUARD_STATE" 2>/dev/null)
+    fi
+    # 出口看门狗为什么没在工作（认证许可链路被哪一项挡住）：空 = 正常
+    guard_block=""
+    if [ -s "$GUARD_BLOCK_FILE" ]; then
+        guard_block=$(tr -d '\r\n' < "$GUARD_BLOCK_FILE" 2>/dev/null)
+        case "$guard_block" in
+            install-hold) guard_block_label="安装脚本正在执行（LAN 放行暂停中）" ;;
+            auth-lock)    guard_block_label="认证脚本正在登录（登录互斥锁占用）" ;;
+            disabled)     guard_block_label="配置里已关闭 campus-drcom.main.enabled" ;;
+            offload)      guard_block_label="检测到流量分载/HNAT，拒绝签发认证许可" ;;
+            *)            guard_block_label="$guard_block" ;;
+        esac
     fi
 
     # 登录连续失败：口令被改、账号被门户风控、或密码里混进了换行/引号，
@@ -131,6 +144,18 @@ health_json() {
         level=warn
         title="校园出口连续探测失败（已标记降级）"
         detail="出口看门狗连续 3 次探测失败才打这个标记。认证许可单独判定，默认路由不变。"
+    fi
+
+    # 看门狗被挡住（install-hold/auth-lock/disabled/offload）：正常时升级成一条 warn，
+    # 已有别的故障时把它附在 detail 末尾，不抢"为什么没网"的主结论。
+    if [ -n "$guard_block" ]; then
+        if [ "$level" = ok ]; then
+            level=warn
+            title="出口看门狗暂停工作"
+            detail="认证许可链路被挡住：${guard_block_label}。"
+        else
+            detail="$detail（出口看门狗暂停：${guard_block_label}）"
+        fi
     fi
 
     # 故障起始时间：只在"正常 -> 异常"那一刻记一次，用来显示"已持续多久"。

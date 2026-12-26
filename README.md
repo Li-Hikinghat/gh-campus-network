@@ -2,7 +2,7 @@
 
 高校校园网的 Dr.COM 自动认证、掉线诊断和路由器监控脚本。实测环境为一台 MTK Filogic 路由器、ImmortalWrt 21.02-SNAPSHOT 和中国移动线路。电信线路未验证。
 
-[部署skill](SKILL.md) · [验收清单](SKILL.md#验收清单) · [回滚](SKILL.md#回滚) · [网络状态说明](reference/net-state.md) · [目录树](TREE.md) · [历史变更记录](CHANGELOG.md)
+[部署skill](SKILL.md) · [验收清单](SKILL.md#验收清单) · [回滚](SKILL.md#回滚) · [网络状态说明](reference/net-state.md) · [日志约定](reference/logging.md) · [接口契约](reference/interfaces.md) · [目录树](TREE.md) · [历史变更记录](CHANGELOG.md)
 
 > **安装前请备份网络和防火墙配置，保留有线 LAN 管理通道。** 即使不传 `--switch`，[安装脚本](scripts/install.sh) 也会暂停 LAN 外发。校园口未成为默认出口时，客户端会一直无法上网。
 
@@ -34,7 +34,7 @@
 ### 安装前检查
 
 1. **备份配置和服务清单**。记录默认路由、接口优先级、计划任务和自启服务。安装脚本会改写计划任务，还会关闭 Tailscale、ZeroTier、MosDNS 等服务的开机自启。
-2. **上传完整的 [scripts/](scripts/) 目录**。主安装脚本会安装 [wan-probe.sh](scripts/wan-probe.sh)、[urandom.sh](scripts/urandom.sh)、[net-lib.sh](scripts/net-lib.sh) 和 [net-state.sh](scripts/net-state.sh)。单独安装[面板](monitor/install.sh)时，若路由器尚无探测库，请同时上传同级 `scripts/` 下的 `wan-probe.sh` 和 `net-state.sh`。
+2. **上传完整的 [scripts/](scripts/) 目录**。主安装脚本会安装 [wan-probe.sh](scripts/wan-probe.sh)、[urandom.sh](scripts/urandom.sh)、[net-lib.sh](scripts/net-lib.sh) 和 [net-state.sh](scripts/net-state.sh)。单独安装[面板](monitor/install.sh)时，若路由器尚无探测库，请同时上传同级 `scripts/` 下的 `wan-probe.sh` 和 `net-state.sh`。安装脚本支持 `--dry-run` 只读预演（不写任何文件，账号打码）。
 3. **确认是否切换出口**。新建 `campus` 时设置 `defaultroute=0`，重装保留已有接口配置。只有传入 `--switch` 才会启用默认路由并将 `metric` 设为 `0`。试切失败时，脚本会尝试恢复这两项设置，其他安装改动会保留。
 
 ## 3. 运行状态
@@ -87,6 +87,8 @@
 | `unknown` | 缺少探测库或配置 | 先检查依赖，暂时无法判断线路是否正常 |
 
 排查过去的故障可运行 `sh /usr/libexec/net-guardian.sh box report`，查看[看护脚本](scripts/net-guardian.sh)的黑匣子角色保留的最近一次快照和归档位置。重要归档请验证能否解压。
+
+日志在哪、有多大、怎么按级别筛见[日志约定](reference/logging.md)：syslog 统一为 `event=<事件> level=<级别> ts=<epoch>` 单行，高频事件已限频；`/tmp/edge-dns.log` 按 256 KB 滚动最多两份；`/tmp/campusnet-install-summary` 记录安装每一步的 `step/status/ts`。状态文件字段、命令行退出码与隐私门禁口径见[接口契约](reference/interfaces.md)。
 
 ## 5. 常见问题
 

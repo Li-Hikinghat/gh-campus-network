@@ -63,9 +63,31 @@ lg_check_offload() {
     return 0
 }
 
+# 认证许可为什么被挡住：ok / install-hold / auth-lock / disabled / offload。
+# 结果放在 LG_AUTH_REASON 里，不 fork 子 shell；看门狗用它把"看门狗为何没工作"写出来。
+lg_auth_block_reason() {
+    LG_AUTH_REASON=ok
+    if [ -e "$LG_HOLD" ]; then
+        LG_AUTH_REASON=install-hold
+    elif [ -d "${CAMPUS_DRCOM_LOCK:-/tmp/campus-drcom.lock}" ]; then
+        LG_AUTH_REASON=auth-lock
+    elif ! lg_enabled_value "$(uci -q get campus-drcom.main.enabled)"; then
+        LG_AUTH_REASON=disabled
+    elif ! lg_check_offload; then
+        LG_AUTH_REASON=offload
+    fi
+    [ "$LG_AUTH_REASON" = ok ]
+}
+
+lg_enabled_value() {
+    case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in
+        1|true|yes|on|enabled) return 0 ;;
+    esac
+    return 1
+}
+
 lg_can_auth() {
-    [ ! -e "$LG_HOLD" ] && [ ! -d "${CAMPUS_DRCOM_LOCK:-/tmp/campus-drcom.lock}" ] &&
-        [ "$(uci -q get campus-drcom.main.enabled)" = 1 ] && lg_check_offload
+    lg_auth_block_reason
 }
 
 # 仅出口看门狗在绑定校园口的真探测后调用。最长正常间隔 28 秒。

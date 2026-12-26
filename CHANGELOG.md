@@ -4,6 +4,16 @@
 
 以下记录保留原文和当时的章节编号。当前部署步骤见[部署手册](SKILL.md)。
 
+- 2026-12-26 **v1.2.1：同步 EdgeDNS 新功能，并落实日志 / 接口改进报告**：
+  - **一域一记录文件**：运行期评分与状态按节点键落到 `$EDNS_RUN/record/<节点键>`（评分段在文件末尾），不再为每个字段建目录，重启即清；旧运行期目录启动时自动清理。
+  - **IPv6（AAAA）与双栈**：`EDNS_IPV6=1` 且检测到 IPv6 时，同一域名同时维护 IPv4 节点与 IPv6 节点（键为 `域名@6`），探测、评分、淘汰、切换与 hosts 下发规则一致；网络栈在首次开机与每天 04:00 检测，结果存 `/etc/edge-dns.stack`（overlay），无 IPv6 时指数退避（默认 600 s 起、封顶 30 天）。状态行前 12 个字段顺序不变，IPv6 字段追加在末尾。
+  - **首次启用自动建池**：`edge-dns.conf` 候选列可留空，首次见到域名时按地址族向 DoH 询问 A / AAAA，合并去重后最多取 `EDNS_DOH_SEED_MAX`（默认 4）个地址播种；DoH 无应答时保持直连并记 `edge.pool_seed_empty`。
+  - **日志与 CLI**：`edge-dns.sh` 单行日志带级别与 `event=edge.*`，`/tmp/edge-dns.log` 按 `EDNS_LOG_MAX_BYTES`（默认 256 KB）滚动保留两份；干跑不写 syslog；新增 `--check-config`、`--version`、`-h/--help`，未知参数退出 2，未知 `EDNS_*` 变量记告警；`single ip stable`、`missing conf`、坏配置行等限频；批量过程日志降为 `debug`。
+  - **统一日志口径**：`net-lib.sh` 新增 `net_log` / `net_log_gate` / `net_enabled`；`campus-drcom`、四个 guardian 角色、`diag-log`、各钩子、`monitor-daemon` 改为 `event= level= ts=` 单行并带 `-p` 级别；去掉 `campus-drcom` 的 logger + stdout 双写（init 的 `stdout 0`）；`guardian-guard` 把认证被阻止原因写 `/tmp/guardian-guard.blocked` 并在变化时记日志，面板健康检查读取该原因；`GATE CLOSED` 合并为单行；`HEAL`、等待 IPv4、禁用待机、免登录跳过、登录锁跳过等限频；`urandom` 熵源退化与缺库等致命退出补 stderr/限频告警。
+  - **安装与隐私**：`install.sh` 支持 `--dry-run`（不写任何文件，账号仅首字符打码、密码不输出），参数错误退出 64、帮助退出 0；实跑写结构化摘要 `/tmp/campusnet-install-summary`（`step/status/ts`）；`--dry-run` 与安装结束提示 `firewall.dsh` 手工步骤；`privacy-check.sh` 默认只输出 `文件:行 [黑名单]`、不回显命中值，支持 `PRIVACY_REQUIRE_TERMS=1` fail-closed，`privacy-audit.py` 默认不回显值并支持 `PRIVACY_ROOT`；按项目当前口径仅隐藏账号名与密码，VLAN / `acip` / `acname` / 校园内网 IP / 网关 MAC 允许回显与黑匣子记录。
+  - **配置与文档**：`edge-dns.env.example` 按“运维可调 / 内部与排障 / 离线测试桩”列出全部 `EDNS_*` 并与脚本变量集合由 CI 校验；新增 `reference/logging.md`、`reference/interfaces.md`；`tests/test-edge-dns.sh` 补日志级别/干跑不写 syslog、IPv6 双栈、`--check-config` 场景；CI 增加 `logger -p` lint、env 示例一致性检查与 edge-dns 行为测试。
+  - **版本**：升至 `v1.2.1`（预发布）。
+
 - 2026-12-25 **面板：没有外置盘时不显示硬盘卡**：采集器在 JSON 里新增 `has_disk`——块设备（`DEV`，默认 `mmcblk0`）不存在，且 `SHARE_DIR` 没有挂在非根文件系统上（`df` 挂载点为 `/` 或取不到都算没有）时为 `false`，容量字段同时复位为占位值。页面据此整块隐藏「硬盘 eMMC（外置盘）」卡，并把「累计流量」里的「硬盘累计读」「硬盘累计写」两行一并隐藏，不再出现 `0B / 1.0KB` 这类占位数字；旧采集器没有该字段时页面仍照常显示。SKILL 面板章节同步。
 
 - 2026-12-24 **edge-dns 探测策略与扫池并发改造**：

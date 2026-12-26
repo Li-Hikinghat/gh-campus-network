@@ -526,6 +526,7 @@ uci commit firewall && /etc/init.d/firewall reload
 
 验证：`tcpdump -i <wan> -c 5 -nn -vv 'tcp[tcpflags]&tcp-syn!=0'` 里不应出现 `timestamp`，且 TTL=64。
 IPID 无法改写（内核无 `xt_IPID`/`NET_ACT_PEDIT`），实测每条流随机，与普通手机一致，可接受。
+说明：`scripts/firewall.dsh`（封 Teredo UDP 3544）不会由 `install.sh` 自动安装，`install.sh --dry-run` 与安装结束都会提示，按上面三行手工复制并注册 UCI include。
 
 ## 第 6.5 步：伪装闸门（UA3F 失效就断网，别让原始指纹出门）
 
@@ -923,11 +924,19 @@ uci commit dhcp
 ( crontab -l 2>/dev/null | grep -v '/usr/libexec/edge-dns\.sh'
   echo '* * * * * /usr/libexec/edge-dns.sh' ) | crontab -   # 每分钟唤醒，按每域名 60–300 秒自适应节拍探测（先清旧行，重复执行也只有一条）
 /etc/init.d/cron restart
-EDNS_DRY=1 /usr/libexec/edge-dns.sh                    # 干跑：落点前移到 /tmp/edge-dns/dry，不碰线上
+sh /usr/libexec/edge-dns.sh --check-config             # 只读自检：打印生效参数并校验 conf（有错退出非 0）
+EDNS_DRY=1 /usr/libexec/edge-dns.sh                    # 干跑：落点前移到 /tmp/edge-dns/dry，不碰线上，不写 syslog
 /usr/libexec/edge-dns.sh                               # 实跑
 ```
 
-**现场路径和默认值不一样时，不要改脚本**：写 `/etc/edge-dns.env`，脚本启动会 source 它（`EDNS_CONF` / `EDNS_STATE` / `EDNS_HOSTS` / `EDNS_POOL` / `EDNS_STATUS` 等，全部可调项见 `scripts/edge-dns.env.example`）。改脚本本身的话，下次从仓库同步就把改动冲掉了。
+**新功能（与 edge-dns 上游同步）**：
+- **首次启用自动建池**：`edge-dns.conf` 每行 `域名|探测URL[|候选IP[|测速URL]]`，候选列可留空；首次见到该域名时按地址族（IPv4 问 A、IPv6 问 AAAA）向 DoH 询问，去重后最多取 `EDNS_DOH_SEED_MAX`（默认 4）个地址播种；写死候选时仍按 `EDNS_SEED_MAX`（默认 24）播种。
+- **IPv6 / 双栈**：`EDNS_IPV6=1`（默认）且检测到 IPv6 时，每个域名同时维护 IPv4 节点（键为域名）与 IPv6 节点（键为 `域名@6`），AAAA 记录与 A 记录走同一套探测、评分、淘汰与切换；`EDNS_IPV6=0` 只跑 IPv4。网络栈在首次开机与每天 04:00 检测一次，结果存 `/etc/edge-dns.stack`（overlay）；没有 IPv6 时按 `EDNS_IPV6_DETECT_BACKOFF_BASE`（600 s）指数退避、封顶 `EDNS_IPV6_DETECT_BACKOFF_MAX`（30 天）。
+- **一域一记录文件**：运行期状态按节点键落在 `$EDNS_RUN/record/<节点键>`（评分段在文件末尾），不再为每个字段建目录；重启即清。
+- **状态行扩展**：原前 12 个字段顺序不变（`h/st/ip/n/c/sc/iv/po/v/ts/ch/cv`），IPv6 字段追加在末尾（`st6/ip6/n6/c6/sc6/iv6/po6/v6/ts6/ch6/cv6`），面板与详情页按原字段读取，旧面板不受影响。
+- **日志与 CLI**：`/tmp/edge-dns.log` 单行带级别与 `event=edge.*`，满 256 KB（`EDNS_LOG_MAX_BYTES`）滚动为 `.1`、最多两份；干跑绝不写 syslog；`--version` / `-h|--help` 退出 0，未知参数退出 2；未知 `EDNS_*` 变量记一次 `edge.unknown_env` 告警。字段与限频约定见 `reference/logging.md`，状态/CLI 契约见 `reference/interfaces.md`。
+
+**现场路径和默认值不一样时，不要改脚本**：写 `/etc/edge-dns.env`，脚本启动会 source 它（`EDNS_CONF` / `EDNS_STATE` / `EDNS_HOSTS` / `EDNS_POOL` / `EDNS_STATUS` 等；`scripts/edge-dns.env.example` 已按“运维可调 / 内部与排障 / 离线测试桩”列出全部 `EDNS_*`，CI 校验示例与脚本变量集合一致）。改脚本本身的话，下次从仓库同步就把改动冲掉了。
 
 ```sh
 printf '%s\n' 'EDNS_CONF=/etc/wb-pin.conf' 'EDNS_STATE=/etc/wb-pin.state' \

@@ -20,7 +20,7 @@ apbridge_attach() {
 
     brctl addif br-campus ra0 2>/dev/null && return 0
     if [ "$detached" -eq 1 ]; then
-        brctl addif br-lan ra0 2>/dev/null || logger -t apbridge "failed to restore ra0 to br-lan"
+        brctl addif br-lan ra0 2>/dev/null || logger -t apbridge -p user.err "event=apbridge.restore_failed level=err ts=$(date +%s) failed to restore ra0 to br-lan"
     fi
     return 1
 }
@@ -30,13 +30,13 @@ start() {
         i=0
         while [ $i -lt 40 ]; do
             if apbridge_attach && ifconfig ra0 up 2>/dev/null; then
-                logger -t apbridge "ra0 -> br-campus ok"
+                logger -t apbridge -p user.notice "event=apbridge.attached level=notice ts=$(date +%s) ra0 -> br-campus ok"
                 exit 0
             fi
             i=$((i+1))
             sleep 3
         done
-        logger -t apbridge "ra0 -> br-campus failed after 120s"
+        logger -t apbridge -p user.err "event=apbridge.attach_failed level=err ts=$(date +%s) ra0 -> br-campus failed after 120s"
         exit 1
     ) &
 }

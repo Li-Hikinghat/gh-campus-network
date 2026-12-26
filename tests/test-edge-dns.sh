@@ -4,6 +4,9 @@
 # 覆盖：扫池分档并发（小池 ≤11 首候选串行、其余每批最多 3 个；大池 >11 无串行特例、
 # 全部候选直接按 4–6 随机批并发）、首探通过者回父进程串行二次确认、
 # 父进程统一更新评分表、批次临时文件与子进程回收（中断时 trap 兜底 kill 残留批内子进程）。
+# 另覆盖：B1 一域一记录文件（评分行落在 run/record/<节点键> 的 score 段）、
+# 统一日志（level + event，logger -p；EDNS_DRY=1 干跑不写 syslog）、
+# 双栈（EDNS_STACK_FAKE=dual 时同时维护域名与 域名@6 两个节点）。
 # 探测方式分情形（有超时记录跳过 HEAD、只做 GET）只在真实 curl 路径生效，FAKE 桩下不可观测，
 # 该分支由代码评审与 sh -n 语法检查覆盖。
 #
@@ -30,15 +33,24 @@ on_exit() {
 }
 trap on_exit EXIT INT TERM
 
-# 运行一个场景：$1 conf 内容 $2 fake 内容 $3 预置 state（可空）
+# 运行一个场景：$1 conf 内容 $2 fake 内容 $3 预置 state（可空） $4 dry(1=干跑) $5 stack_fake
 # 输出场景临时目录路径；脚本退出码落场景目录 rc 文件
+BASE_PATH=$PATH
 run_scenario() {
 	scenario_conf="$1"
 	scenario_fake="$2"
 	scenario_state="${3:-}"
+	scenario_dry="${4:-0}"
+	scenario_stack="${5:-ipv4}"
 	scenario_dir=$(mktemp -d /tmp/edge-dns-test.XXXXXX)
 	cleanup_dirs="$cleanup_dirs $scenario_dir"
-	mkdir -p "$scenario_dir/run"
+	mkdir -p "$scenario_dir/run" "$scenario_dir/bin"
+	# 假 logger：把 syslog 调用记到文件，用来断言"实跑写 syslog / 干跑不写"与级别参数
+	cat > "$scenario_dir/bin/logger" <<LOGGER_STUB
+#!/bin/sh
+printf '%s\n' "\$*" >> "$scenario_dir/syslog.calls"
+LOGGER_STUB
+	chmod 755 "$scenario_dir/bin/logger"
 	printf '%s\n' "$scenario_conf" > "$scenario_dir/conf"
 	printf '%s\n' "$scenario_fake" > "$scenario_dir/fake"
 	: > "$scenario_dir/state"; : > "$scenario_dir/hosts"; : > "$scenario_dir/pool"
@@ -46,6 +58,8 @@ run_scenario() {
 		printf '%s\n' "$scenario_state" > "$scenario_dir/state"
 	fi
 
+	PATH="$scenario_dir/bin:$BASE_PATH"
+	export PATH
 	EDNS_CONF="$scenario_dir/conf" \
 	EDNS_STATE="$scenario_dir/state" \
 	EDNS_HOSTS="$scenario_dir/hosts" \
@@ -59,19 +73,25 @@ run_scenario() {
 	EDNS_NO_RELOAD=1 \
 	EDNS_NO_DISCOVER=1 \
 	EDNS_FAKE="$scenario_dir/fake" \
+	EDNS_STACK_FILE="$scenario_dir/stack" \
+	EDNS_STACK_FAKE="$scenario_stack" \
+	EDNS_HOSTS_SYNC_STAMP="$scenario_dir/hosts-sync.stamp" \
 	EDNS_SCORE_EVERY=999 \
 	EDNS_CHURN_ENABLED=0 \
 	EDNS_PROBE_BATCH=100 \
+	EDNS_DRY="$scenario_dry" \
 	sh "$EDGE_SCRIPT" > "$scenario_dir/stdout" 2>"$scenario_dir/stderr"
 	printf '%s\n' "$?" > "$scenario_dir/rc"
 	printf '%s\n' "$scenario_dir"
 }
 
-# 读评分表某地址的指定字段（评分表文件按域名分文件）
+# 读某地址评分行的指定字段（B1 起评分行保存在记录文件的 score 段里）
 score_field() {
 	score_dir="$1"; target_ip="$2"; field_number="$3"
-	awk -v want_ip="$target_ip" -v field_number="$field_number" \
-		'$1 == want_ip { print $field_number; exit }' "$score_dir/run/score/$TEST_HOST" 2>/dev/null
+	awk -v want_ip="$target_ip" -v field_number="$field_number" '
+		$1 == "score" { in_score = 1; next }
+		in_score && $1 == want_ip { print $field_number; exit }
+	' "$score_dir/run/record/$TEST_HOST" 2>/dev/null
 }
 
 state_pin() {
@@ -158,6 +178,49 @@ SUCCESS_B23=$(score_field "$DIR_B" "192.0.2.23" 6)
 
 LEFT_B=$(leftover_count "$DIR_B")
 [ "$LEFT_B" -eq 0 ] && pass "大池场景无批次临时文件残留" || fail "大池场景残留 $LEFT_B 个临时文件"
+
+# ---- 日志口径：单行 level + event；实跑写 syslog（logger -p）；干跑不写 syslog ----
+grep -qE ' (debug|info|notice|warn|err) event=' "$DIR_A/log" 2>/dev/null &&
+	pass "文件日志为单行 级别 + event=" || fail "文件日志缺少级别或 event="
+SYSL_A=$( [ -f "$DIR_A/syslog.calls" ] && wc -l < "$DIR_A/syslog.calls" || echo 0 )
+[ "$SYSL_A" -gt 0 ] && pass "实跑写 syslog" || fail "实跑未调用 logger"
+grep -q -- '-p user\.' "$DIR_A/syslog.calls" 2>/dev/null &&
+	pass "syslog 调用带 -p 级别" || fail "syslog 调用缺少 -p 级别"
+grep -q 'event=' "$DIR_A/syslog.calls" 2>/dev/null &&
+	pass "syslog 行带 event=" || fail "syslog 行缺少 event="
+
+# ---- 场景 C：EDNS_DRY=1 干跑：不写 syslog、不改真实 state、落点在 run/dry ----
+DIR_C=$(run_scenario "$CONF_A" "$FAKE_A" "" 1 ipv4)
+EXIT_C=$(cat "$DIR_C/rc")
+[ "$EXIT_C" -eq 0 ] && pass "干跑场景退出码为 0" || fail "干跑场景退出码为 $EXIT_C"
+SYSL_C=$( [ -f "$DIR_C/syslog.calls" ] && wc -l < "$DIR_C/syslog.calls" || echo 0 )
+[ "$SYSL_C" -eq 0 ] && pass "干跑不写 syslog" || fail "干跑仍写了 $SYSL_C 条 syslog"
+[ ! -s "$DIR_C/state" ] && pass "干跑不修改真实 state" || fail "干跑改动了真实 state"
+[ -s "$DIR_C/run/dry/log" ] && pass "干跑日志写到 run/dry/log" || fail "干跑未写 run/dry/log"
+
+# ---- 场景 D：双栈（EDNS_STACK_FAKE=dual）同时维护 IPv4 与 IPv6 节点 ----
+CONF_D="$TEST_HOST|https://$TEST_HOST/robots.txt|192.0.2.5 2001:db8::5"
+FAKE_D="$TEST_HOST 192.0.2.5 100 500 1
+$TEST_HOST@6 2001:db8::5 80 600 1"
+DIR_D=$(run_scenario "$CONF_D" "$FAKE_D" "" 0 dual)
+EXIT_D=$(cat "$DIR_D/rc")
+[ "$EXIT_D" -eq 0 ] && pass "双栈场景退出码为 0" || fail "双栈场景退出码为 $EXIT_D"
+STATE_D_V4=$(awk -v h="$TEST_HOST" '$1 == h { print $2; exit }' "$DIR_D/state" 2>/dev/null)
+STATE_D_V6=$(awk -v h="$TEST_HOST@6" '$1 == h { print $2; exit }' "$DIR_D/state" 2>/dev/null)
+[ "$STATE_D_V4" = "192.0.2.5" ] && pass "双栈场景 IPv4 节点钉住 192.0.2.5" || fail "IPv4 节点钉住 $STATE_D_V4（期望 192.0.2.5）"
+[ "$STATE_D_V6" = "2001:db8::5" ] && pass "双栈场景 IPv6 节点钉住 2001:db8::5" || fail "IPv6 节点钉住 $STATE_D_V6（期望 2001:db8::5）"
+[ -s "$DIR_D/run/record/$TEST_HOST" ] && [ -s "$DIR_D/run/record/$TEST_HOST@6" ] &&
+	pass "B1：IPv4/IPv6 节点各有独立记录文件" || fail "B1 记录文件缺失"
+grep -q "192.0.2.5 $TEST_HOST" "$DIR_D/hosts" 2>/dev/null && grep -q "2001:db8::5 $TEST_HOST" "$DIR_D/hosts" 2>/dev/null &&
+	pass "双栈 hosts 同时下发 IPv4 与 IPv6 地址" || fail "双栈 hosts 内容不完整"
+
+# ---- 场景 E：--check-config 只读自检 ----
+EDNS_CONF="$DIR_C/conf" EDNS_STATE="$DIR_C/state" EDNS_HOSTS="$DIR_C/hosts" \
+EDNS_POOL="$DIR_C/pool" EDNS_RUN="$DIR_C/run" EDNS_STATUS="$DIR_C/status" \
+EDNS_LOG="$DIR_C/log" EDNS_LOCK="$DIR_C/lock" EDNS_STACK_FILE="$DIR_C/stack" \
+sh "$EDGE_SCRIPT" --check-config > "$DIR_C/check.out" 2>&1
+[ "$?" -eq 0 ] && pass "--check-config 正常退出" || fail "--check-config 退出码非 0"
+grep -q 'edge-dns check-config' "$DIR_C/check.out" && pass "--check-config 输出生效参数" || fail "--check-config 无输出"
 
 # ---- 汇总 ----
 if [ "$FAIL_COUNT" -gt 0 ]; then

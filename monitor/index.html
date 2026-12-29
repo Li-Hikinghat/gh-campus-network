@@ -16,8 +16,12 @@
   h1{font-size:18px;margin:0;font-weight:600}
   .meta{color:var(--dim);font-size:12px}
   .grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;
+        transition:border-color .2s}
+  .card:hover{border-color:#354052}
   .card h2{font-size:12px;color:var(--dim);margin:0 0 8px;font-weight:500;letter-spacing:.04em}
+  .card h2::before{content:"";display:inline-block;width:3px;height:11px;border-radius:2px;
+                   background:var(--blue);opacity:.85;margin-right:6px;vertical-align:-1px}
   .big{font-size:30px;font-weight:600;line-height:1.1;font-variant-numeric:tabular-nums}
   .unit{font-size:14px;color:var(--dim);margin-left:2px;font-weight:400}
   .row{display:flex;justify-content:space-between;gap:10px;margin-top:6px;font-size:12px;color:var(--dim)}
@@ -29,7 +33,29 @@
   .stat{display:flex;justify-content:space-between;padding:4px 0;border-top:1px dashed var(--line);font-size:12px}
   .stat:first-of-type{border-top:0}
   .stat span{color:var(--dim)} .stat b{font-weight:500;font-variant-numeric:tabular-nums}
-  #wc_list{margin-top:6px}
+  /* ---- WiFi 连接设备：5G / 2.4G 小标题可折叠，设备行按速率渐变着色 ---- */
+  .wband + .wband{margin-top:8px;padding-top:2px;border-top:1px solid rgba(255,255,255,.04)}
+  .wband-hd{display:flex;align-items:center;gap:7px;width:100%;padding:5px 8px;margin:0 -8px;
+            border:0;border-radius:8px;background:transparent;color:var(--fg);cursor:pointer;
+            font:inherit;text-align:left}
+  .wband-hd:hover{background:rgba(255,255,255,.055)}
+  .wband-hd:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+  .wband-name{font-size:13px;font-weight:600;letter-spacing:.02em}
+  .wband-unit{font-size:10px;color:var(--dim);letter-spacing:.02em;margin-top:2px}
+  .wband-cnt{margin-left:auto;font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums;
+             padding:1px 7px;border-radius:999px;background:rgba(255,255,255,.05)}
+  .wband-chev{width:12px;height:12px;flex:none;color:var(--dim);transition:transform .18s ease}
+  .wband.open .wband-chev{transform:rotate(90deg)}
+  .wband-body{display:grid;grid-template-rows:0fr;transition:grid-template-rows .2s ease}
+  .wband.open .wband-body{grid-template-rows:1fr}
+  .wband-inner{overflow:hidden;min-height:0}
+  .wband-inner > .wdev:first-child{border-top:0}
+  .wdev{--r:139,152,169;padding:4px 0;border-top:1px solid rgba(255,255,255,.045)}
+  .wdev-top{display:flex;align-items:center;gap:8px}
+  .wdev-dot{width:6px;height:6px;border-radius:50%;flex:none;background:rgb(var(--r))}
+  .wdev-name{flex:1;min-width:0;font-size:12px;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .wdev-rate{display:flex;gap:12px;font-size:12px;font-weight:500;font-variant-numeric:tabular-nums}
+  .wdev-rate i{font-style:normal;color:rgb(var(--r))}
   .dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--red)}
   .dot.ok{background:var(--green)}
   .ok-color{color:var(--green)} .warn-color{color:var(--orange)}
@@ -167,7 +193,6 @@
 
   <div class="card">
     <h2>WiFi 连接设备</h2>
-    <div class="row" style="margin-top:0"><span>5G <b id="w5_n">—</b> 台</span><span>2.4G <b id="w24_n">—</b> 台</span></div>
     <div id="wc_list"></div>
   </div>
 
@@ -421,46 +446,152 @@ function renderPin(list, now) {
 //   {"w5":[{"tx":1201,"rx":1080},...],"w24":[...]}
 // 只有协商速率（↓ 下行 = AP 发给设备，↑ 上行 = 设备发给 AP，单位 Mbit/s），不含 MAC；
 // 设备按序号叫「设备1」「设备2」。字段不存在或为 null 表示读不到（显示 —）。
+// 卡片按 5G / 2.4G 分段：小标题是折叠按钮，超过 WC_COLLAPSE_OVER 台默认折叠；
+// 设备行是「状态点 + 设备名 + ↓/↑ 两列数值」，数值按速率色带着色。
 const WC_BANDS = [['w5', '5G'], ['w24', '2.4G']];
+const WC_COLLAPSE_OVER = 6;         // 单个频段超过这个台数，默认折叠
+const WC_STOPS = [                  // 速率 → 颜色 色带（红 → 橙 → 黄 → 绿 → 青 → 蓝）
+  [0, [255, 93, 93]], [120, [255, 176, 32]], [300, [255, 216, 74]],
+  [600, [61, 220, 132]], [900, [53, 208, 197]], [1200, [74, 163, 255]],
+];
+const WC_DIM_RGB = '139,152,169';
 const wcList = document.getElementById('wc_list');
-const wcRows = new Map();                       // "w5:0" -> {row, name, rate}
+const wcBands = new Map();                      // band -> entry
+let wcPrefs = {};                               // 用户手动折叠过的频段（band -> true/false）
+try { wcPrefs = JSON.parse(localStorage.getItem('monWcOpen') || '{}') || {}; } catch (e) { wcPrefs = {}; }
 
 function fmtRate(value) {
   return (typeof value === 'number' && value >= 0) ? Math.round(value) : '—';
 }
 
-function renderClients(clients) {
-  const keys = [];
-  for (const [band, label] of WC_BANDS) {
-    const list = (clients && Array.isArray(clients[band])) ? clients[band] : null;
-    setText(document.getElementById(band + '_n'), list ? list.length : '—');
-    if (!list) continue;
-    for (let idx = 0; idx < list.length; idx++) {
-      const key = band + ':' + idx;
-      keys.push(key);
-      let entry = wcRows.get(key);
-      if (!entry) {
-        const row = document.createElement('div');
-        row.className = 'stat';
-        const name = document.createElement('span');
-        const rate = document.createElement('b');
-        row.appendChild(name); row.appendChild(rate);
-        entry = {row, name, rate};
-        wcRows.set(key, entry);
-      }
-      setText(entry.name, label + ' 设备' + (idx + 1));
-      setText(entry.rate, '↓' + fmtRate(list[idx].tx) + ' ↑' + fmtRate(list[idx].rx) + ' Mbit/s');
+function rateRgb(value) {
+  if (typeof value !== 'number' || value < 0) return null;
+  for (let i = 1; i < WC_STOPS.length; i++) {
+    if (value <= WC_STOPS[i][0]) {
+      const a = WC_STOPS[i - 1], b = WC_STOPS[i];
+      const k = Math.max(0, Math.min(1, (value - a[0]) / (b[0] - a[0])));
+      return [0, 1, 2].map(j => Math.round(a[1][j] + (b[1][j] - a[1][j]) * k));
     }
   }
-  for (const [key, entry] of wcRows) {
-    if (!keys.includes(key)) { entry.row.remove(); wcRows.delete(key); }
+  return WC_STOPS[WC_STOPS.length - 1][1];
+}
+
+function setCssRgb(el, value) {
+  const cur = el.style.getPropertyValue('--r');
+  if (cur !== value) el.style.setProperty('--r', value);
+}
+
+function setBandOpen(band, entry, open, save) {
+  if (save) {
+    wcPrefs[band] = open;
+    try { localStorage.setItem('monWcOpen', JSON.stringify(wcPrefs)); } catch (e) {}
   }
-  const existing_rows = wcList.children;
-  let same_order = existing_rows.length === keys.length;
-  if (same_order) for (let idx = 0; idx < keys.length; idx++) {
-    if (existing_rows[idx] !== wcRows.get(keys[idx]).row) { same_order = false; break; }
+  if (entry.open === open) return;
+  entry.open = open;
+  entry.root.classList.toggle('open', open);
+  entry.hd.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function buildBand(band, label) {
+  const root = document.createElement('div');
+  root.className = 'wband open';
+  const hd = document.createElement('button');
+  hd.type = 'button';
+  hd.className = 'wband-hd';
+  hd.setAttribute('aria-expanded', 'true');
+  const name = document.createElement('span');
+  name.className = 'wband-name';
+  name.textContent = label;
+  const unit = document.createElement('span');
+  unit.className = 'wband-unit';
+  unit.textContent = 'Mbit/s';
+  const cnt = document.createElement('span');
+  cnt.className = 'wband-cnt';
+  cnt.textContent = '— 台';
+  const chev = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  chev.setAttribute('class', 'wband-chev');
+  chev.setAttribute('viewBox', '0 0 12 12');
+  chev.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', 'M4 2l4 4-4 4');
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.8');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  chev.appendChild(path);
+  hd.append(name, unit, cnt, chev);
+  const body = document.createElement('div');
+  body.className = 'wband-body';
+  const inner = document.createElement('div');
+  inner.className = 'wband-inner';
+  body.appendChild(inner);
+  root.append(hd, body);
+
+  const entry = { root, hd, cnt, inner, rows: [], open: true };
+  hd.addEventListener('click', () => setBandOpen(band, entry, !entry.open, true));
+  return entry;
+}
+
+function makeRow() {
+  const row = document.createElement('div');
+  row.className = 'wdev';
+  const top = document.createElement('div');
+  top.className = 'wdev-top';
+  const dot = document.createElement('span');
+  dot.className = 'wdev-dot';
+  const name = document.createElement('span');
+  name.className = 'wdev-name';
+  const rate = document.createElement('span');
+  rate.className = 'wdev-rate';
+  const dl = document.createElement('i');
+  const ul = document.createElement('i');
+  rate.append(dl, ul);
+  top.append(dot, name, rate);
+  row.appendChild(top);
+  return { row, name, dl, ul };
+}
+
+function paintRate(el, arrow, value) {
+  setText(el, arrow + fmtRate(value));
+  const rgb = rateRgb(value);
+  setCssRgb(el, rgb ? rgb.join(',') : WC_DIM_RGB);
+}
+
+function renderClients(clients) {
+  for (const [band, label] of WC_BANDS) {
+    const list = (clients && Array.isArray(clients[band])) ? clients[band] : null;
+    let entry = wcBands.get(band);
+    if (!entry) {
+      entry = buildBand(band, label);
+      wcBands.set(band, entry);
+      wcList.appendChild(entry.root);
+    }
+    setText(entry.cnt, (list ? list.length : '—') + ' 台');
+    // 用户手动点过就用用户的，否则按台数自动折叠（超过 WC_COLLAPSE_OVER 台）
+    const open = wcPrefs[band] !== undefined ? !!wcPrefs[band] : (!list || list.length <= WC_COLLAPSE_OVER);
+    setBandOpen(band, entry, open, false);
+
+    const count = list ? list.length : 0;
+    while (entry.rows.length < count) {
+      const r = makeRow();
+      entry.rows.push(r);
+      entry.inner.appendChild(r.row);
+    }
+    while (entry.rows.length > count) entry.rows.pop().row.remove();
+    for (let idx = 0; idx < count; idx++) {
+      const r = entry.rows[idx], c = list[idx] || {};
+      setText(r.name, '设备' + (idx + 1));
+      paintRate(r.dl, '↓', c.tx);
+      paintRate(r.ul, '↑', c.rx);
+      const txv = (typeof c.tx === 'number' && c.tx >= 0) ? c.tx : -1;
+      const rxv = (typeof c.rx === 'number' && c.rx >= 0) ? c.rx : -1;
+      const rgb = rateRgb(Math.max(txv, rxv));
+      setCssRgb(r.row, rgb ? rgb.join(',') : WC_DIM_RGB);
+      const tip = '协商速率：下行 ' + fmtRate(c.tx) + ' / 上行 ' + fmtRate(c.rx) + ' Mbit/s';
+      if (r.row.title !== tip) r.row.title = tip;
+    }
   }
-  if (!same_order) for (const key of keys) wcList.appendChild(wcRows.get(key).row);
 }
 
 // ---- 断网横幅 ----

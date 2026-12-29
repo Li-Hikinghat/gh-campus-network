@@ -29,6 +29,7 @@
   .stat{display:flex;justify-content:space-between;padding:4px 0;border-top:1px dashed var(--line);font-size:12px}
   .stat:first-of-type{border-top:0}
   .stat span{color:var(--dim)} .stat b{font-weight:500;font-variant-numeric:tabular-nums}
+  #wc_list{margin-top:6px}
   .dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--red)}
   .dot.ok{background:var(--green)}
   .ok-color{color:var(--green)} .warn-color{color:var(--orange)}
@@ -165,10 +166,9 @@
   </div>
 
   <div class="card">
-    <h2>LAN 实时速率（对客户端方向）</h2>
-    <div class="big"><span id="lan_tx">—</span><span class="unit">/s ↓ 到客户端</span></div>
-    <div class="row"><span>来自客户端 <b id="lan_rx">—</b>/s ↑</span></div>
-    <canvas id="c_lan"></canvas>
+    <h2>WiFi 连接设备</h2>
+    <div class="row" style="margin-top:0"><span>5G <b id="w5_n">—</b> 台</span><span>2.4G <b id="w24_n">—</b> 台</span></div>
+    <div id="wc_list"></div>
   </div>
 
   <div class="card">
@@ -210,7 +210,7 @@
 const HIST_SECONDS = 180;                       // 曲线覆盖时长
 let interval = parseFloat(localStorage.getItem('monIv')) || 2;
 let MAXPTS = ptsFor(interval);
-const H = {cpu:[], mem:[], conn:[], dioR:[], dioW:[], wanRx:[], wanTx:[], lanRx:[], lanTx:[],
+const H = {cpu:[], mem:[], conn:[], dioR:[], dioW:[], wanRx:[], wanTx:[],
            w5Rx:[], w5Tx:[], w24Rx:[], w24Tx:[]};
 
 function ptsFor(iv) { return Math.max(30, Math.round(HIST_SECONDS / iv)); }
@@ -416,6 +416,53 @@ function renderPin(list, now) {
   setText(pinAge, ageText(age) + (stale ? ' · 已过时' : ''));
 }
 
+// ---- WiFi 连接设备 ----
+// 采集器每 10 秒读一次 iwinfo assoclist（5G=rax0，2.4G=ra0），d.clients 形状：
+//   {"w5":[{"tx":1201,"rx":1080},...],"w24":[...]}
+// 只有协商速率（↓ 下行 = AP 发给设备，↑ 上行 = 设备发给 AP，单位 Mbit/s），不含 MAC；
+// 设备按序号叫「设备1」「设备2」。字段不存在或为 null 表示读不到（显示 —）。
+const WC_BANDS = [['w5', '5G'], ['w24', '2.4G']];
+const wcList = document.getElementById('wc_list');
+const wcRows = new Map();                       // "w5:0" -> {row, name, rate}
+
+function fmtRate(value) {
+  return (typeof value === 'number' && value >= 0) ? Math.round(value) : '—';
+}
+
+function renderClients(clients) {
+  const keys = [];
+  for (const [band, label] of WC_BANDS) {
+    const list = (clients && Array.isArray(clients[band])) ? clients[band] : null;
+    setText(document.getElementById(band + '_n'), list ? list.length : '—');
+    if (!list) continue;
+    for (let idx = 0; idx < list.length; idx++) {
+      const key = band + ':' + idx;
+      keys.push(key);
+      let entry = wcRows.get(key);
+      if (!entry) {
+        const row = document.createElement('div');
+        row.className = 'stat';
+        const name = document.createElement('span');
+        const rate = document.createElement('b');
+        row.appendChild(name); row.appendChild(rate);
+        entry = {row, name, rate};
+        wcRows.set(key, entry);
+      }
+      setText(entry.name, label + ' 设备' + (idx + 1));
+      setText(entry.rate, '↓' + fmtRate(list[idx].tx) + ' ↑' + fmtRate(list[idx].rx) + ' Mbit/s');
+    }
+  }
+  for (const [key, entry] of wcRows) {
+    if (!keys.includes(key)) { entry.row.remove(); wcRows.delete(key); }
+  }
+  const existing_rows = wcList.children;
+  let same_order = existing_rows.length === keys.length;
+  if (same_order) for (let idx = 0; idx < keys.length; idx++) {
+    if (existing_rows[idx] !== wcRows.get(keys[idx]).row) { same_order = false; break; }
+  }
+  if (!same_order) for (const key of keys) wcList.appendChild(wcRows.get(key).row);
+}
+
 // ---- 断网横幅 ----
 // 判定全部在路由器上做（/usr/libexec/monitor-health.sh），页面只负责显示。
 // 这样"为什么没网"只有一处口径，面板、手工排查、以后加的告警都用同一句话。
@@ -542,13 +589,11 @@ async function tick() {
     document.getElementById('conn_bar').style.width = Math.min(100, cpct) + '%';
     setText(document.getElementById('conn_pct'), cpct.toFixed(1) + '%');
 
-    const wan = d.net.wan, lan = d.net.lan;
+    const wan = d.net.wan;
     setText(document.getElementById('wan_rx'), fmtB(wan.rx));
     setText(document.getElementById('wan_tx'), fmtB(wan.tx));
     if (d.phys) setText(document.getElementById('phys'),
       '↓' + fmtB(d.phys.rx) + '/s  ↑' + fmtB(d.phys.tx) + '/s');
-    setText(document.getElementById('lan_rx'), fmtB(lan.rx));
-    setText(document.getElementById('lan_tx'), fmtB(lan.tx));
     if (d.wifi) {
       // AP 接口方向：tx = 路由器发给客户端（下行），rx = 客户端发来（上行）
       const w5 = d.wifi.r5, w24 = d.wifi.r24;
@@ -565,11 +610,11 @@ async function tick() {
     setText(document.getElementById('t_sess'), '↓' + fmtB(d.net.s_rx) + '  ↑' + fmtB(d.net.s_tx));
 
     renderPin(d.pin || [], d.t || 0);
+    renderClients(d.clients);
     renderHealth(d.health, d.t || 0);
 
     H.cpu.push(cpu); H.mem.push(d.mem.pct); H.conn.push(d.conn.n);
     H.wanRx.push(wan.rx); H.wanTx.push(wan.tx);
-    H.lanRx.push(lan.rx); H.lanTx.push(lan.tx);
     for (const k in H) while (H[k].length > MAXPTS) H[k].shift();
 
     draw('c_cpu', [H.cpu]);
@@ -577,7 +622,6 @@ async function tick() {
     draw('c_conn', [H.conn]);
     if (showDisk) draw('c_dio', [H.dioR, H.dioW]);
     draw('c_wan', [H.wanRx, H.wanTx]);
-    draw('c_lan', [H.lanRx, H.lanTx]);
     draw('c_wifi', [H.w5Rx, H.w5Tx, H.w24Rx, H.w24Tx]);
   } catch (e) {
     document.getElementById('dot').className = 'dot';
@@ -615,7 +659,7 @@ applyInterval(interval, true);
 window.addEventListener('resize', () => {
   draw('c_cpu', [H.cpu]); draw('c_mem', [H.mem]); draw('c_conn', [H.conn]);
   draw('c_dio', [H.dioR, H.dioW]);
-  draw('c_wan', [H.wanRx, H.wanTx]); draw('c_lan', [H.lanRx, H.lanTx]);
+  draw('c_wan', [H.wanRx, H.wanTx]);
   draw('c_wifi', [H.w5Rx, H.w5Tx, H.w24Rx, H.w24Tx]);
 });
 </script>

@@ -18,6 +18,53 @@ NAP="sleep 1"
 # "为什么没网"的判定库。取不到就当没有 —— 面板主功能不能因为一段可选 UI 挂掉。
 . /usr/libexec/monitor-health.sh 2>/dev/null
 
+# ---- WiFi 连接设备（协商速率）----
+# iwinfo <接口> assoclist 每台设备是一段：MAC 行 + RX/TX 两行（老固件可能没有速率行）。
+# 只把速率（Mbit/s，取整）写进 JSON，MAC 不输出；页面按序号叫「设备1」「设备2」。
+# 5G + 2.4G 各查一次实测约 7 ms CPU，所以跟慢刷新一起 10 秒查一次。
+assoc_json() { # $1=无线接口
+    if assoc_raw=$(iwinfo "$1" assoclist 2>/dev/null); then
+        printf '%s\n' "$assoc_raw" | awk '
+            function rate_of(rate_line) {
+                if (match(rate_line, /[0-9]+(\.[0-9]+)? MBit\/s/)) {
+                    return int(substr(rate_line, RSTART, RLENGTH) + 0.5)
+                }
+                return -1
+            }
+            function flush_station() {
+                if (!station_open) return
+                if (station_count > 0) printf ","
+                printf "{\"tx\":%d,\"rx\":%d}", station_tx, station_rx
+                station_count++
+                station_open = 0
+            }
+            BEGIN { printf "["; station_count = 0; station_open = 0 }
+            /^[0-9A-Fa-f][0-9A-Fa-f]:/ {
+                flush_station()
+                station_open = 1
+                station_tx = -1
+                station_rx = -1
+                next
+            }
+            $1 == "TX:" { station_tx = rate_of($0); next }
+            $1 == "RX:" { station_rx = rate_of($0); next }
+            END { flush_station(); printf "]" }
+        '
+    else
+        printf 'null'
+    fi
+}
+
+collect_clients() {
+    clients_w5=$(assoc_json "$R5_IF")
+    clients_w24=$(assoc_json "$R24_IF")
+    if [ "$clients_w5" = "null" ] && [ "$clients_w24" = "null" ]; then
+        printf 'null'
+    else
+        printf '{"w5":%s,"w24":%s}' "$clients_w5" "$clients_w24"
+    fi
+}
+
 # 统一日志：event=<事件> level=<级别> ts=<epoch>；只在异常时写，不刷正常采样
 mon_log() { # mon_log <level> <event> <message...>
     mon_level=$1; mon_event=$2; shift 2
@@ -35,6 +82,7 @@ disk='{"root":{"used":0,"total":1,"pct":0},"tmp":{"used":0,"total":1,"pct":0}}'
 share='{"used":0,"total":1,"avail":0,"pct":0}'
 emmc='{"life":"-","eol":"-"}'
 has_disk=0
+clients='null'
 
 # 上一轮状态：total idle now wan_rx wan_tx lan_rx lan_tx dio_r dio_w phys_rx phys_tx r24_rx r24_tx r5_rx r5_tx
 state="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
@@ -92,6 +140,9 @@ while :; do
         } &
         _h=$(health_json 2>/dev/null)
         [ -n "$_h" ] && health=$_h
+
+        # WiFi 连接设备：5G / 2.4G 的关联设备与协商速率，跟慢刷新同节拍（10 秒）
+        clients=$(collect_clients)
     fi
 
     pinf=""
@@ -102,6 +153,8 @@ while :; do
     # 而我们传的是一段已经转义好的 JSON，被解释一次就坏了。
     MG_HEALTH=$health
     export MG_HEALTH
+    MG_CLIENTS=$clients
+    export MG_CLIENTS
 
     out=$(awk -v st="$state" \
               -v srxa="$s_rx" -v stxa="$s_tx" -v disk="$disk" -v share="$share" -v emmc="$emmc" \
@@ -114,6 +167,8 @@ while :; do
     }
     BEGIN {
         epoch = systime()
+        clients_json = ENVIRON["MG_CLIENTS"]
+        if (clients_json == "") clients_json = "null"
 
         n = split(st, S, " ")
         p_total = S[1] + 0; p_idle = S[2] + 0; p_now = S[3] + 0
@@ -207,7 +262,7 @@ while :; do
         printf "\"wifi\":{\"r24\":{\"rx\":%.0f,\"tx\":%.0f},\"r5\":{\"rx\":%.0f,\"tx\":%.0f}},", a_rx, a_tx, b_rx, b_tx
         printf "\"conn\":{\"n\":%.0f,\"max\":%.0f},", conn, cmax
         printf "\"dio\":{\"r\":%.0f,\"w\":%.0f,\"r_total\":%.0f,\"w_total\":%.0f},", dio_r, dio_w, drd, dwr
-        printf "\"has_disk\":%s,\"emmc\":%s,\"pin\":[%s],\"health\":%s}\n", (has_disk ? "true" : "false"), emmc, plist, ENVIRON["MG_HEALTH"]
+        printf "\"has_disk\":%s,\"emmc\":%s,\"clients\":%s,\"pin\":[%s],\"health\":%s}\n", (has_disk ? "true" : "false"), emmc, clients_json, plist, ENVIRON["MG_HEALTH"]
 
         printf "%.0f %.0f %.3f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", \
             total, idle, nowf, wr, wt, lr, lt, drd, dwr, pr, pt, ar, at, br, bt > "/dev/stderr"

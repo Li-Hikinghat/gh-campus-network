@@ -767,6 +767,8 @@ uci commit network
 
 场景：校园网WiFi速度太低，无法使用，用户想把自己的路由器当 AP，让有校园账号的人连 2.4G 后**各自在门户登录**，不共享账号、不走本机 NAT/UA3F。
 
+**装之前先提醒用户告知校园网 WiFi 的名称（SSID）**：下面第 2 步的开放 SSID 就用这个名称，安装时一并设好，省得装完再改 `.dat` 重启 WiFi。
+
 **先验证端口允许多 MAC**（不做这步后面全是白工）：
 
 ```sh
@@ -782,8 +784,8 @@ ip link del mactest0
 ```sh
 # 1) 先让守进程/看门狗自适应接口（脚本已读 ubus l3_device，无需改）
 # 2) 开放 SSID（.dat，必须重启生效；多数 MTK 固件 iwpriv 被禁）
-sed -i 's/^SSID1=.*/SSID1=<开放SSID>/'      /etc/wireless/mediatek/<soc>.dbdc.b0.dat
-sed -i 's/^AuthMode=.*/AuthMode=OPEN/'     /etc/wireless/mediatek/<soc>.dbdc.b0.dat
+sed -i 's/^SSID1=.*/SSID1=<校园网WiFi名称>/' /etc/wireless/mediatek/<soc>.dbdc.b0.dat
+sed -i 's/^AuthMode=.*/AuthMode=OPEN/' /etc/wireless/mediatek/<soc>.dbdc.b0.dat
 sed -i 's/^EncrypType=.*/EncrypType=NONE/' /etc/wireless/mediatek/<soc>.dbdc.b0.dat
 
 # 3) 建桥
@@ -835,9 +837,11 @@ sh monitor/install.sh
 结构：`monitor-daemon`（1 秒采样 → `/tmp/monitor.json`）+ `/www/cgi-bin/monitor`（CGI 吐 JSON）+ `/www/monitor/index.html`（单文件页面，无外部依赖）。
 
 **面板有这些卡**：CPU（占用/温度/负载）、内存、系统存储、连接数、WAN（含"物理口合计"）、
-LAN（对客户端方向）、无线 5G/2.4G（各自上下行）、累计流量；有 eMMC/U 盘时才显示硬盘卡（读写速率、容量、健康度），
+WiFi 连接设备（5G / 2.4G 各几台，每台按序号叫「设备N」并显示协商速率）、无线 5G/2.4G（各自上下行）、累计流量；有 eMMC/U 盘时才显示硬盘卡（读写速率、容量、健康度），
 没有外置盘（块设备与容量挂载点都不存在）时整块不显示，累计流量里的硬盘累计读/写两行也一并隐藏。
 装了 DNS 钉住（选做 D）时还会多一张 **DNS 钉住** 卡：按服务/主域合并成若干行，右侧只有状态——`正常` 绿、`异常` 黄、`直连` 红、`静默` 灰，超过 20 分钟没更新标「已过时」；标题旁「详情」进入独立详情页。
+
+**WiFi 连接设备**卡读 `iwinfo <接口> assoclist`（5G 用 `rax0`、2.4G 用 `ra0`，接口名可用 `R5_IF` / `R24_IF` 覆盖），跟慢刷新同节拍、10 秒查一次：实测一对查询约 7 ms CPU（约 0.07% 单核），显示速率不吃性能。每台只显示匿名序号「设备N」与协商速率（`↓` 下行 = AP 发给设备，`↑` 上行 = 设备发给 AP，Mbit/s 取整），不输出 MAC 与主机名；JSON 的 `clients` 为 `{"w5":[{"tx":1201,"rx":1080},…],"w24":[…]}`，拿不到速率记 `-1`，整个字段为 `null` 或缺失（`iwinfo` 调不通）时页面显示 `—`。
 
 #### 断网原因横幅
 

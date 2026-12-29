@@ -64,7 +64,7 @@ description: 在 OpenWrt/ImmortalWrt 上为校园网做自动认证与防共享�
 
 ## 升级步骤
 
-升级时按首次安装的同一方式重新运行 `scripts/install.sh`，参数照旧（`<账号> <密码> --vlan <楼栋VLAN>`，需要试切默认出口再加 `--switch`）。先加 `--dry-run` 可只读查看计划，不写任何文件、配置或服务。
+升级时把完整的 `scripts/` 目录上传到路由器，在包含 `scripts/` 的目录重新运行安装脚本，参数照旧（`<账号> <密码> --vlan <楼栋VLAN>`，需要试切默认出口再加 `--switch`）。先加 `--dry-run` 可只读查看计划，不写任何文件、配置或服务。
 
 ```sh
 sh scripts/install.sh <账号> <密码> --vlan <楼栋VLAN> --dry-run

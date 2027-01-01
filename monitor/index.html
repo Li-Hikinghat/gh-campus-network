@@ -33,6 +33,11 @@
   .stat{display:flex;justify-content:space-between;padding:4px 0;border-top:1px dashed var(--line);font-size:12px}
   .stat:first-of-type{border-top:0}
   .stat span{color:var(--dim)} .stat b{font-weight:500;font-variant-numeric:tabular-nums}
+  /* 流量标签文字颜色与对应折线一致：蓝 下行/读，橙 上行/写，绿/紫 2.4G 下行/上行 */
+  .row span.fl-blue,.big.fl-blue{color:var(--blue)}
+  .row span.fl-orange{color:var(--orange)}
+  .row span.fl-green{color:var(--green)}
+  .row span.fl-purple{color:var(--purple)}
   /* ---- WiFi 连接设备：5G / 2.4G 小标题可折叠，设备行按速率渐变着色 ---- */
   .wband + .wband{margin-top:8px;padding-top:2px;border-top:1px solid rgba(255,255,255,.04)}
   .wband-hd{display:flex;align-items:center;gap:7px;width:100%;padding:5px 8px;margin:0 -8px;
@@ -44,7 +49,7 @@
   .wband-unit{font-size:10px;color:var(--dim);letter-spacing:.02em;margin-top:2px}
   .wband-cnt{margin-left:auto;font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums;
              padding:1px 7px;border-radius:999px;background:rgba(255,255,255,.05)}
-  .wband-chev{width:12px;height:12px;flex:none;color:var(--dim);transition:transform .18s ease}
+  .wband-chev{width:16px;height:16px;flex:none;color:var(--dim);transition:transform .18s ease}
   .wband.open .wband-chev{transform:rotate(90deg)}
   .wband-body{display:grid;grid-template-rows:0fr;transition:grid-template-rows .2s ease}
   .wband.open .wband-body{grid-template-rows:1fr}
@@ -56,6 +61,7 @@
   .wdev-name{flex:1;min-width:0;font-size:12px;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .wdev-rate{display:flex;gap:12px;font-size:12px;font-weight:500;font-variant-numeric:tabular-nums}
   .wdev-rate i{font-style:normal;color:rgb(var(--r))}
+  .wdev-arr{display:inline-block;margin-right:5px;font-size:18px;font-weight:600;line-height:1;vertical-align:-0.05em}
   .dot{width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--red)}
   .dot.ok{background:var(--green)}
   .ok-color{color:var(--green)} .warn-color{color:var(--orange)}
@@ -166,7 +172,7 @@
   <div class="card" id="disk_card">
     <h2>硬盘 eMMC（外置盘）</h2>
     <div class="big"><span id="dio_total">—</span><span class="unit">/s</span></div>
-    <div class="row"><span>读 <b id="dio_r">—</b>/s</span><span>写 <b id="dio_w">—</b>/s</span></div>
+    <div class="row"><span><span class="fl-blue">读</span> <b id="dio_r">—</b>/s</span><span><span class="fl-orange">写</span> <b id="dio_w">—</b>/s</span></div>
     <div class="bar disk"><i id="share_bar"></i></div>
     <div class="stat"><span>已用 / 总容量</span><b id="share_used">—</b></div>
     <div class="stat"><span>剩余可用</span><b id="share_avail">—</b></div>
@@ -185,8 +191,8 @@
 
   <div class="card">
     <h2>WAN 实时速率</h2>
-    <div class="big"><span id="wan_rx">—</span><span class="unit">/s ↓</span></div>
-    <div class="row"><span>上传 <b id="wan_tx">—</b>/s</span></div>
+    <div class="big fl-blue"><span id="wan_rx">—</span><span class="unit">/s ↓</span></div>
+    <div class="row"><span><span class="fl-orange">上传</span> <b id="wan_tx">—</b>/s</span></div>
     <div class="row"><span>物理口合计 <b id="phys">—</b></span></div>
     <canvas id="c_wan"></canvas>
   </div>
@@ -198,10 +204,10 @@
 
   <div class="card">
     <h2>无线（5G / 2.4G）</h2>
-    <div class="row" style="margin-top:0"><span>5G 下行（到客户端） <b id="w5_down">—</b>/s</span></div>
-    <div class="row" style="margin-top:2px"><span>5G 上行（来自客户端） <b id="w5_up">—</b>/s</span></div>
-    <div class="row" style="margin-top:6px"><span>2.4G 下行 <b id="w24_down">—</b>/s</span></div>
-    <div class="row" style="margin-top:2px"><span>2.4G 上行 <b id="w24_up">—</b>/s</span></div>
+    <div class="row" style="margin-top:0"><span><span class="fl-blue">5G 下行</span>（到客户端） <b id="w5_down">—</b>/s</span></div>
+    <div class="row" style="margin-top:2px"><span><span class="fl-orange">5G 上行</span>（来自客户端） <b id="w5_up">—</b>/s</span></div>
+    <div class="row" style="margin-top:6px"><span><span class="fl-green">2.4G 下行</span> <b id="w24_down">—</b>/s</span></div>
+    <div class="row" style="margin-top:2px"><span><span class="fl-purple">2.4G 上行</span> <b id="w24_up">—</b>/s</span></div>
     <canvas id="c_wifi"></canvas>
   </div>
 
@@ -237,6 +243,11 @@ let interval = parseFloat(localStorage.getItem('monIv')) || 2;
 let MAXPTS = ptsFor(interval);
 const H = {cpu:[], mem:[], conn:[], dioR:[], dioW:[], wanRx:[], wanTx:[],
            w5Rx:[], w5Tx:[], w24Rx:[], w24Tx:[]};
+
+// 流量标签文字颜色与折线共用同一组颜色（取自 CSS :root 的 --blue / --orange / --green / --purple）
+const FLOW_COLOR_VARS = ['--blue', '--orange', '--green', '--purple'];
+const FLOW_COLORS = FLOW_COLOR_VARS.map(name =>
+  getComputedStyle(document.documentElement).getPropertyValue(name).trim());
 
 function ptsFor(iv) { return Math.max(30, Math.round(HIST_SECONDS / iv)); }
 
@@ -275,7 +286,7 @@ function draw(id, series) {
   const n = Math.max(...series.map(s => s.length), 2);
   series.forEach((data, si) => {
     if (data.length < 2) return;
-    const color = ['#4aa3ff','#ffb020','#3ddc84','#b58cff'][si % 4];
+    const color = FLOW_COLORS[si % FLOW_COLORS.length];
     ctx.beginPath();
     data.forEach((v, i) => {
       const x = (i / (n - 1)) * w;
@@ -546,6 +557,12 @@ function makeRow() {
   rate.className = 'wdev-rate';
   const dl = document.createElement('i');
   const ul = document.createElement('i');
+  const dlArrow = document.createElement('span');
+  dlArrow.className = 'wdev-arr';
+  const ulArrow = document.createElement('span');
+  ulArrow.className = 'wdev-arr';
+  dl.append(dlArrow, document.createTextNode(''));
+  ul.append(ulArrow, document.createTextNode(''));
   rate.append(dl, ul);
   top.append(dot, name, rate);
   row.appendChild(top);
@@ -553,7 +570,8 @@ function makeRow() {
 }
 
 function paintRate(el, arrow, value) {
-  setText(el, arrow + fmtRate(value));
+  setText(el.firstChild, arrow);
+  setText(el.lastChild, fmtRate(value));
   const rgb = rateRgb(value);
   setCssRgb(el, rgb ? rgb.join(',') : WC_DIM_RGB);
 }

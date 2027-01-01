@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+START=21
+STOP=10
+start() {
+  [ -x /usr/libexec/netscope.sh ] && /usr/libexec/netscope.sh sync >/dev/null 2>&1
+}
+stop() {
+  [ -x /usr/libexec/netscope.sh ] && /usr/libexec/netscope.sh down >/dev/null 2>&1
+}
+reload() {
+  start
+}

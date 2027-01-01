@@ -35,6 +35,10 @@ campus-network/
 │   ├── edge-dns.sh                # DNS 钉住（评分 + 多 A/AAAA + IPv6 双栈 + 首次自动建池）：域名钉到"当前可用"的边缘 IP，向面板上报钉住状态
 │   ├── edge-dns.conf.example      # 候选 IP 配置样例（host|探测URL[|候选IP[|测速URL]]，候选可留空自动问 DoH）
 │   ├── edge-dns.env.example       # 全部 EDNS_* 环境变量样例（运维可调 / 内部与排障 / 离线测试桩三栏）
+│   ├── netscope.sh                # 境外非白名单限速：观察/限速/关闭（iptables + ipset + hashlimit）
+│   ├── netscope.env.example       # 白名单、放行网段、限速参数样例
+│   ├── netscope.init              # 开机 sync / 停止 down
+│   ├── firewall.netscope.dsh      # fw3 include：重载后重新 sync
 │   ├── wifi24off.init             # 关 2.4G AP（等 ra0 出现再 down）
 │   ├── apbridge.init              # 开机把 ra0 挪进 br-campus（一次性任务）
 │   ├── firewall.dsh               # 封 Teredo
@@ -49,6 +53,7 @@ campus-network/
 │   ├── net-state.md               # "有网/没网"的口径：五态理由、判据顺序、新增模块怎么写
 │   ├── probe-cadence.md           # 探测节拍实测：路由器各脚本的真实间隔 + 小米设备的行为
 │   ├── edge-dns.md                # DNS 钉住：判定方法、评分/池规则、IPv6 与自动建池、客户端侧坑、故障注入与回滚
+│   ├── netscope.md                # 境外非白名单限速：策略、规则、文件清单、运维与实测数据
 │   ├── logging.md                 # 日志约定：统一字段、级别、tag、轮转、限频、logd 容量与隐私口径
 │   └── interfaces.md              # 对外接口契约：edge-dns.status、net-state/edge-dns/install CLI、安装摘要、隐私工具
 ├── tests/

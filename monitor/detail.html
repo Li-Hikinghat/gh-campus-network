@@ -39,10 +39,13 @@
   tr.grp td{padding:10px 12px 6px;border-top:1px solid var(--line);background:rgba(74,163,255,.04)}
   tbody tr:first-child td{border-top:0}
   .gname{font-weight:600;font-size:13px}
-  .gtoggle{margin-left:8px;padding:1px 7px;border:1px solid var(--line);border-radius:6px;background:#141920;
-           color:var(--dim);font:inherit;font-size:11px;line-height:1.5;cursor:pointer}
+  .gtoggle{margin-left:8px;display:inline-flex;align-items:center;gap:4px;padding:1px 7px;
+           border:1px solid var(--line);border-radius:6px;background:#141920;
+           color:var(--dim);font:inherit;font-size:11px;line-height:1.5;cursor:pointer;
+           vertical-align:middle}
   .gtoggle:hover{color:var(--fg);border-color:#3b4656}
   .gtoggle:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+  .gtoggle .gt-arr{display:inline-block;font-size:18px;font-weight:600;line-height:1}
   .gmeta{margin-left:10px;font-size:11px;color:var(--dim)}
   tbody tr[hidden]{display:none}
   .st{font-weight:500}
@@ -227,10 +230,13 @@ function makeRow(kind) {
     const groupName = document.createElement('span'); groupName.className = 'gname';
     const groupToggle = document.createElement('button');
     groupToggle.type = 'button'; groupToggle.className = 'gtoggle';
+    const groupToggleArrow = document.createElement('span'); groupToggleArrow.className = 'gt-arr';
+    const groupToggleLabel = document.createElement('span'); groupToggleLabel.className = 'gt-label';
+    groupToggle.append(groupToggleArrow, groupToggleLabel);
     const groupMeta = document.createElement('span'); groupMeta.className = 'gmeta';
     cellElement.appendChild(groupName); cellElement.appendChild(groupToggle); cellElement.appendChild(groupMeta);
     rowElement.appendChild(cellElement);
-    return {rowElement, groupName, groupToggle, groupMeta};
+    return {rowElement, groupName, groupToggle, groupToggleArrow, groupToggleLabel, groupMeta};
   }
   const cells = [];
   for (let index = 0; index < 6; index++) {
@@ -299,7 +305,8 @@ function render(list, now) {
       row.groupToggle.setAttribute('aria-expanded', String(!collapsed));
       row.groupToggle.setAttribute('aria-label', (collapsed ? '展开 ' : '折叠 ') + group.label);
       row.groupToggle.title = collapsed ? '展开该大类的域名列表' : '折叠该大类的域名列表';
-      setText(row.groupToggle, collapsed ? '▸ 展开' : '▾ 折叠');
+      setText(row.groupToggleArrow, collapsed ? '▸' : '▾');
+      setText(row.groupToggleLabel, collapsed ? '展开' : '折叠');
     } else {
       const entry = item.entry;
       const state = pinState(entry);

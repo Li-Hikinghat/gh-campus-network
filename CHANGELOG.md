@@ -4,6 +4,11 @@
 
 以下记录保留原文和当时的章节编号。当前部署步骤见[部署手册](SKILL.md)。
 
+- 2027-01-01 **新增境外非白名单限速（选做 H，netscope）**：
+  - **策略**：按目的地址把所有流量分为白名单设备（`NS_WL`，静态 IP ＋ DHCP 租约主机名动态匹配）、edge-dns 钉住地址（`NS_EDGE`）、Apple/Microsoft 网段（`NS_BIG3`）、国内 IPv4 网段（`NS_CN`，每日 04:17 更新）、本地网段（`NS_LOCAL`）与“其他境外”；`enforce` 模式仅对“其他境外”进出双向按设备做 10 KB/s（突发 20 KB）令牌桶限速，白名单与其他放行集合直接放行，`observe` 模式只做计数，`off` 只拆规则跳转。
+  - **数据路径**：mangle `PREROUTING` 在 `UA3F` 之前插入 `NS_ENF_SKIP`（命中放行集合则 `RETURN` 继续走 `UA3F`，否则 `ACCEPT` 跳过 `UA3F`）；filter `FORWARD` 最前面挂 `NS_ENF_OUT` / `NS_ENF_IN`，链内按 `NS_WL → NS_EDGE → NS_BIG3 → NS_CN → NS_LOCAL` 顺序放行后用 hashlimit 丢弃超额包；7 个 ipset 集合由“临时集合 + 条目数校验 + `ipset swap`”原子重建。
+  - **脚本与钩子**：新增 `scripts/netscope.sh`（`sync` / `tick` / `observe` / `enforce` / `off` / `down` / `update-cn` / `status`）、`scripts/netscope.env.example`、`scripts/netscope.init`、`scripts/firewall.netscope.dsh`；`tick` 每分钟同步集合、写 `observe.csv` 与 `devices.csv` 的状态与计数器，CSV 超限轮转为 `.1`；日志落 `/etc/netscope/data/events.log`。
+  - **文档**：SKILL 新增选做 H 部署、验证与运维步骤，新增 `reference/netscope.md` 记录策略、规则、文件清单、实测数据与卸载步骤；README、TREE 同步。实测 7 个集合合计约 176.8 KB 内核内存，`tick` 240–380 ms，部署前后 `MemAvailable` 759.9 → 756–758 MB。
 - 2026-12-29 **v1.2.2（预发布）：面板 WiFi 连接设备卡改版与 2.4G 透明 AP 文档提醒**：
   - **面板**：LAN 速率卡换成 WiFi 连接设备卡——删掉「LAN 实时速率（对客户端方向）」方块，换成「WiFi 连接设备」——按 5G、2.4G 分两段，小标题行带 `Mbit/s`、台数徽标与折叠箭头，单频段超过 6 台默认折叠（手动点过会记住选择）；设备行是状态点 + 匿名序号「设备1」「设备2」 + `↓` 下行 / `↑` 上行协商速率（Mbit/s 取整），数值和状态点按较高速率在红→橙→黄→绿→青→蓝色带上连续着色。采集器每 10 秒（慢刷新节拍）读一次 `iwinfo <接口> assoclist`（5G 用 `rax0`、2.4G 用 `ra0`，可用 `R5_IF` / `R24_IF` 覆盖），实测一对查询约 7 ms CPU（约 0.07% 单核），远不到需要放弃显示速率的程度；JSON 新增 `clients` 字段（`{"w5":[{"tx":1201,"rx":1080},…],"w24":[…]}`，`tx` 下行、`rx` 上行，-1 表示拿不到该方向速率），不含 MAC 与主机名；`iwinfo` 调不通时整个字段为 `null`，页面显示 `—`。卡片圆角改为 12px、标题前加小竖条、悬停描边微亮；设备列表改为可折叠的网管式列表，卡片高度保持一致，SKILL 面板章节同步。
   - **文档**：SKILL 选做 B「2.4G 做透明 AP」补提醒，装之前先问用户校园网 WiFi 的名称（SSID），安装时把开放 SSID 一并设成它。

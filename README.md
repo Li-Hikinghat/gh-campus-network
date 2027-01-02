@@ -67,7 +67,7 @@
 - 占用大头仍是 UA3F：安装文件 15.20 MB，运行 RSS ≈20.9 MB；自动认证部分（campus-drcom 加它直接引用的三份库 net-lib.sh、lan-gate.sh、wan-probe.sh）约 40 KB 储存、1.0 MB 内存。campus-drcom 启动即 `source net-lib.sh` 与 `source lan-gate.sh`，缺了会直接退出，所以精简要保留这两份库（net-lib.sh 还会 source wan-probe.sh）。
 - 内存随并发连接数上升：UA3F 空闲 ≈21 MB，100 条并发 ≈27 MB、500 条 ≈41 MB、1000 条 ≈54–55 MB、2000 条 ≈72 MB（每千条约 +25–33 MB）；连接断开后 RSS 2 分钟内不回落，只释放文件描述符。
 - 跨版本全量占用（含 OpenWrt 基础系统与内核，1100 条并发连接）：OpenWrt 21.02.7 ≈88 MB、22.03.7 ≈94 MB、23.05.6 ≈93 MB、24.10.8 ≈98 MB、25.12.7 ≈97 MB（空闲时约 55–66 MB，UA3F 在 1100 条时 RSS ≈47–49 MB）。128 MB 内存可跑完 1100 连接（25.12 仅余 ≈3 MB 可用），96 MB 会 OOM。**路由器内存要求：最少 128 MB，推荐 256 MB 及以上。**
-- 可选增量：看护脚本（net-guardian.sh，四个角色，含 4 个 init 包装与 guardian-gate.dsh）+64.2 KB / 每个常驻角色 +1.0 MB（伪装闸门另加跳转 uhttpd 0.6 MB，即 +1.6 MB；进程看门狗走 cron，0，瞬间 ≈1.5 MB）；其余公共库与钩子 +18.6 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0（峰值 ≈3 MB）；netscope +92 KB / 0（cron 每分钟 tick，单轮 240–380 ms；7 个 ipset 集合内核内存约 176.8 KB）；diag-log +5.3 KB / +0.9 MB；2.4G 钩子 +1 KB 左右 / 0。例：精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存；补齐看护脚本与其余公共库（即原第 0–8 步完整核心）≈15.32 MB、25.5 MB。
+- 可选增量：看护脚本（net-guardian.sh，四个角色，含 4 个 init 包装与 guardian-gate.dsh）+64.2 KB / 每个常驻角色 +1.0 MB（伪装闸门另加跳转 uhttpd 0.6 MB，即 +1.6 MB；进程看门狗走 cron，0，瞬间 ≈1.5 MB）；其余公共库与钩子 +18.6 KB / 0；面板 +60.9 KB / +0.9 MB；edge-dns +76.2 KB / 0（峰值 ≈3 MB）；netscope +92 KB / 0（cron 每分钟 tick）；diag-log +5.3 KB / +0.9 MB；2.4G 钩子 +1 KB 左右 / 0。例：精简＋面板＋edge-dns ≈15.37 MB 储存、22.8 MB 内存；补齐看护脚本与其余公共库（即原第 0–8 步完整核心）≈15.32 MB、25.5 MB。
 - 进程看门狗（`net-guardian.sh check`）不常驻（cron 每 5 分钟，运行瞬间 ≈1.5 MB）；选做 A/E/G 只改配置或一次性执行，不增加常驻占用。
 
 ## 4. 断网排查

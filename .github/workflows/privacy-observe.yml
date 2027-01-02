@@ -1,7 +1,7 @@
 name: privacy-observe
 
 # 新版自研隐私检查：只输出结果与步骤摘要，不阻止合并。
-# 旧版规则仍由 privacy 工作流作为必需状态检查继续拦截；待新版误报率确认后再切换。
+# 新版规则由 Rust 仓库的共享程序 campusnet-privacy 提供；旧版规则仍由 privacy 工作流作为必需状态检查继续拦截。
 # 日志是公开的，沿用默认输出（只报文件:行与标签，不回显匹配值）。
 
 on:
@@ -26,11 +26,32 @@ jobs:
         with:
           fetch-depth: 0          # 历史扫描需要完整历史
 
+      - name: 安装最新稳定版 Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustc --version
+
+      - name: 构建共享的跨平台隐私检查程序
+        run: |
+          set -eu
+          rm -rf "$RUNNER_TEMP/privacy-checker-src"
+          git clone --depth 1 https://github.com/Li-Hikinghat/gh-campus-network-rust.git "$RUNNER_TEMP/privacy-checker-src"
+          cd "$RUNNER_TEMP/privacy-checker-src"
+          cargo build --release --locked --bin campusnet-privacy
+          cp target/release/campusnet-privacy "$RUNNER_TEMP/campusnet-privacy"
+
+      - name: 记录运行信息
+        run: |
+          printf 'repo=%s\nrun_id=%s\nrun_url=%s\nsha=%s\nref=%s\nworkflow=%s\ntime_utc=%s\n' \
+            "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "$GITHUB_SHA" "$GITHUB_REF" "$GITHUB_WORKFLOW" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RUNNER_TEMP/privacy-new.meta"
+
       - name: 新版隐私审计（含历史，只观察，不拦截）
         continue-on-error: true
         run: |
           set +e
-          python3 tools/privacy-audit.py --history > "$RUNNER_TEMP/privacy-new.out" 2>&1
+          "$RUNNER_TEMP/campusnet-privacy" privacy-audit --history "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/privacy-new.out" 2>&1
           rc=$?
           cat "$RUNNER_TEMP/privacy-new.out"
           {
@@ -51,31 +72,57 @@ jobs:
           fi
           exit "$rc"
 
-      - name: 新版 privacy-check 自检（只观察，不拦截）
+      - name: 新版隐私检查自检（只观察，不拦截）
         continue-on-error: true
         run: |
           set -eu
-          rm -rf /tmp/pc-selftest-new && mkdir -p /tmp/pc-selftest-new/tools
-          cp tools/privacy-check.sh /tmp/pc-selftest-new/tools/
-          cd /tmp/pc-selftest-new
+          BIN="$RUNNER_TEMP/campusnet-privacy"
+          TMP=$(mktemp -d)
+          cd "$TMP"
           git init -q
-          if PRIVACY_REQUIRE_TERMS=1 sh tools/privacy-check.sh --staged >/tmp/pc-selftest-new.out 2>&1; then
-            echo "::error::PRIVACY_REQUIRE_TERMS=1 时缺少黑名单竟然返回 0"
-            exit 1
-          fi
-          printf 'secret-token-value-xyz\n' > .privacy-terms
-          printf 'leak secret-token-value-xyz\n' > a.txt
+          git config user.email selftest
+          git config user.name selftest
+          printf 'placeholder\n' > a.txt
           git add a.txt
+
           set +e
-          out=$(sh tools/privacy-check.sh --staged 2>&1); rc=$?
+          OUT=$(PRIVACY_REQUIRE_TERMS=1 "$BIN" privacy-check --staged 2>&1); RC=$?
           set -e
-          if [ "$rc" -ne 1 ]; then
-            echo "::error::暂存区命中黑名单时未返回 1（rc=$rc）"
+          if [ "$RC" -ne 1 ]; then
+            echo "::error::缺少 .privacy-terms 时 PRIVACY_REQUIRE_TERMS=1 未 fail-closed（rc=$RC）"
             exit 1
           fi
-          echo "$out" | grep -q 'a\.txt:1 \[黑名单\]' || { echo "::error::未按 文件:行 [黑名单] 输出"; echo "$out"; exit 1; }
-          if echo "$out" | grep -q 'secret-token-value-xyz'; then
-            echo "::error::privacy-check 默认回显了真实值"
+
+          NEEDLE="ci-self-test-value-$$"
+          printf '%s\n' "$NEEDLE" > .privacy-terms
+          printf 'leak %s\n' "$NEEDLE" > a.txt
+          git add a.txt
+
+          set +e
+          OUT=$("$BIN" privacy-check --staged 2>&1); RC=$?
+          set -e
+          if [ "$RC" -ne 1 ]; then
+            echo "::error::暂存区命中黑名单时未返回 1（rc=$RC）"
             exit 1
           fi
-          echo "ok: 新版 privacy-check 自检通过"
+          printf '%s\n' "$OUT" | grep -q 'a\.txt:1 \[黑名单\]' || {
+            echo "::error::未按 文件:行 [黑名单] 输出"
+            printf '%s\n' "$OUT"
+            exit 1
+          }
+          if printf '%s\n' "$OUT" | grep -q "$NEEDLE"; then
+            echo "::error::默认输出回显了黑名单命中值"
+            exit 1
+          fi
+          echo "ok: 新版隐私检查自检通过"
+
+      - name: 保存观察结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: privacy-observe-result
+          path: |
+            ${{ runner.temp }}/privacy-new.out
+            ${{ runner.temp }}/privacy-new.meta
+          retention-days: 90
+          if-no-files-found: warn

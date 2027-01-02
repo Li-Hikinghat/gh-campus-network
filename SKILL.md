@@ -1358,7 +1358,7 @@ ls -l /proc/net/ipt_hashlimit/                   # 存在 NS_IN、NS_OUT
 tail -3 /etc/netscope/data/observe.csv | cut -d, -f1-11
 ```
 
-**运维**：`/usr/libexec/netscope.sh off` 临时关闭限速；`enforce` 重新开启；改完 `/etc/netscope.env` 执行 `sync`；`tick` 每分钟同步集合与写 CSV。白名单手机按 DHCP 主机名匹配，随机 MAC 导致主机名变化时需把新主机名加入 `NS_WL_HOSTNAMES` 并 `sync`。实测 7 个集合合计约 176.8 KB 内核内存，`tick` 240–380 ms，部署前后 `MemAvailable` 759.9 → 756–758 MB。**注意**：仅 IPv4；Cloudflare 不在放行集合里；国内网段下载失败时保留旧集合。
+**运维**：`/usr/libexec/netscope.sh off` 临时关闭限速；`enforce` 重新开启；改完 `/etc/netscope.env` 执行 `sync`；`tick` 每分钟同步集合与写 CSV。白名单手机按 DHCP 主机名匹配，随机 MAC 导致主机名变化时需把新主机名加入 `NS_WL_HOSTNAMES` 并 `sync`。实测 7 个集合合计约 176.8 KB 内核内存，`tick` 240–380 ms。**注意**：仅 IPv4；Cloudflare 不在放行集合里；国内网段下载失败时保留旧集合。
 
 ## 验收清单
 

@@ -1,0 +1,81 @@
+name: privacy-observe
+
+# 新版自研隐私检查：只输出结果与步骤摘要，不阻止合并。
+# 旧版规则仍由 privacy 工作流作为必需状态检查继续拦截；待新版误报率确认后再切换。
+# 日志是公开的，沿用默认输出（只报文件:行与标签，不回显匹配值）。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privacy-observe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  privacy-observe:
+    name: privacy-observe
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # 历史扫描需要完整历史
+
+      - name: 新版隐私审计（含历史，只观察，不拦截）
+        continue-on-error: true
+        run: |
+          set +e
+          python3 tools/privacy-audit.py --history > "$RUNNER_TEMP/privacy-new.out" 2>&1
+          rc=$?
+          cat "$RUNNER_TEMP/privacy-new.out"
+          {
+            echo "### 新版隐私审计（只观察，不拦截）"
+            if [ "$rc" -eq 0 ]; then
+              echo "结果：CLEAN"
+            else
+              echo "发现命中或执行异常，退出码 $rc。仅用于观察误报，不阻止合并。"
+              echo ''
+              echo '```'
+              head -200 "$RUNNER_TEMP/privacy-new.out"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -eq 1 ]; then
+            echo "::warning title=新版隐私审计有命中::新版隐私审计返回命中（只观察，不拦截），详见步骤摘要。"
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: 新版 privacy-check 自检（只观察，不拦截）
+        continue-on-error: true
+        run: |
+          set -eu
+          rm -rf /tmp/pc-selftest-new && mkdir -p /tmp/pc-selftest-new/tools
+          cp tools/privacy-check.sh /tmp/pc-selftest-new/tools/
+          cd /tmp/pc-selftest-new
+          git init -q
+          if PRIVACY_REQUIRE_TERMS=1 sh tools/privacy-check.sh --staged >/tmp/pc-selftest-new.out 2>&1; then
+            echo "::error::PRIVACY_REQUIRE_TERMS=1 时缺少黑名单竟然返回 0"
+            exit 1
+          fi
+          printf 'secret-token-value-xyz\n' > .privacy-terms
+          printf 'leak secret-token-value-xyz\n' > a.txt
+          git add a.txt
+          set +e
+          out=$(sh tools/privacy-check.sh --staged 2>&1); rc=$?
+          set -e
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::暂存区命中黑名单时未返回 1（rc=$rc）"
+            exit 1
+          fi
+          echo "$out" | grep -q 'a\.txt:1 \[黑名单\]' || { echo "::error::未按 文件:行 [黑名单] 输出"; echo "$out"; exit 1; }
+          if echo "$out" | grep -q 'secret-token-value-xyz'; then
+            echo "::error::privacy-check 默认回显了真实值"
+            exit 1
+          fi
+          echo "ok: 新版 privacy-check 自检通过"

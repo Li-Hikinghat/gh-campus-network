@@ -14,7 +14,8 @@ campus-network/
 ├── .gitignore / .gitattributes    # 排除凭据与产物 / 强制 LF（脚本带 CRLF 到路由器跑不起来）
 ├── .github/
 │   ├── CODEOWNERS                 # 隐私门禁相关文件的所有者（需在 main 分支保护开启 Code Owners 审查才生效）
-│   ├── workflows/privacy.yml      # 提交和合并请求的隐私检查
+│   ├── workflows/privacy.yml      # 旧版隐私检查（继续作为必需拦截项）
+│   ├── workflows/privacy-observe.yml # 新版自研隐私检查（只观察，不拦截）
 │   └── workflows/checks.yml       # 代码正确性检查（sh -n 语法检查 + python3 -m py_compile + logger -p lint + edge-dns 离线自测 + env 示例一致性）
 ├── scripts/
 │   ├── campus-drcom.sh / .init    # 认证保活（每轮重读配置，改密码无需重启）
@@ -59,9 +60,9 @@ campus-network/
 ├── tests/
 │   └── test-edge-dns.sh            # edge-dns.sh 离线自测（FAKE 桩，覆盖扫池并发、评分表、日志级别/干跑、IPv6 双栈、--check-config）
 └── tools/
-    ├── privacy-audit.py           # 发布前自检：手机号/MAC/内网IP/口令/令牌/私钥/身份证/本地路径
-    ├── privacy-check.sh           # 用本机 .privacy-terms 黑名单扫暂存区 + 全部历史
+    ├── privacy-audit.py           # 发布前自检：手机号/身份证/MAC/内网IPv4/IPv6/口令/令牌/私钥/本地路径，支持 --history
+    ├── privacy-check.sh           # 用本机 .privacy-terms 黑名单扫暂存区 + 全部历史（含提交信息与二进制 blob）
     ├── privacy-patterns.txt       # 隐私检查的匹配规则
-    ├── privacy-allowlist.txt      # 允许的「基础设施地址」清单
+    ├── privacy-allowlist.txt      # 允许的保留地址与基础设施地址清单
     └── distrust-ca.sh             # 按关键字撤销某个 CA（重建 bundle，自动备份）
 ```

@@ -60,9 +60,9 @@
 
 ## 6. 隐私门禁工具
 
-- `python3 tools/privacy-audit.py [--verbose]`：按规则扫仓库；默认只输出打码后的命中位置与计数，`--verbose` 才显示原值；支持 `PRIVACY_ROOT` 环境变量指定根目录。期望输出 `CLEAN`。
-- `sh tools/privacy-check.sh [--staged] [--verbose]`：按本地黑名单 `.privacy-terms` 扫暂存区与全部历史。默认只输出 `文件:行 [黑名单]`，不回显真实值；`--verbose` 才附加命中行内容。缺黑名单时本地 `SKIP` 并退出 0；设置 `PRIVACY_REQUIRE_TERMS=1`（CI 用）时 fail-closed 退出 1。未知参数退出 2。
-- CI（`.github/workflows/privacy.yml`）同时运行 `privacy-audit.py` 与 `PRIVACY_REQUIRE_TERMS=1 privacy-check.sh`，并自检 `privacy-check.sh` 正常路径不回显命中值。
+- `python3 tools/privacy-audit.py [--verbose|--quiet] [--history]`：按规则扫仓库；默认只输出 `文件:行 [标签]`、不回显匹配值，`--verbose` 才显示原值；支持 `PRIVACY_ROOT` 环境变量指定根目录。`--history` 同时扫描 `git log --all -p`（含提交信息）与历史中的二进制 blob。扫描覆盖手机号（含分隔符与 `+86`）、18/15 位身份证号、MAC（`:`、`-` 与点分，放行 `AA-BB-CC-DD-EE-FF` 等占位写法）、内网 IPv4/IPv6、本地用户目录、邮箱、密钥赋值（含引号与下划线前缀键名）、访问令牌与私钥；不按扩展名或 `tools/` 跳过文件，支持 UTF-16 文本。期望输出 `CLEAN`。
+- `sh tools/privacy-check.sh [--staged] [--verbose]`：按本地黑名单 `.privacy-terms` 扫暂存区与全部历史，大小写不敏感并兼容 CRLF；暂存区和历史中的二进制 blob 也会单独扫描。默认只输出 `文件:行 [黑名单]`（二进制 blob 为 `blob:<短哈希> [黑名单]`），不回显真实值；`--verbose` 才附加命中行内容。缺黑名单时本地 `SKIP` 并退出 0；设置 `PRIVACY_REQUIRE_TERMS=1`（CI 用）时 fail-closed 退出 1。未知参数退出 2。
+- CI 同时运行两套隐私检查：`.github/workflows/privacy.yml` 固定从旧提交取出旧版工具继续作为必需拦截项（旧版 `privacy-audit.py`、`privacy-patterns.txt` 历史/提交信息扫描与旧版 `privacy-check.sh` 自检）；`.github/workflows/privacy-observe.yml` 运行新版 `privacy-audit.py --history` 与新版 `privacy-check.sh` 自检，只输出结果和步骤摘要、不阻止合并。
 
 ## 7. 隐私口径（当前项目约定）
 

@@ -11,6 +11,7 @@ DEV=${DEV:-mmcblk0}
 PHYS_IF=${PHYS_IF:-eth0}
 R24_IF=${R24_IF:-ra0}
 R5_IF=${R5_IF:-rax0}
+SWITCH_DEV=${SWITCH_DEV:-switch0}
 PIN_STATUS=${PIN_STATUS:-/tmp/edge-dns.status}
 LEGACY_PIN_STATUS=/tmp/dns-pin.status
 NAP="sleep 1"
@@ -65,6 +66,59 @@ collect_clients() {
     fi
 }
 
+# ---- 有线端口（纯物理 LAN 口）累计字节 ----
+# 取 br-lan 所桥接 VLAN（eth0.N）的交换芯片端口列表，去掉带 t 的 CPU 口，
+# 合计各物理口的 RxByte（客户端发来，上行）与 TxByte（发给客户端，下行）。
+# 读不到（无 swconfig 或没有 LAN 口）时不输出。
+collect_wired_bytes() {
+    lan_bridge=${LAN_IF:-br-lan}
+    vlan_dev=""
+    for brif_path in /sys/class/net/"$lan_bridge"/brif/*; do
+        brif_name=${brif_path##*/}
+        case "$brif_name" in
+            *.*) vlan_dev=$brif_name; break ;;
+        esac
+    done
+    [ -n "$vlan_dev" ] || return 0
+    vlan_id=${vlan_dev##*.}
+    port_list=$(swconfig dev "$SWITCH_DEV" vlan "$vlan_id" show 2>/dev/null \
+        | awk '/^[ \t]*ports:/ { sub(/^[ \t]*ports:[ \t]*/, ""); print }')
+    [ -n "$port_list" ] || return 0
+    swconfig dev "$SWITCH_DEV" show 2>/dev/null | awk -v port_list="$port_list" '
+        BEGIN {
+            port_count = split(port_list, port_tokens, " ")
+            wanted_total = 0
+            for (port_idx = 1; port_idx <= port_count; port_idx++) {
+                if (port_tokens[port_idx] !~ /t$/) {
+                    wanted_port[port_tokens[port_idx]] = 1
+                    wanted_total++
+                }
+            }
+        }
+        {
+            line_text = $0
+            sub(/^[ \t]+/, "", line_text)
+        }
+        line_text ~ /^Port [0-9]+:/ {
+            current_port = line_text
+            sub(/^Port /, "", current_port)
+            sub(/:.*$/, "", current_port)
+            next
+        }
+        line_text ~ /^RxByte[ \t]*:/ && (current_port in wanted_port) {
+            sub(/^RxByte[ \t]*:[ \t]*/, "", line_text)
+            rx_sum += line_text + 0
+        }
+        line_text ~ /^TxByte[ \t]*:/ && (current_port in wanted_port) {
+            sub(/^TxByte[ \t]*:[ \t]*/, "", line_text)
+            tx_sum += line_text + 0
+        }
+        END {
+            if (wanted_total == 0) exit 1
+            printf "%.0f %.0f", rx_sum + 0, tx_sum + 0
+        }'
+}
+
 # 统一日志：event=<事件> level=<级别> ts=<epoch>；只在异常时写，不刷正常采样
 mon_log() { # mon_log <level> <event> <message...>
     mon_level=$1; mon_event=$2; shift 2
@@ -83,6 +137,12 @@ share='{"used":0,"total":1,"avail":0,"pct":0}'
 emmc='{"life":"-","eol":"-"}'
 has_disk=0
 clients='null'
+wired='null'
+wired_rx_rate=0
+wired_tx_rate=0
+wired_prev_time=""
+wired_prev_rx=""
+wired_prev_tx=""
 
 # 上一轮状态：total idle now wan_rx wan_tx lan_rx lan_tx dio_r dio_w phys_rx phys_tx r24_rx r24_tx r5_rx r5_tx
 state="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
@@ -143,6 +203,34 @@ while :; do
 
         # WiFi 连接设备：5G / 2.4G 的关联设备与协商速率，跟慢刷新同节拍（10 秒）
         clients=$(collect_clients)
+
+        # 没有外置盘时面板用「有线端口实时速率」卡：读交换芯片物理 LAN 口的 MIB 累计字节，
+        # 跟慢刷新同节拍（10 秒）算平均速率，中间沿用上一次的值。
+        if [ "$has_disk" = "0" ]; then
+            wired_sample=$(collect_wired_bytes)
+            if [ -n "$wired_sample" ]; then
+                wired_rx_bytes=${wired_sample% *}
+                wired_tx_bytes=${wired_sample#* }
+                uptime_now=$(cut -d' ' -f1 /proc/uptime)
+                if [ -n "$wired_prev_time" ]; then
+                    wired_rate_pair=$(awk -v rx_prev="$wired_prev_rx" -v tx_prev="$wired_prev_tx" \
+                        -v rx_curr="$wired_rx_bytes" -v tx_curr="$wired_tx_bytes" \
+                        -v time_prev="$wired_prev_time" -v time_now="$uptime_now" 'BEGIN {
+                            elapsed = time_now - time_prev
+                            if (elapsed <= 0) elapsed = 1
+                            rx_rate = (rx_curr >= rx_prev) ? (rx_curr - rx_prev) / elapsed : 0
+                            tx_rate = (tx_curr >= tx_prev) ? (tx_curr - tx_prev) / elapsed : 0
+                            printf "%.0f %.0f", rx_rate, tx_rate
+                        }')
+                    wired_rx_rate=${wired_rate_pair% *}
+                    wired_tx_rate=${wired_rate_pair#* }
+                fi
+                wired_prev_rx=$wired_rx_bytes
+                wired_prev_tx=$wired_tx_bytes
+                wired_prev_time=$uptime_now
+                wired=$(printf '{"rx":%s,"tx":%s}' "$wired_rx_rate" "$wired_tx_rate")
+            fi
+        fi
     fi
 
     pinf=""
@@ -158,7 +246,7 @@ while :; do
 
     out=$(awk -v st="$state" \
               -v srxa="$s_rx" -v stxa="$s_tx" -v disk="$disk" -v share="$share" -v emmc="$emmc" \
-              -v has_disk="$has_disk" \
+              -v has_disk="$has_disk" -v wired="$wired" \
               -v wan="$WAN_IF" -v lan="$LAN_IF" -v phys="$PHYS_IF" \
               -v r24="$R24_IF" -v r5="$R5_IF" -v dev="$DEV" -v pinf="$pinf" '
     function rate(cur, prev, dt) {
@@ -262,7 +350,7 @@ while :; do
         printf "\"wifi\":{\"r24\":{\"rx\":%.0f,\"tx\":%.0f},\"r5\":{\"rx\":%.0f,\"tx\":%.0f}},", a_rx, a_tx, b_rx, b_tx
         printf "\"conn\":{\"n\":%.0f,\"max\":%.0f},", conn, cmax
         printf "\"dio\":{\"r\":%.0f,\"w\":%.0f,\"r_total\":%.0f,\"w_total\":%.0f},", dio_r, dio_w, drd, dwr
-        printf "\"has_disk\":%s,\"emmc\":%s,\"clients\":%s,\"pin\":[%s],\"health\":%s}\n", (has_disk ? "true" : "false"), emmc, clients_json, plist, ENVIRON["MG_HEALTH"]
+        printf "\"has_disk\":%s,\"wired\":%s,\"emmc\":%s,\"clients\":%s,\"pin\":[%s],\"health\":%s}\n", (has_disk ? "true" : "false"), wired, emmc, clients_json, plist, ENVIRON["MG_HEALTH"]
 
         printf "%.0f %.0f %.3f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", \
             total, idle, nowf, wr, wt, lr, lt, drd, dwr, pr, pt, ar, at, br, bt > "/dev/stderr"

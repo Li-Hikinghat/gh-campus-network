@@ -15,7 +15,7 @@ campus-network/
 ├── .github/
 │   ├── CODEOWNERS                 # 隐私门禁相关文件的所有者（需在 main 分支保护开启 Code Owners 审查才生效）
 │   ├── workflows/privacy.yml      # 旧版隐私检查（继续作为必需拦截项）
-│   ├── workflows/privacy-observe.yml # 新版自研隐私检查（只观察，不拦截）
+│   ├── workflows/privacy-observe.yml # 新版自研隐私检查（从 Rust 仓库构建共享程序，只观察，不拦截，上传结果 artifact）
 │   └── workflows/checks.yml       # 代码正确性检查（sh -n 语法检查 + python3 -m py_compile + logger -p lint + edge-dns 离线自测 + env 示例一致性）
 ├── scripts/
 │   ├── campus-drcom.sh / .init    # 认证保活（每轮重读配置，改密码无需重启）

@@ -45,9 +45,10 @@ missing_terms() {
 
 [ -f "$TERMS" ] || missing_terms "没有 $TERMS（本地黑名单）"
 
-# 过滤注释与空行
+# 过滤注释与空行，并去掉 Windows 行尾与首尾空白
 LIST="/tmp/.privacy-terms.$$"
-grep -vE '^[[:space:]]*(#|$)' "$TERMS" > "$LIST" 2>/dev/null
+grep -vE '^[[:space:]]*(#|$)' "$TERMS" 2>/dev/null | tr -d '\r' | \
+    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$' > "$LIST"
 
 if [ ! -s "$LIST" ]; then
     rm -f "$LIST"
@@ -106,6 +107,15 @@ BEGIN {
         new_line++
     }
 }' > "$STAGED_OUT" 2>/dev/null || true
+# 二进制文件在 unified diff 里只有 "Binary files differ"，没有内容行；单独扫暂存区 blob。
+git diff --cached --numstat --diff-filter=ACMR 2>/dev/null | \
+awk -F '\t' '$1 == "-" && $2 == "-" { print $3 }' | \
+while IFS= read -r binary_path; do
+    [ -n "$binary_path" ] || continue
+    if git show ":$binary_path" 2>/dev/null | LC_ALL=C grep -aqiE "$PAT"; then
+        printf '%s [黑名单]\n' "$binary_path" >> "$STAGED_OUT"
+    fi
+done
 staged_hits=$(wc -l < "$STAGED_OUT" 2>/dev/null | tr -d ' ')
 if [ "${staged_hits:-0}" -gt 0 ]; then
     echo "!! 暂存区命中黑名单：$staged_hits 处"
@@ -126,14 +136,33 @@ fi
 
 echo "== 全部历史 =="
 HIST_OUT="/tmp/.privacy-history.$$"
-git log --all -p 2>/dev/null | grep -nE "$PAT" > "$HIST_OUT" 2>/dev/null || true
+git log --all -p 2>/dev/null | grep -inE "$PAT" > "$HIST_OUT" 2>/dev/null || true
+# 历史里的二进制 blob 同样不在 git log -p 中输出内容，按对象逐个扫；只补扫含 NUL 的 blob，避免与文本历史重复计数。
+HIST_BLOBS="/tmp/.privacy-history-blobs.$$"
+: > "$HIST_BLOBS"
+git rev-list --objects --all 2>/dev/null | awk '{ print $1 }' | \
+git cat-file --batch-check='%(objecttype) %(objectname)' 2>/dev/null | \
+awk '$1 == "blob" { print $2 }' | while IFS= read -r blob_id; do
+    [ -n "$blob_id" ] || continue
+    blob_size=$(git cat-file -s "$blob_id" 2>/dev/null) || continue
+    text_size=$(git cat-file blob "$blob_id" 2>/dev/null | LC_ALL=C tr -d '\000' | wc -c | tr -d ' ')
+    [ "${text_size:-0}" -lt "${blob_size:-0}" ] || continue
+    if git cat-file blob "$blob_id" 2>/dev/null | LC_ALL=C grep -aqiE "$PAT"; then
+        printf 'blob:%.10s [黑名单]\n' "$blob_id" >> "$HIST_BLOBS"
+    fi
+done
+blob_hits=$(wc -l < "$HIST_BLOBS" 2>/dev/null | tr -d ' ')
+if [ "${blob_hits:-0}" -gt 0 ]; then
+    cat "$HIST_BLOBS" >> "$HIST_OUT"
+fi
+rm -f "$HIST_BLOBS"
 history_hits=$(wc -l < "$HIST_OUT" 2>/dev/null | tr -d ' ')
 if [ "${history_hits:-0}" -gt 0 ]; then
     echo "!! 历史命中 $history_hits 处（改工作区没用，需要重写历史；内容已隐藏）"
     if [ "$VERBOSE" = 1 ]; then
         head -5 "$HIST_OUT"
     else
-        cut -d: -f1 "$HIST_OUT" | head -20 | sed -e 's/^/log:/' -e 's/$/ [黑名单]/'
+        head -20 "$HIST_OUT" | awk '{ if ($0 ~ /^blob:/) print $0; else { split($0, a, ":"); print "log:" a[1] " [黑名单]" } }'
     fi
     exit_code=1
 else

@@ -77,7 +77,7 @@ cat > .privacy-terms <<'EOF'
 EOF
 
 # 提交前跑这两条，必须全过
-python3 tools/privacy-audit.py     # 期望 CLEAN
+python3 tools/privacy-audit.py     # 期望 CLEAN（加 --history 同时扫提交历史与二进制 blob）
 sh tools/privacy-check.sh          # 期望 OK（同时扫暂存区和全部历史）
 ```
 

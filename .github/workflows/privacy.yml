@@ -19,6 +19,10 @@ concurrency:
   group: privacy-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # 旧版规则固定从该提交取出，继续作为必需拦截项；新版规则由 privacy-observe.yml 只观察不拦截。
+  OLD_PRIVACY_COMMIT: 2e26f8f322e25c4c5b2b996cb1febe6b84c9dce9
+
 jobs:
   privacy:
     name: privacy
@@ -28,16 +32,26 @@ jobs:
         with:
           fetch-depth: 0          # 历史扫描需要完整历史
 
-      - name: 工作树模式审计（默认不回显值，PRIVACY_ROOT 指定根目录）
+      - name: 取出旧版隐私工具（继续作为拦截基线）
+        run: |
+          set -eu
+          OLD_TOOLS="$RUNNER_TEMP/privacy-old"
+          rm -rf "$OLD_TOOLS"
+          mkdir -p "$OLD_TOOLS"
+          git cat-file -e "$OLD_PRIVACY_COMMIT^{commit}" 2>/dev/null || git fetch --no-tags origin main
+          git archive "$OLD_PRIVACY_COMMIT" tools/privacy-audit.py tools/privacy-allowlist.txt tools/privacy-check.sh | tar -x -C "$OLD_TOOLS"
+          test -f "$OLD_TOOLS/tools/privacy-audit.py"
+
+      - name: 旧版工作树审计（默认不回显值，PRIVACY_ROOT 指定根目录）
         env:
           PRIVACY_ROOT: ${{ github.workspace }}
-        run: python3 tools/privacy-audit.py
+        run: python3 "$RUNNER_TEMP/privacy-old/tools/privacy-audit.py"
 
       - name: privacy-check fail-closed 自检（缺少黑名单必须报错）
         run: |
           set -eu
           rm -rf /tmp/pc-selftest && mkdir -p /tmp/pc-selftest/tools
-          cp tools/privacy-check.sh /tmp/pc-selftest/tools/
+          cp "$RUNNER_TEMP/privacy-old/tools/privacy-check.sh" /tmp/pc-selftest/tools/
           cd /tmp/pc-selftest
           git init -q
           if PRIVACY_REQUIRE_TERMS=1 sh tools/privacy-check.sh --staged >/tmp/pc-selftest.out 2>&1; then

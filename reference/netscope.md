@@ -116,22 +116,7 @@ rm -f /usr/libexec/netscope.sh /etc/netscope.env /etc/firewall.netscope.dsh /etc
 rm -rf /etc/netscope
 ```
 
-## 6. 实测数据
-
-| 项目 | 数值 |
-| --- | ---: |
-| `NS_CN` | 4299 条 / 173,576 B |
-| `NS_LOCAL` | 10 条 / 1,088 B |
-| `NS_BIG3` | 2 条 / 576 B |
-| `NS_EDGE` | 101 条 / 4,328 B |
-| `NS_WL` | 3 条 / 344 B |
-| `NS_DEV_OUT` / `NS_DEV_IN` | 3 条 / 584 B 各 |
-| 7 个集合合计内存 | 181,080 B（约 176.8 KB） |
-| `MemAvailable` | 756–758 MB（部署前 759.9 MB） |
-| 每分钟 `tick` 耗时（`tick_ms`） | 240–380 ms |
-| 磁盘占用 | `cn.txt` 66,941 B + 脚本与钩子约 27 KB + 数据 CSV |
-
-## 7. 注意事项
+## 6. 注意事项
 
 - **仅 IPv4 规则**。路由器没有全局 IPv6 地址与 IPv6 默认路由时，iptables 规则覆盖全部实际出网流量；启用 IPv6 后需要另行补 ip6tables 规则。
 - 白名单设备完全不限速；规则按源/目的 IP 命中 `NS_WL` 直接放行。

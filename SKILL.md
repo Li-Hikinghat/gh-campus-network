@@ -696,7 +696,7 @@ logread | grep 'login attempt' | tail -3
 | diag-log.sh（含 init.d） | 可选（断网取证） | 5.3 KB | 0.9 MB（峰值 ≈2 MB） |
 | wifi24off.init | 可选（第 7 步按需） | 0.9 KB | 0（开机一次性） |
 | apbridge.init | 可选（选做 B） | 1.4 KB | 0（开机一次性） |
-| netscope.sh＋netscope.env＋netscope.init＋firewall.netscope.dsh | 可选（选做 H） | ≈92 KB（含约 67 KB 国内网段清单） | 0（cron 每分钟 tick，单轮 240–380 ms；7 个 ipset 集合内核内存约 176.8 KB） |
+| netscope.sh＋netscope.env＋netscope.init＋firewall.netscope.dsh | 可选（选做 H） | ≈92 KB（含约 67 KB 国内网段清单） | 0（cron 每分钟 tick） |
 
 三种模式合计：
 
@@ -1312,7 +1312,7 @@ curl -sS https://dv-g3b-emudhra.we-have-a-problem.com/                # 必须�
 
 ### 选做 H：境外非白名单限速（netscope）
 
-作用：**非白名单设备**访问“其他境外 IPv4”的流量双向限速 10 KB/s（突发 20 KB），每台设备独立额度；白名单设备、edge-dns 地址、Apple/Microsoft、国内网段与本地/内网全部放行。只处理经路由器转发的 IPv4 流量，不识别域名或协议。完整策略、规则、实测数据与卸载见 `reference/netscope.md`。
+作用：**非白名单设备**访问“其他境外 IPv4”的流量双向限速 10 KB/s（突发 20 KB），每台设备独立额度；白名单设备、edge-dns 地址、Apple/Microsoft、国内网段与本地/内网全部放行。只处理经路由器转发的 IPv4 流量，不识别域名或协议。完整策略、规则与卸载见 `reference/netscope.md`。
 
 **部署**（依赖 `iptables` legacy、`ipset`、`xt_hashlimit`、`xt_comment`，先确认 `lsmod | grep -E 'xt_set|xt_hashlimit|xt_comment'`）：
 
@@ -1358,7 +1358,7 @@ ls -l /proc/net/ipt_hashlimit/                   # 存在 NS_IN、NS_OUT
 tail -3 /etc/netscope/data/observe.csv | cut -d, -f1-11
 ```
 
-**运维**：`/usr/libexec/netscope.sh off` 临时关闭限速；`enforce` 重新开启；改完 `/etc/netscope.env` 执行 `sync`；`tick` 每分钟同步集合与写 CSV。白名单手机按 DHCP 主机名匹配，随机 MAC 导致主机名变化时需把新主机名加入 `NS_WL_HOSTNAMES` 并 `sync`。实测 7 个集合合计约 176.8 KB 内核内存，`tick` 240–380 ms。**注意**：仅 IPv4；Cloudflare 不在放行集合里；国内网段下载失败时保留旧集合。
+**运维**：`/usr/libexec/netscope.sh off` 临时关闭限速；`enforce` 重新开启；改完 `/etc/netscope.env` 执行 `sync`；`tick` 每分钟同步集合与写 CSV。白名单手机按 DHCP 主机名匹配，随机 MAC 导致主机名变化时需把新主机名加入 `NS_WL_HOSTNAMES` 并 `sync`。**注意**：仅 IPv4；Cloudflare 不在放行集合里；国内网段下载失败时保留旧集合。
 
 ## 验收清单
 

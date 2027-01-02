@@ -30,6 +30,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 文档不得包含现场部署实测数据
+        run: |
+          set -eu
+          bad=0
+          for file in $(git ls-files '*.md'); do
+            [ -f "$file" ] || continue
+            hits=$(grep -nE 'MemAvailable|部署前后|内核内存' "$file" || true)
+            if [ -n "$hits" ]; then
+              printf '%s\n' "$hits" | sed "s|^|$file:|"
+              bad=1
+            fi
+          done
+          if [ "$bad" -ne 0 ]; then
+            echo "::error::文档中出现现场部署实测数据（可用内存变化、运行时集合内存或单轮耗时），请删除"
+            exit 1
+          fi
+          echo "ok: 文档未包含现场部署实测数据"
+
       - name: Shell 语法检查（sh -n）
         run: |
           set -eu
